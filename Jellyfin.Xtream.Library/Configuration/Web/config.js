@@ -532,6 +532,13 @@ var XtreamLibraryConfig = (function () {
             document.getElementById('chkEnableEpg').checked = config.EnableEpg !== false;
             document.getElementById('selLiveTvOutputFormat').value = config.LiveTvOutputFormat || 'ts';
             document.getElementById('chkIncludeAdultChannels').checked = config.IncludeAdultChannels || false;
+            document.getElementById('chkEnableLiveTvCatalogRules').checked = config.EnableLiveTvCatalogRules === true;
+            document.getElementById('txtLiveTvCatalogIncludedTags').value = config.LiveTvCatalogIncludedTags || '';
+            document.getElementById('chkLiveTvCatalogMatchProviderCategories').checked = config.LiveTvCatalogMatchProviderCategories !== false;
+            document.getElementById('chkLiveTvCatalogMatchChannelPrefixes').checked = config.LiveTvCatalogMatchChannelPrefixes !== false;
+            document.getElementById('selLiveTvCatalogNoMatchBehavior').value = config.LiveTvCatalogNoMatchBehavior || 'Exclude';
+            document.getElementById('txtLiveTvCatalogExcludedPrefixes').value = config.LiveTvCatalogExcludedPrefixes || '';
+            document.getElementById('txtLiveTvCatalogExcludedPatterns').value = config.LiveTvCatalogExcludedPatterns || '';
             document.getElementById('txtM3UCacheMinutes').value = config.M3UCacheMinutes || 15;
             document.getElementById('txtEpgCacheMinutes').value = config.EpgCacheMinutes || 30;
             document.getElementById('txtEpgDaysToFetch').value = config.EpgDaysToFetch || 2;
@@ -633,6 +640,13 @@ var XtreamLibraryConfig = (function () {
             config.EnableEpg = document.getElementById('chkEnableEpg').checked;
             config.LiveTvOutputFormat = document.getElementById('selLiveTvOutputFormat').value;
             config.IncludeAdultChannels = document.getElementById('chkIncludeAdultChannels').checked;
+            config.EnableLiveTvCatalogRules = document.getElementById('chkEnableLiveTvCatalogRules').checked;
+            config.LiveTvCatalogIncludedTags = document.getElementById('txtLiveTvCatalogIncludedTags').value;
+            config.LiveTvCatalogMatchProviderCategories = document.getElementById('chkLiveTvCatalogMatchProviderCategories').checked;
+            config.LiveTvCatalogMatchChannelPrefixes = document.getElementById('chkLiveTvCatalogMatchChannelPrefixes').checked;
+            config.LiveTvCatalogNoMatchBehavior = document.getElementById('selLiveTvCatalogNoMatchBehavior').value;
+            config.LiveTvCatalogExcludedPrefixes = document.getElementById('txtLiveTvCatalogExcludedPrefixes').value;
+            config.LiveTvCatalogExcludedPatterns = document.getElementById('txtLiveTvCatalogExcludedPatterns').value;
             config.M3UCacheMinutes = parseInt(document.getElementById('txtM3UCacheMinutes').value) || 15;
             config.EpgCacheMinutes = parseInt(document.getElementById('txtEpgCacheMinutes').value) || 30;
             config.EpgDaysToFetch = parseInt(document.getElementById('txtEpgDaysToFetch').value) || 2;

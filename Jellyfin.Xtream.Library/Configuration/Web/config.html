@@ -1265,6 +1265,68 @@ SOC -"
                         </div>
 
                         <div class="verticalSection">
+                        <div class="verticalSection">
+                            <h3 class="sectionTitle">Smart Channel Rules</h3>
+
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkEnableLiveTvCatalogRules" />
+                                    <span>Enable Channel Rules</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    Filter Live TV channels by provider category or channel-name prefix before they are published to Jellyfin.
+                                </div>
+                            </div>
+
+                            <div class="inputContainer">
+                                <label class="inputLabel inputLabelUnfocused" for="txtLiveTvCatalogIncludedTags">Include Tags</label>
+                                <textarea is="emby-textarea" id="txtLiveTvCatalogIncludedTags" rows="4" placeholder="DE; AT; CH; SPORT" style="width: 100%;"></textarea>
+                                <div class="fieldDescription">
+                                    Keep channels matching any tag. Separate values with semicolons, commas, or new lines.
+                                </div>
+                            </div>
+
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkLiveTvCatalogMatchProviderCategories" />
+                                    <span>Match Provider Categories</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    Match include tags against Live TV category names supplied by the provider.
+                                </div>
+                            </div>
+
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox" type="checkbox" id="chkLiveTvCatalogMatchChannelPrefixes" />
+                                    <span>Match Channel Name Prefixes</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    Match include tags at the beginning of channel names.
+                                </div>
+                            </div>
+
+                            <div class="inputContainer">
+                                <label class="inputLabel inputLabelUnfocused" for="selLiveTvCatalogNoMatchBehavior">When No Include Tag Matches</label>
+                                <select is="emby-select" id="selLiveTvCatalogNoMatchBehavior">
+                                    <option value="Exclude">Exclude channel</option>
+                                    <option value="Keep">Keep channel</option>
+                                </select>
+                            </div>
+
+                            <div class="inputContainer">
+                                <label class="inputLabel inputLabelUnfocused" for="txtLiveTvCatalogExcludedPrefixes">Excluded Channel Prefixes</label>
+                                <textarea is="emby-textarea" id="txtLiveTvCatalogExcludedPrefixes" rows="3" style="width: 100%;"></textarea>
+                                <div class="fieldDescription">Channel names beginning with one of these prefixes are always excluded. One per line.</div>
+                            </div>
+
+                            <div class="inputContainer">
+                                <label class="inputLabel inputLabelUnfocused" for="txtLiveTvCatalogExcludedPatterns">Excluded Regex Patterns</label>
+                                <textarea is="emby-textarea" id="txtLiveTvCatalogExcludedPatterns" rows="3" style="width: 100%;"></textarea>
+                                <div class="fieldDescription">.NET regular expressions matched against channel names and provider category names. One per line.</div>
+                            </div>
+                        </div>
+
                             <h3 class="sectionTitle">Live TV Channels</h3>
 
                             <div class="fieldDescription" style="margin-bottom: 8px;">

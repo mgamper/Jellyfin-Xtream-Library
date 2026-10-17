@@ -141,6 +141,41 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool EnableNativeTuner { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether smart catalog rules are applied to Live TV channels.
+    /// </summary>
+    public bool EnableLiveTvCatalogRules { get; set; }
+
+    /// <summary>
+    /// Gets or sets Live TV include tags, separated by semicolons, commas, or new lines.
+    /// </summary>
+    public string LiveTvCatalogIncludedTags { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether Live TV include tags match provider category names.
+    /// </summary>
+    public bool LiveTvCatalogMatchProviderCategories { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether Live TV include tags match channel name prefixes.
+    /// </summary>
+    public bool LiveTvCatalogMatchChannelPrefixes { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the behavior when no Live TV include tag matches.
+    /// </summary>
+    public string LiveTvCatalogNoMatchBehavior { get; set; } = "Exclude";
+
+    /// <summary>
+    /// Gets or sets Live TV channel-name prefixes that are always excluded.
+    /// </summary>
+    public string LiveTvCatalogExcludedPrefixes { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets regular expressions matched against channel names and category names.
+    /// </summary>
+    public string LiveTvCatalogExcludedPatterns { get; set; } = string.Empty;
+
+    /// <summary>
     /// Gets or sets how Live TV channel selection is interpreted.
     /// In <see cref="LiveChannelSelectionMode.IncludeAll"/> mode the selection arrays are ignored.
     /// In <see cref="LiveChannelSelectionMode.Custom"/> mode an empty <see cref="SelectedLiveCategoryIds"/>

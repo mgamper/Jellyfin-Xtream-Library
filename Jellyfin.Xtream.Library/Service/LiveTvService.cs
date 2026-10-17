@@ -693,12 +693,21 @@ public class LiveTvService : IDisposable
         var config = Plugin.Instance.Configuration;
         ApplyClientTimeout(config);
         var liveTvProviders = ResolveLiveTvProviders(config).ToList();
+        var categoryNames = config.EnableLiveTvCatalogRules
+                            && config.LiveTvCatalogMatchProviderCategories
+            ? await GetCategoryNameMapAsync(cancellationToken).ConfigureAwait(false)
+            : new Dictionary<int, string>();
         var allChannels = new List<LiveStreamInfo>();
 
         foreach (var provider in liveTvProviders)
         {
             var connectionInfo = Plugin.Instance.GetCreds(provider.Index);
-            var providerChannels = await GetFilteredChannelsForProviderAsync(config, connectionInfo, provider.Index, cancellationToken).ConfigureAwait(false);
+            var providerChannels = await GetFilteredChannelsForProviderAsync(
+                config,
+                connectionInfo,
+                provider.Index,
+                categoryNames,
+                cancellationToken).ConfigureAwait(false);
             await StampDispatcharrUuidsAsync(provider.Provider, providerChannels, cancellationToken).ConfigureAwait(false);
             allChannels.AddRange(providerChannels);
         }
@@ -766,6 +775,7 @@ public class LiveTvService : IDisposable
         PluginConfiguration config,
         ConnectionInfo connectionInfo,
         int providerIndex,
+        IReadOnlyDictionary<int, string> categoryNames,
         CancellationToken cancellationToken)
     {
         List<LiveStreamInfo> providerChannels;
@@ -829,6 +839,25 @@ public class LiveTvService : IDisposable
             providerChannels = FilterExcludedChannels(providerChannels, config.ExcludedLiveStreamIds);
         }
 
+        if (config.EnableLiveTvCatalogRules)
+        {
+            int beforeCatalogRules = providerChannels.Count;
+
+            providerChannels = providerChannels
+                .Where(channel => CatalogRuleFilter.ShouldIncludeChannel(
+                    channel.Name,
+                    ResolveChannelCategoryNames(channel, categoryNames),
+                    config))
+                .ToList();
+
+            _logger.LogInformation(
+                "Live TV catalog rules for provider {Provider}: received {Received}, included {Included}, excluded {Excluded}",
+                providerIndex + 1,
+                beforeCatalogRules,
+                providerChannels.Count,
+                beforeCatalogRules - providerChannels.Count);
+        }
+
         // Apply channel overrides
         var overrides = ChannelOverrideParser.Parse(config.ChannelOverrides);
         foreach (var channel in providerChannels)
@@ -844,7 +873,41 @@ public class LiveTvService : IDisposable
     }
 
     /// <summary>
-    /// Picks the fetch strategy from selection mode + selected-category count.
+    /// Resolves all provider category names assigned to a Live TV channel.
+    /// </summary>
+    /// <param name="channel">Channel whose category IDs should be resolved.</param>
+    /// <param name="categoryNames">Map of provider category IDs to names.</param>
+    /// <returns>The category names assigned to the channel.</returns>
+    private static IEnumerable<string?> ResolveChannelCategoryNames(
+        LiveStreamInfo channel,
+        IReadOnlyDictionary<int, string> categoryNames)
+    {
+        var categoryIds = new HashSet<int>();
+
+        if (channel.CategoryId.HasValue)
+        {
+            categoryIds.Add(channel.CategoryId.Value);
+        }
+
+        if (channel.CategoryIds != null)
+        {
+            foreach (var categoryId in channel.CategoryIds)
+            {
+                categoryIds.Add(categoryId);
+            }
+        }
+
+        foreach (var categoryId in categoryIds)
+        {
+            if (categoryNames.TryGetValue(categoryId, out var categoryName))
+            {
+                yield return categoryName;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Picks the fetch strategy from selection mode and selected-category count.
     /// Internal for unit testing.
     /// </summary>
     /// <param name="mode">The configured <see cref="LiveChannelSelectionMode"/>.</param>
