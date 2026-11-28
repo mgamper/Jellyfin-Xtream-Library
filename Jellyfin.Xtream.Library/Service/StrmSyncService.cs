@@ -1661,6 +1661,31 @@ public partial class StrmSyncService
 
             _logger.LogInformation("Batch {Batch}: Found {Count} unique movies", batchIndex + 1, batchMovies.Count);
 
+            // Apply catalog rules before snapshot tracking, metadata lookup and STRM generation.
+            int beforeCatalogFilter = batchMovies.Count;
+
+            batchMovies = batchMovies
+                .Where(movie => CatalogRuleFilter.ShouldIncludeMovie(
+                    movie.Stream.Name,
+                    movie.CategoryIds.Select(categoryId =>
+                        categoryNameById.TryGetValue(categoryId, out var categoryName)
+                            ? categoryName
+                            : string.Empty),
+                    provider))
+                .ToList();
+
+            int excludedByCatalogRules = beforeCatalogFilter - batchMovies.Count;
+
+            if (excludedByCatalogRules > 0)
+            {
+                _logger.LogInformation(
+                    "Movie catalog rules: {Included} included, {Excluded} excluded in batch {Batch}/{Total}",
+                    batchMovies.Count,
+                    excludedByCatalogRules,
+                    batchIndex + 1,
+                    totalBatches);
+            }
+
             // Track all collected movies for snapshot building
             foreach (var (stream, _) in batchMovies)
             {
@@ -2669,6 +2694,9 @@ public partial class StrmSyncService
         var seriesUrlPrefix = $"{connectionInfo.BaseUrl}/series/{connectionInfo.UserName}/{connectionInfo.Password}/";
         var globalConfig = Plugin.Instance.Configuration;
         var categories = await _client.GetSeriesCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
+        var seriesCategoryNameById = categories.ToDictionary(
+            category => category.CategoryId,
+            category => category.CategoryName);
         var processedSeriesIds = new ConcurrentDictionary<int, bool>();
 
         // In Dispatcharr Mode, versions before 2.0.12.0 wrote series STRMs with ids Dispatcharr's
@@ -2947,6 +2975,32 @@ public partial class StrmSyncService
             }
 
             _logger.LogInformation("Batch {Batch}: Found {Count} unique series", batchIndex + 1, batchSeries.Count);
+
+            // Apply series catalog rules before snapshot tracking and provider detail requests.
+            int beforeSeriesCatalogFilter = batchSeries.Count;
+
+            batchSeries = batchSeries
+                .Where(entry => CatalogRuleFilter.ShouldIncludeSeries(
+                    entry.Series.Name,
+                    entry.CategoryIds.Select(categoryId =>
+                        seriesCategoryNameById.TryGetValue(categoryId, out var categoryName)
+                            ? categoryName
+                            : string.Empty),
+                    provider))
+                .ToList();
+
+            int excludedBySeriesCatalogRules =
+                beforeSeriesCatalogFilter - batchSeries.Count;
+
+            if (excludedBySeriesCatalogRules > 0)
+            {
+                _logger.LogInformation(
+                    "Series catalog rules: {Included} included, {Excluded} excluded in batch {Batch}/{Total}",
+                    batchSeries.Count,
+                    excludedBySeriesCatalogRules,
+                    batchIndex + 1,
+                    totalBatches);
+            }
 
             // Track all collected series for snapshot building
             foreach (var (series, _) in batchSeries)
