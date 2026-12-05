@@ -296,8 +296,6 @@ internal static class CatalogRuleFilter
         return true;
     }
 
-    /// <summary>
-
     private static string[] ParseList(string? value)
     {
         return (value ?? string.Empty)

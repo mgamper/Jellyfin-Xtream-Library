@@ -280,7 +280,6 @@ public class ProviderConfig
     public string CatalogExcludedMoviePatterns { get; set; } =
         "\\bvs\\.?\\b\n\\bOlympics?\\b\n\\bBasketball\\b\n\\bSoccer\\b\n\\bUFC\\s+on\\b\n\\bFight\\s+Night\\b\n\\bBundesliga\\b\n\\bPremier\\s+League\\b";
 
-
     /// <summary>
     /// Gets or sets a value indicating whether to download artwork from the provider
     /// for content that could not be matched to TMDb/TVDb.
