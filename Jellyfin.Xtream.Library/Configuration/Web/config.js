@@ -79,6 +79,20 @@ var XtreamLibraryConfig = (function () {
             SeriesCategoriesMode: 'Include',
             MovieFolderMappings: '',
             SeriesFolderMappings: '',
+            EnableCatalogRules: false,
+            CatalogIncludedTags: '',
+            CatalogMatchProviderCategories: true,
+            CatalogMatchTitlePrefixes: true,
+            CatalogNoMatchBehavior: 'Exclude',
+            CatalogExcludedMoviePrefixes: '',
+            CatalogExcludedMoviePatterns: '',
+            EnableSeriesCatalogRules: false,
+            SeriesCatalogIncludedTags: '',
+            SeriesCatalogMatchProviderCategories: true,
+            SeriesCatalogMatchTitlePrefixes: true,
+            SeriesCatalogNoMatchBehavior: 'Exclude',
+            SeriesCatalogExcludedPrefixes: '',
+            SeriesCatalogExcludedPatterns: '',
             TmdbFolderIdOverrides: '',
             TvdbFolderIdOverrides: '',
             CustomTitleRemoveTerms: '',
@@ -198,6 +212,22 @@ var XtreamLibraryConfig = (function () {
         document.getElementById('selMovieCategoriesMode').value = p.MovieCategoriesMode || 'Include';
         document.getElementById('selSeriesCategoriesMode').value = p.SeriesCategoriesMode || 'Include';
 
+        document.getElementById('chkEnableCatalogRules').checked = p.EnableCatalogRules === true;
+        document.getElementById('txtCatalogIncludedTags').value = p.CatalogIncludedTags || '';
+        document.getElementById('chkCatalogMatchProviderCategories').checked = p.CatalogMatchProviderCategories !== false;
+        document.getElementById('chkCatalogMatchTitlePrefixes').checked = p.CatalogMatchTitlePrefixes !== false;
+        document.getElementById('selCatalogNoMatchBehavior').value = p.CatalogNoMatchBehavior || 'Exclude';
+        document.getElementById('txtCatalogExcludedMoviePrefixes').value = p.CatalogExcludedMoviePrefixes || '';
+        document.getElementById('txtCatalogExcludedMoviePatterns').value = p.CatalogExcludedMoviePatterns || '';
+
+        document.getElementById('chkEnableSeriesCatalogRules').checked = p.EnableSeriesCatalogRules === true;
+        document.getElementById('txtSeriesCatalogIncludedTags').value = p.SeriesCatalogIncludedTags || '';
+        document.getElementById('chkSeriesCatalogMatchProviderCategories').checked = p.SeriesCatalogMatchProviderCategories !== false;
+        document.getElementById('chkSeriesCatalogMatchTitlePrefixes').checked = p.SeriesCatalogMatchTitlePrefixes !== false;
+        document.getElementById('selSeriesCatalogNoMatchBehavior').value = p.SeriesCatalogNoMatchBehavior || 'Exclude';
+        document.getElementById('txtSeriesCatalogExcludedPrefixes').value = p.SeriesCatalogExcludedPrefixes || '';
+        document.getElementById('txtSeriesCatalogExcludedPatterns').value = p.SeriesCatalogExcludedPatterns || '';
+
         self.vodFolderDefinitions = self.parseFolderMappings(p.MovieFolderMappings);
         self.seriesFolderDefinitions = self.parseFolderMappings(p.SeriesFolderMappings);
 
@@ -269,6 +299,22 @@ var XtreamLibraryConfig = (function () {
 
         p.MovieCategoriesMode = document.getElementById('selMovieCategoriesMode').value;
         p.SeriesCategoriesMode = document.getElementById('selSeriesCategoriesMode').value;
+
+        p.EnableCatalogRules = document.getElementById('chkEnableCatalogRules').checked;
+        p.CatalogIncludedTags = document.getElementById('txtCatalogIncludedTags').value;
+        p.CatalogMatchProviderCategories = document.getElementById('chkCatalogMatchProviderCategories').checked;
+        p.CatalogMatchTitlePrefixes = document.getElementById('chkCatalogMatchTitlePrefixes').checked;
+        p.CatalogNoMatchBehavior = document.getElementById('selCatalogNoMatchBehavior').value;
+        p.CatalogExcludedMoviePrefixes = document.getElementById('txtCatalogExcludedMoviePrefixes').value;
+        p.CatalogExcludedMoviePatterns = document.getElementById('txtCatalogExcludedMoviePatterns').value;
+
+        p.EnableSeriesCatalogRules = document.getElementById('chkEnableSeriesCatalogRules').checked;
+        p.SeriesCatalogIncludedTags = document.getElementById('txtSeriesCatalogIncludedTags').value;
+        p.SeriesCatalogMatchProviderCategories = document.getElementById('chkSeriesCatalogMatchProviderCategories').checked;
+        p.SeriesCatalogMatchTitlePrefixes = document.getElementById('chkSeriesCatalogMatchTitlePrefixes').checked;
+        p.SeriesCatalogNoMatchBehavior = document.getElementById('selSeriesCatalogNoMatchBehavior').value;
+        p.SeriesCatalogExcludedPrefixes = document.getElementById('txtSeriesCatalogExcludedPrefixes').value;
+        p.SeriesCatalogExcludedPatterns = document.getElementById('txtSeriesCatalogExcludedPatterns').value;
 
         var movieMode = document.getElementById('selMovieFolderMode').value;
         var seriesMode = document.getElementById('selSeriesFolderMode').value;
