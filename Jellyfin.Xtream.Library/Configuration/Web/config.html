@@ -796,6 +796,22 @@
                             </div>
                             <div class="checkboxContainer checkboxContainer-withDescription">
                                 <label class="emby-checkbox-label">
+                                    <input is="emby-checkbox"
+                                           type="checkbox"
+                                           id="chkLightweightMovieSync"
+                                           name="LightweightMovieSync" />
+                                    <span>Lightweight Movie Sync</span>
+                                </label>
+                                <div class="fieldDescription checkboxFieldDescription">
+                                    Reduces provider load by avoiding individual detail requests for every movie.
+                                    Enable this if large movie syncs cause HTTP 403, 429 or 502 errors, timeouts,
+                                    or temporary connection problems. Provider TMDb grouping, proactive movie
+                                    media information and Dispatcharr movie discovery are disabled while enabled.
+                                    Series synchronization is not affected.
+                                </div>
+                            </div>
+                            <div class="checkboxContainer checkboxContainer-withDescription">
+                                <label class="emby-checkbox-label">
                                     <input is="emby-checkbox" type="checkbox" id="chkGroupMoviesByTmdbId" name="GroupMoviesByTmdbId" />
                                     <span>Group movies with the same TMDB id into one folder</span>
                                 </label>
