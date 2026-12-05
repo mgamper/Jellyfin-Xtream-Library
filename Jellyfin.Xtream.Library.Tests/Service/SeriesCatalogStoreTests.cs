@@ -5,6 +5,8 @@ using System.Threading.Tasks;
 using Jellyfin.Xtream.Library.Service;
 using Jellyfin.Xtream.Library.Service.Models;
 using MediaBrowser.Controller;
+using MediaBrowser.Controller.Plugins;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
@@ -122,6 +124,27 @@ public class SeriesCatalogStoreTests : IDisposable
         Assert.Contains(10, loaded.Series[12345].CategoryIds);
         Assert.Contains(20, loaded.Series[12345].CategoryIds);
         Assert.Contains(30, loaded.Series[12345].CategoryIds);
+    }
+
+    [Fact]
+    public void PluginServiceRegistrator_RegistersSeriesCatalogStoreAsSingleton()
+    {
+        var appPaths = new Mock<IServerApplicationPaths>();
+        appPaths.Setup(paths => paths.DataPath).Returns(_tempDirectory);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(appPaths.Object);
+        new PluginServiceRegistrator().RegisterServices(
+            services,
+            new Mock<IServerApplicationHost>().Object);
+
+        using var serviceProvider = services.BuildServiceProvider();
+
+        var first = serviceProvider.GetRequiredService<SeriesCatalogStore>();
+        var second = serviceProvider.GetRequiredService<SeriesCatalogStore>();
+
+        Assert.Same(first, second);
     }
 
     private static SeriesCatalogSnapshot CreateCatalog()

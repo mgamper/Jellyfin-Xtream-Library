@@ -34,6 +34,7 @@ using Jellyfin.Xtream.Library.Service.Models;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json;
 
 namespace Jellyfin.Xtream.Library.Service;
@@ -77,6 +78,7 @@ public partial class StrmSyncService
     private readonly ILibraryManager _libraryManager;
     private readonly IMetadataLookupService _metadataLookup;
     private readonly SnapshotService _snapshotService;
+    private readonly SeriesCatalogStore _seriesCatalogStore;
     private readonly LiveTvService _liveTvService;
     private readonly IServerApplicationPaths _appPaths;
     private readonly ILogger<StrmSyncService> _logger;
@@ -99,7 +101,49 @@ public partial class StrmSyncService
     /// <param name="libraryManager">The Jellyfin library manager.</param>
     /// <param name="metadataLookup">The metadata lookup service.</param>
     /// <param name="snapshotService">The snapshot persistence service.</param>
+    /// <param name="seriesCatalogStore">The lightweight series catalog persistence service.</param>
     /// <param name="liveTvService">The Live TV service (used to refresh channels at the end of sync).</param>
+    /// <param name="appPaths">The application paths service.</param>
+    /// <param name="logger">The logger instance.</param>
+    public StrmSyncService(
+        IXtreamClient client,
+        IDispatcharrClient dispatcharrClient,
+        ILibraryManager libraryManager,
+        IMetadataLookupService metadataLookup,
+        SnapshotService snapshotService,
+        SeriesCatalogStore seriesCatalogStore,
+        LiveTvService liveTvService,
+        IServerApplicationPaths appPaths,
+        ILogger<StrmSyncService> logger)
+    {
+        _client = client;
+        _dispatcharrClient = dispatcharrClient;
+        _libraryManager = libraryManager;
+        _metadataLookup = metadataLookup;
+        _snapshotService = snapshotService;
+        _seriesCatalogStore = seriesCatalogStore;
+        _liveTvService = liveTvService;
+        _appPaths = appPaths;
+        _logger = logger;
+
+        // Restore LastSyncResult from disk so the dashboard shows
+        // the most recent sync result immediately after restart.
+        lock (_syncHistoryLock)
+        {
+            EnsureHistoryLoaded();
+        }
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="StrmSyncService"/> class using the
+    /// application paths to create a series catalog store.
+    /// </summary>
+    /// <param name="client">The Xtream API client.</param>
+    /// <param name="dispatcharrClient">The Dispatcharr REST API client.</param>
+    /// <param name="libraryManager">The Jellyfin library manager.</param>
+    /// <param name="metadataLookup">The metadata lookup service.</param>
+    /// <param name="snapshotService">The snapshot persistence service.</param>
+    /// <param name="liveTvService">The Live TV service.</param>
     /// <param name="appPaths">The application paths service.</param>
     /// <param name="logger">The logger instance.</param>
     public StrmSyncService(
@@ -111,22 +155,17 @@ public partial class StrmSyncService
         LiveTvService liveTvService,
         IServerApplicationPaths appPaths,
         ILogger<StrmSyncService> logger)
+        : this(
+            client,
+            dispatcharrClient,
+            libraryManager,
+            metadataLookup,
+            snapshotService,
+            new SeriesCatalogStore(appPaths, NullLogger<SeriesCatalogStore>.Instance),
+            liveTvService,
+            appPaths,
+            logger)
     {
-        _client = client;
-        _dispatcharrClient = dispatcharrClient;
-        _libraryManager = libraryManager;
-        _metadataLookup = metadataLookup;
-        _snapshotService = snapshotService;
-        _liveTvService = liveTvService;
-        _appPaths = appPaths;
-        _logger = logger;
-
-        // Restore LastSyncResult from disk so the dashboard shows
-        // the most recent sync result immediately after restart.
-        lock (_syncHistoryLock)
-        {
-            EnsureHistoryLoaded();
-        }
     }
 
     /// <summary>
@@ -762,6 +801,7 @@ public partial class StrmSyncService
                     {
                         _logger.LogInformation("Syncing series content...");
                         await SyncSeriesAsync(
+                            providerIndex,
                             provider,
                             seriesPath,
                             claimedPaths,
@@ -806,6 +846,7 @@ public partial class StrmSyncService
             {
                 _logger.LogInformation("Syncing series content (sequential mode)...");
                 await SyncSeriesAsync(
+                    providerIndex,
                     provider,
                     seriesPath,
                     claimedPaths,
@@ -2690,7 +2731,43 @@ public partial class StrmSyncService
         CurrentProgress.MoviePhase = string.Empty;
     }
 
+    private static void ReplaceSeriesCatalogCategory(
+        SeriesCatalogSnapshot catalog,
+        int categoryId,
+        string categoryName,
+        IEnumerable<Series> listedSeries)
+    {
+        foreach (var entry in catalog.Series.Values)
+        {
+            entry.CategoryIds.Remove(categoryId);
+        }
+
+        foreach (var series in listedSeries)
+        {
+            if (!catalog.Series.TryGetValue(series.SeriesId, out var entry))
+            {
+                entry = new SeriesCatalogEntry { SeriesId = series.SeriesId };
+                catalog.Series[series.SeriesId] = entry;
+            }
+
+            entry.Name = series.Name;
+            entry.Cover = series.Cover;
+            entry.CategoryIds.Add(categoryId);
+        }
+
+        foreach (var seriesId in catalog.Series
+            .Where(pair => pair.Value.CategoryIds.Count == 0)
+            .Select(pair => pair.Key)
+            .ToList())
+        {
+            catalog.Series.Remove(seriesId);
+        }
+
+        catalog.Categories[categoryId] = categoryName;
+    }
+
     private async Task SyncSeriesAsync(
+        int providerIndex,
         ProviderConfig provider,
         string seriesPath,
         ConcurrentDictionary<string, byte> claimedPaths,
@@ -2705,6 +2782,13 @@ public partial class StrmSyncService
         CancellationToken cancellationToken)
     {
         var connectionInfo = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        var providerKey = SnapshotService.BuildProviderKey(providerIndex, provider.BaseUrl);
+        var seriesCatalog = await _seriesCatalogStore.LoadAsync(providerKey, cancellationToken).ConfigureAwait(false)
+            ?? new SeriesCatalogSnapshot();
+        seriesCatalog.ProviderKey = providerKey;
+        seriesCatalog.CreatedAt = DateTime.UtcNow;
+        seriesCatalog.Categories ??= new Dictionary<int, string>();
+        seriesCatalog.Series ??= new Dictionary<int, SeriesCatalogEntry>();
 
         // Every episode URL this provider writes starts with this (see the write loop below).
         var seriesUrlPrefix = $"{connectionInfo.BaseUrl}/series/{connectionInfo.UserName}/{connectionInfo.Password}/";
@@ -2713,6 +2797,25 @@ public partial class StrmSyncService
         var seriesCategoryNameById = categories.ToDictionary(
             category => category.CategoryId,
             category => category.CategoryName);
+        if (seriesCategoryNameById.Count > 0)
+        {
+            seriesCatalog.Categories = new Dictionary<int, string>(seriesCategoryNameById);
+            var currentCategoryIds = seriesCategoryNameById.Keys.ToHashSet();
+            foreach (var catalogEntry in seriesCatalog.Series.Values)
+            {
+                catalogEntry.CategoryIds ??= [];
+                catalogEntry.CategoryIds.RemoveWhere(categoryId => !currentCategoryIds.Contains(categoryId));
+            }
+
+            foreach (var seriesId in seriesCatalog.Series
+                .Where(pair => pair.Value.CategoryIds.Count == 0)
+                .Select(pair => pair.Key)
+                .ToList())
+            {
+                seriesCatalog.Series.Remove(seriesId);
+            }
+        }
+
         var processedSeriesIds = new ConcurrentDictionary<int, bool>();
 
         // In Dispatcharr Mode, versions before 2.0.12.0 wrote series STRMs with ids Dispatcharr's
@@ -2935,6 +3038,7 @@ public partial class StrmSyncService
             var batchSeries = new List<(Series Series, HashSet<int> CategoryIds)>();
             var batchCategoryMap = new ConcurrentDictionary<int, HashSet<int>>();
             var seriesBag = new ConcurrentBag<(Series Series, int CategoryId)>();
+            var seriesListingsByCategory = new ConcurrentDictionary<int, List<Series>>();
 
             await Parallel.ForEachAsync(
                 batchCategories,
@@ -2950,6 +3054,7 @@ public partial class StrmSyncService
                         var seriesList = await _client.GetSeriesByCategoryAsync(connectionInfo, category.CategoryId, ct)
                             .ConfigureAwait(false);
                         categoryItemCounts[category.CategoryId] = seriesList.Count;
+                        seriesListingsByCategory[category.CategoryId] = seriesList;
                         foreach (var series in seriesList)
                         {
                             if (ContentExclusionFilter.IsExcluded(excludedSeriesSet, series.SeriesId))
@@ -2971,6 +3076,18 @@ public partial class StrmSyncService
                         failedCategoryIds.TryAdd(category.CategoryId, 0);
                     }
                 }).ConfigureAwait(false);
+
+            foreach (var category in batchCategories)
+            {
+                if (seriesListingsByCategory.TryGetValue(category.CategoryId, out var seriesList))
+                {
+                    ReplaceSeriesCatalogCategory(
+                        seriesCatalog,
+                        category.CategoryId,
+                        category.CategoryName,
+                        seriesList);
+                }
+            }
 
             // Process collected series to build category membership
             foreach (var (series, categoryId) in seriesBag)
@@ -2996,13 +3113,21 @@ public partial class StrmSyncService
             int beforeSeriesCatalogFilter = batchSeries.Count;
 
             batchSeries = batchSeries
-                .Where(entry => CatalogRuleFilter.ShouldIncludeSeries(
-                    entry.Series.Name,
-                    entry.CategoryIds.Select(categoryId =>
-                        seriesCategoryNameById.TryGetValue(categoryId, out var categoryName)
-                            ? categoryName
-                            : string.Empty),
-                    provider))
+                .Where(entry =>
+                {
+                    if (!seriesCatalog.Series.ContainsKey(entry.Series.SeriesId))
+                    {
+                        return false;
+                    }
+
+                    return CatalogRuleFilter.ShouldIncludeSeries(
+                        entry.Series.Name,
+                        entry.CategoryIds.Select(categoryId =>
+                            seriesCatalog.Categories.TryGetValue(categoryId, out var categoryName)
+                                ? categoryName
+                                : string.Empty),
+                        provider);
+                })
                 .ToList();
 
             int excludedBySeriesCatalogRules =
@@ -3786,6 +3911,27 @@ public partial class StrmSyncService
             },
             (id, entry) => KeepExistingSeriesFiles(entry.Name, provider, seriesPath, [entry.CategoryId], folderMappings, seriesFolderLookup, syncedFiles));
         result.SeriesKeptForUnreadCategories += keptForUnread;
+
+        if (seriesCategoryNameById.Count == 0)
+        {
+            _logger.LogWarning(
+                "Provider {Provider} returned no series categories; keeping the previous lightweight catalog",
+                provider.Name);
+        }
+        else if (categories.Count == 0 || failedCategoryIds.Count < categories.Count)
+        {
+            await _seriesCatalogStore.SaveAsync(seriesCatalog, cancellationToken).ConfigureAwait(false);
+            _logger.LogInformation(
+                "Saved lightweight series catalog for provider {Provider} ({SeriesCount} series)",
+                provider.Name,
+                seriesCatalog.Series.Count);
+        }
+        else
+        {
+            _logger.LogWarning(
+                "All selected series categories failed for provider {Provider}; keeping the previous lightweight catalog",
+                provider.Name);
+        }
 
         // Update result with thread-safe counters
         result.SeriesCreated += seriesCreated;

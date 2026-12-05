@@ -115,8 +115,11 @@ Core synchronization logic:
    - Tracks processed stream IDs to skip duplicates across categories
 
 2. **Series Sync** (`SyncSeriesAsync` → `SyncSingleSeriesAsync`)
-   - Fetches series categories
-   - For each series, fetches episode list
+   - Loads the provider-specific lightweight series catalog
+   - Fetches series categories and listings, refreshing catalog titles, covers, and category IDs from those responses
+   - Applies series catalog rules before requesting episode details
+   - Requests episode details only for series that continue through the import pipeline
+   - Persists the refreshed catalog atomically, retaining data for categories not fetched successfully
    - Creates folder structure: `Series/{Name} ({Year})/Season N/`
    - Writes episode STRM files with format: `{Show} - S{NN}E{NN} - {Title}.strm`
 
@@ -191,12 +194,16 @@ Jellyfin scheduled task wrapper:
          │      │
          │      ├─▶ Filter categories by SelectedSeriesCategoryIds (if not empty)
          │      │
-         │      └─▶ For each selected category:
-         │           └─▶ XtreamClient.GetSeriesByCategoryAsync()
-         │                └─▶ Skip series in ExcludedSeriesIds (ContentExclusionFilter)
-         │                └─▶ For each series:
-         │                     └─▶ XtreamClient.GetSeriesStreamsBySeriesAsync()
-         │                          └─▶ Create season folders + Write STRM files
+         │      ├─▶ For each selected category:
+         │      │    └─▶ XtreamClient.GetSeriesByCategoryAsync()
+         │      │         └─▶ Refresh provider SeriesCatalogSnapshot from listing fields
+         │      │         └─▶ Skip series in ExcludedSeriesIds (ContentExclusionFilter)
+         │      │         └─▶ Apply Series catalog rules before detail requests
+         │      │         └─▶ For each included series:
+         │      │              └─▶ XtreamClient.GetSeriesStreamsBySeriesAsync()
+         │      │                   └─▶ Create season folders + Write STRM files
+         │      │
+         │      └─▶ Persist provider-specific SeriesCatalogSnapshot
          │
          ├──▶ Delete orphaned files (if CleanupOrphans)
          │

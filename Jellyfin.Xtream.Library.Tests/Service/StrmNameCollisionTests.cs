@@ -16,6 +16,7 @@ using FluentAssertions;
 using Jellyfin.Xtream.Library.Client;
 using Jellyfin.Xtream.Library.Client.Models;
 using Jellyfin.Xtream.Library.Service;
+using Jellyfin.Xtream.Library.Service.Models;
 using Jellyfin.Xtream.Library.Tests.Helpers;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
@@ -2296,6 +2297,166 @@ public class StrmNameCollisionTests : IDisposable
     private void VodInfoWithTmdbId(int streamId, string tmdbId)
         => _client.Setup(c => c.GetVodInfoAsync(It.IsAny<ConnectionInfo>(), streamId, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new VodInfoResponse { Info = new VodInfoDetails { TmdbId = tmdbId } });
+
+    [Fact]
+    public async Task SeriesSync_PersistsReusesAndRefreshesProviderCatalogCategoryMembership()
+    {
+        _client.Setup(c => c.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category>
+            {
+                new() { CategoryId = 1, CategoryName = "Drama" },
+                new() { CategoryId = 2, CategoryName = "Featured" },
+            });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series>
+            {
+                new() { SeriesId = 7, Name = "Catalog Show", Cover = "https://example.test/cover.jpg" },
+            });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 2, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series>
+            {
+                new() { SeriesId = 7, Name = "Catalog Show", Cover = "https://example.test/cover.jpg" },
+            });
+        _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 7, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SeriesStreamInfo { Episodes = new Dictionary<int, ICollection<Episode>>() });
+
+        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false)
+            .ConfigureAwait(true);
+
+        var catalogStore = CreateSeriesCatalogStore();
+        var providerKey = SnapshotService.BuildProviderKey(0, "http://provider0.test");
+        var firstCatalog = await catalogStore.LoadAsync(providerKey).ConfigureAwait(true);
+
+        firstCatalog.Should().NotBeNull();
+        firstCatalog!.Series.Should().ContainKey(7);
+        firstCatalog.Series[7].Name.Should().Be("Catalog Show");
+        firstCatalog.Series[7].Cover.Should().Be("https://example.test/cover.jpg");
+        firstCatalog.Series[7].CategoryIds.Should().BeEquivalentTo([1, 2]);
+
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series>
+            {
+                new() { SeriesId = 7, Name = "Catalog Show Updated", Cover = "https://example.test/updated.jpg" },
+            });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 2, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("Category temporarily unavailable"));
+
+        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false)
+            .ConfigureAwait(true);
+
+        var refreshedCatalog = await catalogStore.LoadAsync(providerKey).ConfigureAwait(true);
+
+        refreshedCatalog.Should().NotBeNull();
+        refreshedCatalog!.Series.Should().ContainKey(7);
+        refreshedCatalog.Series[7].Name.Should().Be("Catalog Show Updated");
+        refreshedCatalog.Series[7].Cover.Should().Be("https://example.test/updated.jpg");
+        refreshedCatalog.Series[7].CategoryIds.Should().BeEquivalentTo([1, 2]);
+        refreshedCatalog.Categories.Should().ContainKey(1).And.ContainKey(2);
+
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 2, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+
+        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false)
+            .ConfigureAwait(true);
+
+        var replacedCatalog = await catalogStore.LoadAsync(providerKey).ConfigureAwait(true);
+
+        replacedCatalog.Should().NotBeNull();
+        replacedCatalog!.Series[7].CategoryIds.Should().BeEquivalentTo([1]);
+    }
+
+    [Fact]
+    public async Task SeriesCatalogRules_ExcludeSeriesBeforeDetailRequests()
+    {
+        _configure = provider =>
+        {
+            provider.EnableSeriesCatalogRules = true;
+            provider.SeriesCatalogIncludedTags = "Drama";
+            provider.SeriesCatalogMatchProviderCategories = true;
+            provider.SeriesCatalogMatchTitlePrefixes = false;
+        };
+        _client.Setup(c => c.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category>
+            {
+                new() { CategoryId = 1, CategoryName = "Drama" },
+                new() { CategoryId = 2, CategoryName = "Comedy" },
+            });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series> { new() { SeriesId = 7, Name = "Drama Show" } });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 2, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series> { new() { SeriesId = 8, Name = "Comedy Show" } });
+        _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 7, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SeriesStreamInfo { Episodes = new Dictionary<int, ICollection<Episode>>() });
+
+        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false)
+            .ConfigureAwait(true);
+
+        _client.Verify(
+            client => client.GetSeriesStreamsBySeriesAsync(
+                It.IsAny<ConnectionInfo>(),
+                7,
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        _client.Verify(
+            client => client.GetSeriesStreamsBySeriesAsync(
+                It.IsAny<ConnectionInfo>(),
+                8,
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task SeriesCatalogRules_Disabled_PreservesSeriesImportBehavior()
+    {
+        _configure = provider =>
+        {
+            provider.EnableSeriesCatalogRules = false;
+            provider.SeriesCatalogIncludedTags = "Drama";
+            provider.SeriesCatalogMatchProviderCategories = true;
+            provider.SeriesCatalogMatchTitlePrefixes = false;
+        };
+        _client.Setup(c => c.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 1, CategoryName = "Comedy" } });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series> { new() { SeriesId = 8, Name = "Comedy Show" } });
+        _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 8, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SeriesStreamInfo
+            {
+                Seasons = new List<Season> { new() { SeasonNumber = 1 } },
+                Episodes = new Dictionary<int, ICollection<Episode>>
+                {
+                    [1] =
+                    [
+                        new Episode
+                        {
+                            EpisodeId = 801,
+                            EpisodeNum = 1,
+                            Season = 1,
+                            Title = "Pilot",
+                            ContainerExtension = "mkv",
+                        },
+                    ],
+                },
+            });
+
+        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false)
+            .ConfigureAwait(true);
+
+        _client.Verify(
+            client => client.GetSeriesStreamsBySeriesAsync(
+                It.IsAny<ConnectionInfo>(),
+                8,
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        EpisodeFiles("Comedy Show").Should().ContainSingle();
+    }
+
+    private SeriesCatalogStore CreateSeriesCatalogStore()
+    {
+        var appPaths = new Mock<IServerApplicationPaths>();
+        appPaths.Setup(paths => paths.DataPath).Returns(_libraryPath);
+        return new SeriesCatalogStore(appPaths.Object, NullLogger<SeriesCatalogStore>.Instance);
+    }
 
     private Task<SyncResult> RunMovieSyncAsync(params StreamInfo[] streams)
         => RunMovieSyncAsync(streams, useShippedDefaults: false);
