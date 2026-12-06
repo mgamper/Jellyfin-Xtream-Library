@@ -12,7 +12,7 @@ namespace Jellyfin.Xtream.Library.Service;
 /// <summary>
 /// Persists the lightweight provider series catalog used for local searching.
 /// </summary>
-public class SeriesCatalogStore
+public class SeriesCatalogStore : ISeriesCatalogStore
 {
     private readonly IServerApplicationPaths _appPaths;
     private readonly ILogger<SeriesCatalogStore> _logger;
@@ -82,7 +82,7 @@ public class SeriesCatalogStore
     /// Atomically saves a lightweight series catalog.
     /// </summary>
     /// <param name="snapshot">Catalog to save.</param>
-    /// <returns>The stored series catalog, or null when no catalog is available.</returns>
+    /// <returns>A task representing the asynchronous operation.</returns>
     /// <param name="cancellationToken">Cancellation token.</param>
     public async Task SaveAsync(
         SeriesCatalogSnapshot snapshot,

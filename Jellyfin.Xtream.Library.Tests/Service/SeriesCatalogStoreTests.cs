@@ -143,8 +143,10 @@ public class SeriesCatalogStoreTests : IDisposable
 
         var first = serviceProvider.GetRequiredService<SeriesCatalogStore>();
         var second = serviceProvider.GetRequiredService<SeriesCatalogStore>();
+        var catalogService = serviceProvider.GetRequiredService<ISeriesCatalogStore>();
 
         Assert.Same(first, second);
+        Assert.Same(first, catalogService);
     }
 
     private static SeriesCatalogSnapshot CreateCatalog()

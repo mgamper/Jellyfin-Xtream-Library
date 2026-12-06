@@ -60,6 +60,7 @@ public class StrmSyncServiceDispatcharrModeTests
             new Mock<ILibraryManager>().Object,
             new Mock<IMetadataLookupService>().Object,
             snapshotService,
+            new SeriesCatalogStore(appPathsMock.Object, NullLogger<SeriesCatalogStore>.Instance),
             liveTvService,
             appPathsMock.Object,
             NullLogger<StrmSyncService>.Instance);

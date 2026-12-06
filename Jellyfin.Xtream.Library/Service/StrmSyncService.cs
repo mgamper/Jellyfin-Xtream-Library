@@ -34,7 +34,6 @@ using Jellyfin.Xtream.Library.Service.Models;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json;
 
 namespace Jellyfin.Xtream.Library.Service;
@@ -78,7 +77,7 @@ public partial class StrmSyncService
     private readonly ILibraryManager _libraryManager;
     private readonly IMetadataLookupService _metadataLookup;
     private readonly SnapshotService _snapshotService;
-    private readonly SeriesCatalogStore _seriesCatalogStore;
+    private readonly ISeriesCatalogStore _seriesCatalogStore;
     private readonly LiveTvService _liveTvService;
     private readonly IServerApplicationPaths _appPaths;
     private readonly ILogger<StrmSyncService> _logger;
@@ -111,7 +110,7 @@ public partial class StrmSyncService
         ILibraryManager libraryManager,
         IMetadataLookupService metadataLookup,
         SnapshotService snapshotService,
-        SeriesCatalogStore seriesCatalogStore,
+        ISeriesCatalogStore seriesCatalogStore,
         LiveTvService liveTvService,
         IServerApplicationPaths appPaths,
         ILogger<StrmSyncService> logger)
@@ -132,40 +131,6 @@ public partial class StrmSyncService
         {
             EnsureHistoryLoaded();
         }
-    }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="StrmSyncService"/> class using the
-    /// application paths to create a series catalog store.
-    /// </summary>
-    /// <param name="client">The Xtream API client.</param>
-    /// <param name="dispatcharrClient">The Dispatcharr REST API client.</param>
-    /// <param name="libraryManager">The Jellyfin library manager.</param>
-    /// <param name="metadataLookup">The metadata lookup service.</param>
-    /// <param name="snapshotService">The snapshot persistence service.</param>
-    /// <param name="liveTvService">The Live TV service.</param>
-    /// <param name="appPaths">The application paths service.</param>
-    /// <param name="logger">The logger instance.</param>
-    public StrmSyncService(
-        IXtreamClient client,
-        IDispatcharrClient dispatcharrClient,
-        ILibraryManager libraryManager,
-        IMetadataLookupService metadataLookup,
-        SnapshotService snapshotService,
-        LiveTvService liveTvService,
-        IServerApplicationPaths appPaths,
-        ILogger<StrmSyncService> logger)
-        : this(
-            client,
-            dispatcharrClient,
-            libraryManager,
-            metadataLookup,
-            snapshotService,
-            new SeriesCatalogStore(appPaths, NullLogger<SeriesCatalogStore>.Instance),
-            liveTvService,
-            appPaths,
-            logger)
-    {
     }
 
     /// <summary>
@@ -2739,6 +2704,7 @@ public partial class StrmSyncService
     {
         foreach (var entry in catalog.Series.Values)
         {
+            entry.CategoryIds ??= [];
             entry.CategoryIds.Remove(categoryId);
         }
 
@@ -2793,8 +2759,8 @@ public partial class StrmSyncService
         // Every episode URL this provider writes starts with this (see the write loop below).
         var seriesUrlPrefix = $"{connectionInfo.BaseUrl}/series/{connectionInfo.UserName}/{connectionInfo.Password}/";
         var globalConfig = Plugin.Instance.Configuration;
-        var categories = await _client.GetSeriesCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
-        var seriesCategoryNameById = categories.ToDictionary(
+        var allCategories = await _client.GetSeriesCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
+        var seriesCategoryNameById = allCategories.ToDictionary(
             category => category.CategoryId,
             category => category.CategoryName);
         if (seriesCategoryNameById.Count > 0)
@@ -2865,8 +2831,8 @@ public partial class StrmSyncService
                 provider.Name);
         }
 
-        var filteredCategories = categories.Where(c => selection.ShouldSync(c.CategoryId)).ToList();
-        var skippedCount = categories.Count - filteredCategories.Count;
+        var filteredCategories = allCategories.Where(c => selection.ShouldSync(c.CategoryId)).ToList();
+        var skippedCount = allCategories.Count - filteredCategories.Count;
         if (skippedCount > 0)
         {
             _logger.LogInformation("Filtering Series categories: {Selected} selected, {Skipped} skipped", filteredCategories.Count, skippedCount);
@@ -2875,7 +2841,7 @@ public partial class StrmSyncService
         // Warn about non-existent category IDs. The wording differs by mode: in Multiple folder
         // mode there is no "selected categories" list on screen, there are folders with categories
         // assigned to them.
-        var existingCategoryIds = categories.Select(c => c.CategoryId).ToHashSet();
+        var existingCategoryIds = allCategories.Select(c => c.CategoryId).ToHashSet();
         var missingIds = selection.ConfiguredIds.Where(id => !existingCategoryIds.Contains(id)).ToList();
         if (missingIds.Count > 0)
         {
@@ -2907,7 +2873,7 @@ public partial class StrmSyncService
             }
         }
 
-        categories = filteredCategories;
+        var categories = filteredCategories;
 
         // Determine batch size - 0 means process all at once (legacy behavior).
         // Math.Max keeps the division below defined when the selection resolves to no categories
@@ -3009,11 +2975,113 @@ public partial class StrmSyncService
         // Build the per-provider Series exclusion set once; read-only inside the parallel fetch.
         var excludedSeriesSet = ContentExclusionFilter.BuildSet(provider.ExcludedSeriesIds);
 
-        // What each category answered, as for movies (GitHub #171).
+        // Category listing results are collected provider-wide before selecting series for import.
+        // This keeps cross-category rules and folder mappings correct even across batch boundaries.
         var categoryItemCounts = new ConcurrentDictionary<int, int>();
         var failedCategoryIds = new ConcurrentDictionary<int, byte>();
+        var providerSeries = new Dictionary<int, (Series Series, HashSet<int> CategoryIds)>();
+        int successfulCategoryListings = 0;
+        var listingBatchSize = provider.CategoryBatchSize > 0
+            ? provider.CategoryBatchSize
+            : Math.Max(1, allCategories.Count);
+        var listingBatchCount = (int)Math.Ceiling((double)allCategories.Count / listingBatchSize);
 
-        // Process categories in batches to reduce memory usage
+        // Build the complete lightweight catalog from every provider category. Import selection
+        // is deliberately applied only after this provider-wide listing pass.
+        for (int listingBatchIndex = 0; listingBatchIndex < listingBatchCount; listingBatchIndex++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var listingCategories = allCategories
+                .Skip(listingBatchIndex * listingBatchSize)
+                .Take(listingBatchSize)
+                .ToList();
+            var listingsByCategory = new ConcurrentDictionary<int, List<Series>>();
+
+            CurrentProgress.SeriesPhase =
+                $"Listing provider series catalog ({listingBatchIndex + 1}/{listingBatchCount})";
+
+            await Parallel.ForEachAsync(
+                listingCategories,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = parallelism,
+                    CancellationToken = cancellationToken,
+                },
+                async (category, ct) =>
+                {
+                    try
+                    {
+                        var seriesList = await _client.GetSeriesByCategoryAsync(
+                            connectionInfo,
+                            category.CategoryId,
+                            ct).ConfigureAwait(false);
+                        categoryItemCounts[category.CategoryId] = seriesList.Count;
+                        listingsByCategory[category.CategoryId] = seriesList;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(
+                            ex,
+                            "Failed to fetch series for category {CategoryId} ({CategoryName})",
+                            category.CategoryId,
+                            category.CategoryName);
+                        Interlocked.Increment(ref errors);
+                        failedCategoryIds.TryAdd(category.CategoryId, 0);
+                    }
+                }).ConfigureAwait(false);
+
+            foreach (var category in listingCategories)
+            {
+                if (!listingsByCategory.TryGetValue(category.CategoryId, out var seriesList))
+                {
+                    continue;
+                }
+
+                successfulCategoryListings++;
+                ReplaceSeriesCatalogCategory(
+                    seriesCatalog,
+                    category.CategoryId,
+                    category.CategoryName,
+                    seriesList);
+
+                foreach (var series in seriesList)
+                {
+                    if (providerSeries.TryGetValue(series.SeriesId, out var existing))
+                    {
+                        existing.Series = series;
+                        existing.CategoryIds.Add(category.CategoryId);
+                        providerSeries[series.SeriesId] = existing;
+                    }
+                    else
+                    {
+                        providerSeries[series.SeriesId] = (
+                            series,
+                            new HashSet<int> { category.CategoryId });
+                    }
+                }
+            }
+        }
+
+        _logger.LogInformation(
+            "Built provider-wide lightweight series catalog from {SuccessfulCategories}/{TotalCategories} categories",
+            successfulCategoryListings,
+            allCategories.Count);
+
+        foreach (var seriesId in providerSeries.Keys.ToList())
+        {
+            if (seriesCatalog.Series.TryGetValue(seriesId, out var catalogEntry))
+            {
+                var listing = providerSeries[seriesId];
+                providerSeries[seriesId] = (listing.Series, catalogEntry.CategoryIds);
+            }
+        }
+
+        // Process the selected import categories in batches. The listings are already complete,
+        // so each SeriesId is imported once with every known provider category attached.
         for (int batchIndex = 0; batchIndex < totalBatches; batchIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -3034,78 +3102,14 @@ public partial class StrmSyncService
             // Cache for directory scans (per batch to limit memory)
             var directoryCache = new ConcurrentDictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
 
-            // Collect series from this batch of categories
-            var batchSeries = new List<(Series Series, HashSet<int> CategoryIds)>();
-            var batchCategoryMap = new ConcurrentDictionary<int, HashSet<int>>();
-            var seriesBag = new ConcurrentBag<(Series Series, int CategoryId)>();
-            var seriesListingsByCategory = new ConcurrentDictionary<int, List<Series>>();
-
-            await Parallel.ForEachAsync(
-                batchCategories,
-                new ParallelOptions
-                {
-                    MaxDegreeOfParallelism = parallelism,
-                    CancellationToken = cancellationToken,
-                },
-                async (category, ct) =>
-                {
-                    try
-                    {
-                        var seriesList = await _client.GetSeriesByCategoryAsync(connectionInfo, category.CategoryId, ct)
-                            .ConfigureAwait(false);
-                        categoryItemCounts[category.CategoryId] = seriesList.Count;
-                        seriesListingsByCategory[category.CategoryId] = seriesList;
-                        foreach (var series in seriesList)
-                        {
-                            if (ContentExclusionFilter.IsExcluded(excludedSeriesSet, series.SeriesId))
-                            {
-                                continue;
-                            }
-
-                            seriesBag.Add((series, category.CategoryId));
-                        }
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to fetch series for category {CategoryId} ({CategoryName})", category.CategoryId, category.CategoryName);
-                        Interlocked.Increment(ref errors);
-                        failedCategoryIds.TryAdd(category.CategoryId, 0);
-                    }
-                }).ConfigureAwait(false);
-
-            foreach (var category in batchCategories)
-            {
-                if (seriesListingsByCategory.TryGetValue(category.CategoryId, out var seriesList))
-                {
-                    ReplaceSeriesCatalogCategory(
-                        seriesCatalog,
-                        category.CategoryId,
-                        category.CategoryName,
-                        seriesList);
-                }
-            }
-
-            // Process collected series to build category membership
-            foreach (var (series, categoryId) in seriesBag)
-            {
-                if (processedSeriesIds.TryAdd(series.SeriesId, true))
-                {
-                    var categorySet = new HashSet<int> { categoryId };
-                    batchCategoryMap[series.SeriesId] = categorySet;
-                    batchSeries.Add((series, categorySet));
-                }
-                else if (batchCategoryMap.TryGetValue(series.SeriesId, out var existingCategories))
-                {
-                    lock (existingCategories)
-                    {
-                        existingCategories.Add(categoryId);
-                    }
-                }
-            }
+            var batchCategoryIds = batchCategories.Select(category => category.CategoryId).ToHashSet();
+            var batchSeries = providerSeries
+                .Where(entry =>
+                    entry.Value.CategoryIds.Overlaps(batchCategoryIds) &&
+                    !ContentExclusionFilter.IsExcluded(excludedSeriesSet, entry.Key) &&
+                    processedSeriesIds.TryAdd(entry.Key, true))
+                .Select(entry => (entry.Value.Series, entry.Value.CategoryIds))
+                .ToList();
 
             _logger.LogInformation("Batch {Batch}: Found {Count} unique series", batchIndex + 1, batchSeries.Count);
 
@@ -3115,11 +3119,6 @@ public partial class StrmSyncService
             batchSeries = batchSeries
                 .Where(entry =>
                 {
-                    if (!seriesCatalog.Series.ContainsKey(entry.Series.SeriesId))
-                    {
-                        return false;
-                    }
-
                     return CatalogRuleFilter.ShouldIncludeSeries(
                         entry.Series.Name,
                         entry.CategoryIds.Select(categoryId =>
@@ -3885,15 +3884,20 @@ public partial class StrmSyncService
             // Allow GC to reclaim batch memory
             batchSeries.Clear();
             directoryCache.Clear();
-            seriesBag = null!;
         } // End of batch loop
+
+        var importCategoryIds = categories.Select(category => category.CategoryId).ToHashSet();
+        var importCategoryItemCounts = new ConcurrentDictionary<int, int>(
+            categoryItemCounts.Where(entry => importCategoryIds.Contains(entry.Key)));
+        var importFailedCategoryIds = new ConcurrentDictionary<int, byte>(
+            failedCategoryIds.Where(entry => importCategoryIds.Contains(entry.Key)));
 
         int keptForUnread = KeepItemsOfUnreadCategories(
             "Series",
             provider,
             categories,
-            categoryItemCounts,
-            failedCategoryIds,
+            importCategoryItemCounts,
+            importFailedCategoryIds,
             selection.ShouldSync,
             unread.PreviousSnapshot?.Series,
             e => e.CategoryId,
@@ -3918,18 +3922,32 @@ public partial class StrmSyncService
                 "Provider {Provider} returned no series categories; keeping the previous lightweight catalog",
                 provider.Name);
         }
-        else if (categories.Count == 0 || failedCategoryIds.Count < categories.Count)
+        else if (successfulCategoryListings > 0)
         {
-            await _seriesCatalogStore.SaveAsync(seriesCatalog, cancellationToken).ConfigureAwait(false);
-            _logger.LogInformation(
-                "Saved lightweight series catalog for provider {Provider} ({SeriesCount} series)",
-                provider.Name,
-                seriesCatalog.Series.Count);
+            try
+            {
+                await _seriesCatalogStore.SaveAsync(seriesCatalog, cancellationToken).ConfigureAwait(false);
+                _logger.LogInformation(
+                    "Saved lightweight series catalog for provider {Provider} ({SeriesCount} series)",
+                    provider.Name,
+                    seriesCatalog.Series.Count);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Failed to save lightweight series catalog for provider {Provider}; the STRM sync will continue",
+                    provider.Name);
+            }
         }
         else
         {
             _logger.LogWarning(
-                "All selected series categories failed for provider {Provider}; keeping the previous lightweight catalog",
+                "All provider series category listings failed for provider {Provider}; keeping the previous lightweight catalog",
                 provider.Name);
         }
 

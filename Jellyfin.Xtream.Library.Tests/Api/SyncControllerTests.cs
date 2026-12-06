@@ -66,6 +66,7 @@ public class SyncControllerTests
             _mockLibraryManager.Object,
             _mockMetadataLookup.Object,
             snapshotService,
+            new SeriesCatalogStore(appPathsMock.Object, NullLogger<SeriesCatalogStore>.Instance),
             liveTvService,
             appPathsMock.Object,
             _mockSyncServiceLogger.Object);
@@ -265,6 +266,7 @@ public class SyncControllerTests
                 _mockLibraryManager.Object,
                 _mockMetadataLookup.Object,
                 snapshotService,
+                new SeriesCatalogStore(appPathsMock.Object, NullLogger<SeriesCatalogStore>.Instance),
                 liveTvService,
                 appPathsMock.Object,
                 _mockSyncServiceLogger.Object);

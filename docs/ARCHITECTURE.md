@@ -116,10 +116,12 @@ Core synchronization logic:
 
 2. **Series Sync** (`SyncSeriesAsync` → `SyncSingleSeriesAsync`)
    - Loads the provider-specific lightweight series catalog
-   - Fetches series categories and listings, refreshing catalog titles, covers, and category IDs from those responses
+   - Fetches the listings for all provider categories in configured category batches, refreshing catalog titles, covers, and category IDs
+   - Completes provider-wide SeriesId/category aggregation before applying the selected import scope
+   - Keeps previous catalog entries for categories whose listing request failed; a successful empty listing removes that category's old memberships
    - Applies series catalog rules before requesting episode details
    - Requests episode details only for series that continue through the import pipeline
-   - Persists the refreshed catalog atomically, retaining data for categories not fetched successfully
+   - Persists the refreshed provider-wide catalog atomically; category selection affects imports, not catalog freshness
    - Creates folder structure: `Series/{Name} ({Year})/Season N/`
    - Writes episode STRM files with format: `{Show} - S{NN}E{NN} - {Title}.strm`
 
@@ -192,16 +194,18 @@ Jellyfin scheduled task wrapper:
          │      │
          │      ├─▶ XtreamClient.GetSeriesCategoryAsync()
          │      │
+         │      ├─▶ Fetch all provider category listings in configured batches
+         │      │    └─▶ Refresh provider SeriesCatalogSnapshot from listing fields
+         │      │    └─▶ Aggregate complete CategoryIds by SeriesId
+         │      │
          │      ├─▶ Filter categories by SelectedSeriesCategoryIds (if not empty)
          │      │
-         │      ├─▶ For each selected category:
-         │      │    └─▶ XtreamClient.GetSeriesByCategoryAsync()
-         │      │         └─▶ Refresh provider SeriesCatalogSnapshot from listing fields
-         │      │         └─▶ Skip series in ExcludedSeriesIds (ContentExclusionFilter)
-         │      │         └─▶ Apply Series catalog rules before detail requests
-         │      │         └─▶ For each included series:
-         │      │              └─▶ XtreamClient.GetSeriesStreamsBySeriesAsync()
-         │      │                   └─▶ Create season folders + Write STRM files
+         │      ├─▶ Select each SeriesId once from selected-category memberships
+         │      │    └─▶ Skip series in ExcludedSeriesIds (ContentExclusionFilter)
+         │      │    └─▶ Apply Series catalog rules using all provider CategoryIds
+         │      │    └─▶ For each included series:
+         │      │         └─▶ XtreamClient.GetSeriesStreamsBySeriesAsync()
+         │      │              └─▶ Create season folders + Write STRM files
          │      │
          │      └─▶ Persist provider-specific SeriesCatalogSnapshot
          │

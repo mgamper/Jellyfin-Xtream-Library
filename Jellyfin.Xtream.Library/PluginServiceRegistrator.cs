@@ -40,6 +40,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IMetadataLookupService, MetadataLookupService>();
         serviceCollection.AddSingleton<SnapshotService>();
         serviceCollection.AddSingleton<SeriesCatalogStore>();
+        serviceCollection.AddSingleton<ISeriesCatalogStore>(
+            serviceProvider => serviceProvider.GetRequiredService<SeriesCatalogStore>());
         serviceCollection.AddSingleton<StrmSyncService>();
         serviceCollection.AddSingleton<LiveTvService>();
         serviceCollection.AddSingleton<ITunerHost, XtreamTunerHost>();

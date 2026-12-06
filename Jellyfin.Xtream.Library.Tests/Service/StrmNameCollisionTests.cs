@@ -20,6 +20,7 @@ using Jellyfin.Xtream.Library.Service.Models;
 using Jellyfin.Xtream.Library.Tests.Helpers;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
@@ -2316,8 +2317,11 @@ public class StrmNameCollisionTests : IDisposable
             .ReturnsAsync(new List<Series>
             {
                 new() { SeriesId = 7, Name = "Catalog Show", Cover = "https://example.test/cover.jpg" },
+                new() { SeriesId = 9, Name = "Feature-Only Show", Cover = "https://example.test/feature.jpg" },
             });
         _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 7, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SeriesStreamInfo { Episodes = new Dictionary<int, ICollection<Episode>>() });
+        _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 9, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SeriesStreamInfo { Episodes = new Dictionary<int, ICollection<Episode>>() });
 
         await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false)
@@ -2332,6 +2336,7 @@ public class StrmNameCollisionTests : IDisposable
         firstCatalog.Series[7].Name.Should().Be("Catalog Show");
         firstCatalog.Series[7].Cover.Should().Be("https://example.test/cover.jpg");
         firstCatalog.Series[7].CategoryIds.Should().BeEquivalentTo([1, 2]);
+        firstCatalog.Series[9].CategoryIds.Should().BeEquivalentTo([2]);
 
         _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<Series>
@@ -2351,6 +2356,8 @@ public class StrmNameCollisionTests : IDisposable
         refreshedCatalog.Series[7].Name.Should().Be("Catalog Show Updated");
         refreshedCatalog.Series[7].Cover.Should().Be("https://example.test/updated.jpg");
         refreshedCatalog.Series[7].CategoryIds.Should().BeEquivalentTo([1, 2]);
+        refreshedCatalog.Series.Should().ContainKey(9);
+        refreshedCatalog.Series[9].Name.Should().Be("Feature-Only Show");
         refreshedCatalog.Categories.Should().ContainKey(1).And.ContainKey(2);
 
         _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 2, It.IsAny<CancellationToken>()))
@@ -2363,6 +2370,262 @@ public class StrmNameCollisionTests : IDisposable
 
         replacedCatalog.Should().NotBeNull();
         replacedCatalog!.Series[7].CategoryIds.Should().BeEquivalentTo([1]);
+        replacedCatalog.Series.Should().NotContainKey(9);
+    }
+
+    [Fact]
+    public async Task SeriesInDifferentCategoryBatches_UsesAllCategoriesOnceForRulesAndFolders()
+    {
+        _configure = provider =>
+        {
+            provider.CategoryBatchSize = 1;
+            provider.SeriesFolderMode = "Multiple";
+            provider.SeriesFolderMappings = "Comedy=10\nDrama=20";
+            provider.EnableSeriesCatalogRules = true;
+            provider.SeriesCatalogIncludedTags = "Drama";
+            provider.SeriesCatalogMatchProviderCategories = true;
+            provider.SeriesCatalogMatchTitlePrefixes = false;
+        };
+        _client.Setup(c => c.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category>
+            {
+                new() { CategoryId = 10, CategoryName = "Comedy" },
+                new() { CategoryId = 20, CategoryName = "Drama" },
+            });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 10, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series> { new() { SeriesId = 700, Name = "Cross Batch Show (2024)" } });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 20, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series> { new() { SeriesId = 700, Name = "Cross Batch Show (2024)" } });
+        _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 700, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SeriesStreamInfo
+            {
+                Seasons = new List<Season> { new() { SeasonNumber = 1 } },
+                Episodes = new Dictionary<int, ICollection<Episode>>
+                {
+                    [1] =
+                    [
+                        new Episode
+                        {
+                            EpisodeId = 7001,
+                            EpisodeNum = 1,
+                            Season = 1,
+                            Title = "Pilot",
+                            ContainerExtension = "mkv",
+                        },
+                    ],
+                },
+            });
+
+        var result = await RunSyncAsync(
+            syncMovies: false,
+            syncSeries: true,
+            useShippedDefaults: false,
+            providerCount: 1,
+            proactiveMediaInfo: false,
+            groupByTmdbId: false,
+            cleanupOrphans: false).ConfigureAwait(true);
+
+        result.Success.Should().BeTrue();
+        _client.Verify(
+            client => client.GetSeriesStreamsBySeriesAsync(
+                It.IsAny<ConnectionInfo>(),
+                700,
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+
+        var catalog = await CreateSeriesCatalogStore()
+            .LoadAsync(SnapshotService.BuildProviderKey(0, "http://provider0.test"))
+            .ConfigureAwait(true);
+        catalog.Should().NotBeNull();
+        catalog!.Series[700].CategoryIds.Should().BeEquivalentTo([10, 20]);
+
+        EpisodeFiles(Path.Combine("Comedy", "Cross Batch Show (2024)"))
+            .Should().ContainSingle();
+        EpisodeFiles(Path.Combine("Drama", "Cross Batch Show (2024)"))
+            .Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task SeriesCatalog_RefreshesUnselectedCategoriesWithoutImportingTheirSeries()
+    {
+        _configure = provider =>
+        {
+            provider.SelectedSeriesCategoryIds = [10];
+            provider.SeriesCategoriesMode = "Include";
+        };
+        _client.Setup(c => c.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category>
+            {
+                new() { CategoryId = 10, CategoryName = "Selected" },
+                new() { CategoryId = 20, CategoryName = "Not Selected" },
+            });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 10, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series> { new() { SeriesId = 10, Name = "Selected Show" } });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 20, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series>
+            {
+                new() { SeriesId = 20, Name = "Catalog Only Show", Cover = "https://example.test/catalog-only.jpg" },
+            });
+        _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 10, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SeriesStreamInfo { Episodes = new Dictionary<int, ICollection<Episode>>() });
+
+        await RunSyncAsync(
+            syncMovies: false,
+            syncSeries: true,
+            useShippedDefaults: false,
+            providerCount: 1,
+            proactiveMediaInfo: false,
+            groupByTmdbId: false,
+            cleanupOrphans: false).ConfigureAwait(true);
+
+        _client.Verify(
+            client => client.GetSeriesStreamsBySeriesAsync(
+                It.IsAny<ConnectionInfo>(),
+                20,
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+        var catalog = await CreateSeriesCatalogStore()
+            .LoadAsync(SnapshotService.BuildProviderKey(0, "http://provider0.test"))
+            .ConfigureAwait(true);
+        catalog.Should().NotBeNull();
+        catalog!.Series[20].Name.Should().Be("Catalog Only Show");
+        catalog.Series[20].Cover.Should().Be("https://example.test/catalog-only.jpg");
+        catalog.Series[20].CategoryIds.Should().BeEquivalentTo([20]);
+    }
+
+    [Fact]
+    public async Task SeriesCatalogSaveFailure_DoesNotFailImportAndCancellationStillStopsSync()
+    {
+        _client.Setup(c => c.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 10, CategoryName = "Shows" } });
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 10, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Series> { new() { SeriesId = 10, Name = "Save Failure Show" } });
+        _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 10, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SeriesStreamInfo
+            {
+                Seasons = new List<Season> { new() { SeasonNumber = 1 } },
+                Episodes = new Dictionary<int, ICollection<Episode>>
+                {
+                    [1] =
+                    [
+                        new Episode
+                        {
+                            EpisodeId = 1001,
+                            EpisodeNum = 1,
+                            Season = 1,
+                            Title = "Pilot",
+                            ContainerExtension = "mkv",
+                        },
+                    ],
+                },
+            });
+
+        var store = new Mock<ISeriesCatalogStore>();
+        store.Setup(catalog => catalog.LoadAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((SeriesCatalogSnapshot?)null);
+        store.Setup(catalog => catalog.SaveAsync(It.IsAny<SeriesCatalogSnapshot>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("catalog storage unavailable"));
+
+        var result = await RunSyncAsync(
+            syncMovies: false,
+            syncSeries: true,
+            useShippedDefaults: false,
+            providerCount: 1,
+            proactiveMediaInfo: false,
+            groupByTmdbId: false,
+            cleanupOrphans: false,
+            seriesCatalogStore: store.Object).ConfigureAwait(true);
+
+        result.Success.Should().BeTrue();
+        result.EpisodesCreated.Should().Be(1);
+        EpisodeFiles("Save Failure Show").Should().ContainSingle();
+        _log.Should().Contain(line =>
+            line.Contains("Failed to save lightweight series catalog", StringComparison.Ordinal));
+
+        store.Reset();
+        store.Setup(catalog => catalog.LoadAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((SeriesCatalogSnapshot?)null);
+        store.Setup(catalog => catalog.SaveAsync(It.IsAny<SeriesCatalogSnapshot>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new OperationCanceledException());
+
+        var cancelled = await RunSyncAsync(
+            syncMovies: false,
+            syncSeries: true,
+            useShippedDefaults: false,
+            providerCount: 1,
+            proactiveMediaInfo: false,
+            groupByTmdbId: false,
+            cleanupOrphans: false,
+            seriesCatalogStore: store.Object).ConfigureAwait(true);
+
+        cancelled.Success.Should().BeFalse();
+        cancelled.Error.Should().Be("Sync was cancelled by user");
+        _log.Should().Contain(line => line.Contains("Sync was cancelled", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task SyncService_UsesTheRegisteredSeriesCatalogStoreSingleton()
+    {
+        var appPaths = new Mock<IServerApplicationPaths>();
+        appPaths.Setup(paths => paths.PluginConfigurationsPath).Returns(_libraryPath);
+        appPaths.Setup(paths => paths.DataPath).Returns(_libraryPath);
+        appPaths.Setup(paths => paths.ProgramDataPath).Returns(_libraryPath);
+        appPaths.Setup(paths => paths.CachePath).Returns(_libraryPath);
+        appPaths.Setup(paths => paths.TempDirectory).Returns(_libraryPath);
+        appPaths.Setup(paths => paths.PluginsPath).Returns(_libraryPath);
+
+        var plugin = new Plugin(appPaths.Object, new RealXmlSerializer());
+        plugin.Configuration.Providers =
+        [
+            new ProviderConfig
+            {
+                Name = "DI provider",
+                BaseUrl = "http://provider0.test",
+                Username = "u",
+                Password = "p",
+                LibraryPath = _libraryPath,
+                SyncMovies = false,
+                SyncSeries = true,
+                EnableIncrementalSync = false,
+                SmartSkipExisting = false,
+                DownloadArtworkForUnmatched = false,
+                SyncParallelism = 1,
+            },
+        ];
+        plugin.Configuration.EnableLiveTv = false;
+        plugin.Configuration.EnableMetadataLookup = false;
+
+        _client.Setup(client => client.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 10, CategoryName = "Shows" } });
+        _client.Setup(client => client.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 10, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+
+        var dispatcharrClient = new Mock<IDispatcharrClient>();
+        var appHost = MockAppHost();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        new PluginServiceRegistrator().RegisterServices(services, appHost);
+        services.AddSingleton<IServerApplicationPaths>(appPaths.Object);
+        services.AddSingleton<IServerApplicationHost>(appHost);
+        services.AddSingleton<IXtreamClient>(_client.Object);
+        services.AddSingleton<IDispatcharrClient>(dispatcharrClient.Object);
+        services.AddSingleton<ILibraryManager>(new Mock<ILibraryManager>().Object);
+        services.AddSingleton<IMetadataLookupService>(_lookup.Object);
+
+        using var serviceProvider = services.BuildServiceProvider();
+        var registeredStore = serviceProvider.GetRequiredService<ISeriesCatalogStore>();
+        var concreteStore = serviceProvider.GetRequiredService<SeriesCatalogStore>();
+        Assert.Same(concreteStore, registeredStore);
+
+        var syncService = serviceProvider.GetRequiredService<StrmSyncService>();
+        var result = await syncService.SyncAsync(CancellationToken.None).ConfigureAwait(true);
+
+        result.Success.Should().BeTrue();
+        var catalog = await registeredStore
+            .LoadAsync(SnapshotService.BuildProviderKey(0, "http://provider0.test"))
+            .ConfigureAwait(true);
+        catalog.Should().NotBeNull();
+        catalog!.Categories.Should().ContainKey(10);
     }
 
     [Fact]
@@ -2579,7 +2842,7 @@ public class StrmNameCollisionTests : IDisposable
     private Task<SyncResult> RunSyncAsync(bool syncMovies, bool syncSeries, bool useShippedDefaults, int providerCount)
         => RunSyncAsync(syncMovies, syncSeries, useShippedDefaults, providerCount, proactiveMediaInfo: false, groupByTmdbId: false, cleanupOrphans: false);
 
-    private async Task<SyncResult> RunSyncAsync(bool syncMovies, bool syncSeries, bool useShippedDefaults, int providerCount, bool proactiveMediaInfo, bool groupByTmdbId, bool cleanupOrphans, bool lightweightMovieSync = false)
+    private async Task<SyncResult> RunSyncAsync(bool syncMovies, bool syncSeries, bool useShippedDefaults, int providerCount, bool proactiveMediaInfo, bool groupByTmdbId, bool cleanupOrphans, bool lightweightMovieSync = false, ISeriesCatalogStore? seriesCatalogStore = null)
     {
         var appPaths = new Mock<IServerApplicationPaths>();
         appPaths.Setup(p => p.PluginConfigurationsPath).Returns(_libraryPath);
@@ -2623,6 +2886,7 @@ public class StrmNameCollisionTests : IDisposable
             new Mock<ILibraryManager>().Object,
             _lookup.Object,
             new SnapshotService(appPaths.Object, NullLogger<SnapshotService>.Instance),
+            seriesCatalogStore ?? new SeriesCatalogStore(appPaths.Object, NullLogger<SeriesCatalogStore>.Instance),
             new LiveTvService(_client.Object, new Mock<IDispatcharrClient>().Object, appPaths.Object, MockAppHost(), NullLogger<LiveTvService>.Instance),
             appPaths.Object,
             new ListLogger(_log));

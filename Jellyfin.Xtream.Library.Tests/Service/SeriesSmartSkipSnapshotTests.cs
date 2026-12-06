@@ -200,6 +200,7 @@ public class SeriesSmartSkipSnapshotTests : IDisposable
             new Mock<ILibraryManager>().Object,
             new Mock<IMetadataLookupService>().Object,
             new SnapshotService(appPaths.Object, NullLogger<SnapshotService>.Instance),
+            new SeriesCatalogStore(appPaths.Object, NullLogger<SeriesCatalogStore>.Instance),
             new LiveTvService(_client.Object, new Mock<IDispatcharrClient>().Object, appPaths.Object, host.Object, NullLogger<LiveTvService>.Instance),
             appPaths.Object,
             NullLogger<StrmSyncService>.Instance);

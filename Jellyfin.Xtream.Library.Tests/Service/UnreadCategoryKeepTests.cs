@@ -354,9 +354,63 @@ public class UnreadCategoryKeepTests : IDisposable
         (snapshot["UnreadSeriesCategoriesSince"]?["1"]).Should().NotBeNull();
         (JObject.FromObject(result)["SeriesKeptForUnreadCategories"]?.Value<int>()).Should().Be(1);
 
+        if (answer == Answer.Throws)
+        {
+            var catalogPath = Directory.GetFiles(
+                Path.Combine(_libraryPath, "xtream-library", ".catalogs"),
+                "series.json",
+                SearchOption.AllDirectories).Single();
+            var catalog = JObject.Parse(File.ReadAllText(catalogPath));
+            ((JObject)catalog["Series"]!).Properties().Select(property => property.Name).Should().Contain("7");
+            ((JArray)catalog["Series"]!["7"]!["CategoryIds"]!).Values<int>().Should().Contain(1);
+        }
+
         // A second unread run still keeps it, because the entry was carried forward.
         await RunSeriesAsync(answer, steadyKeepsShowC: false).ConfigureAwait(true);
         EpisodeFile("Show A").Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task DeselectedFailedSeriesCategory_IsKeptInCatalogButNotProtectedAsUnread()
+    {
+        _client.Setup(c => c.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category>
+            {
+                new() { CategoryId = 10, CategoryName = "Deselected" },
+                new() { CategoryId = 20, CategoryName = "Selected" },
+            });
+
+        await RunSeriesAsync(
+            Answer.Items,
+            steadyKeepsShowC: false,
+            selectedSeries: [10],
+            flakyCategoryId: 10,
+            steadyCategoryId: 20).ConfigureAwait(true);
+
+        EpisodeFile("Show A").Should().NotBeNull("category 10 was selected and imported on the first sync");
+        var catalogPath = Directory.GetFiles(
+            Path.Combine(_libraryPath, "xtream-library", ".catalogs"),
+            "series.json",
+            SearchOption.AllDirectories).Single();
+
+        var result = await RunSeriesAsync(
+            Answer.Throws,
+            steadyKeepsShowC: false,
+            selectedSeries: [20],
+            flakyCategoryId: 10,
+            steadyCategoryId: 20).ConfigureAwait(true);
+
+        EpisodeFile("Show A").Should().BeNull("category 10 was deliberately deselected, so orphan cleanup applies");
+        EpisodeFile("Show B").Should().NotBeNull("the selected category 20 was read and imported");
+        (JObject.FromObject(result)["SeriesKeptForUnreadCategories"]?.Value<int>()).Should().Be(0);
+
+        var catalog = JObject.Parse(File.ReadAllText(catalogPath));
+        ((JObject)catalog["Series"]!).Properties().Select(property => property.Name).Should().Contain("7");
+        ((JArray)catalog["Series"]!["7"]!["CategoryIds"]!).Values<int>().Should().Contain(10);
+
+        var snapshot = LatestSnapshot();
+        ((JObject)snapshot["Series"]!).Properties().Select(property => property.Name).Should().NotContain("7");
+        ((JObject)snapshot["UnreadSeriesCategoriesSince"]!).Properties().Select(property => property.Name).Should().NotContain("10");
     }
 
     [Fact]
@@ -432,9 +486,14 @@ public class UnreadCategoryKeepTests : IDisposable
         return RunSyncAsync(syncMovies: true, syncSeries: false, forceFullSync, incremental, selectedVod, password: password);
     }
 
-    private Task<SyncResult> RunSeriesAsync(Answer flaky, bool steadyKeepsShowC)
+    private Task<SyncResult> RunSeriesAsync(
+        Answer flaky,
+        bool steadyKeepsShowC,
+        int[]? selectedSeries = null,
+        int flakyCategoryId = 1,
+        int steadyCategoryId = 2)
     {
-        var flakySetup = _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()));
+        var flakySetup = _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), flakyCategoryId, It.IsAny<CancellationToken>()));
         switch (flaky)
         {
             case Answer.Throws:
@@ -444,20 +503,20 @@ public class UnreadCategoryKeepTests : IDisposable
                 flakySetup.ReturnsAsync(() => new List<Series>());
                 break;
             default:
-                flakySetup.ReturnsAsync(() => new List<Series> { Show(7, "Show A (2020)", 1) });
+                flakySetup.ReturnsAsync(() => new List<Series> { Show(7, "Show A (2020)", flakyCategoryId) });
                 break;
         }
 
-        var steady = new List<Series> { Show(8, "Show B (2021)", 2) };
+        var steady = new List<Series> { Show(8, "Show B (2021)", steadyCategoryId) };
         if (steadyKeepsShowC)
         {
-            steady.Add(Show(9, "Show C (2022)", 2));
+            steady.Add(Show(9, "Show C (2022)", steadyCategoryId));
         }
 
-        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), 2, It.IsAny<CancellationToken>()))
+        _client.Setup(c => c.GetSeriesByCategoryAsync(It.IsAny<ConnectionInfo>(), steadyCategoryId, It.IsAny<CancellationToken>()))
             .ReturnsAsync(steady);
 
-        return RunSyncAsync(syncMovies: false, syncSeries: true, forceFullSync: true);
+        return RunSyncAsync(syncMovies: false, syncSeries: true, forceFullSync: true, selectedSeries: selectedSeries);
     }
 
     // The snapshot records the category from the item's own category_id, so the fixture sets it.
@@ -467,7 +526,7 @@ public class UnreadCategoryKeepTests : IDisposable
     private static Series Show(int id, string name, int categoryId)
         => new() { SeriesId = id, Name = name, CategoryId = categoryId };
 
-    private async Task<SyncResult> RunSyncAsync(bool syncMovies, bool syncSeries, bool forceFullSync, bool incremental = true, int[]? selectedVod = null, string? movieFolders = null, string password = "p")
+    private async Task<SyncResult> RunSyncAsync(bool syncMovies, bool syncSeries, bool forceFullSync, bool incremental = true, int[]? selectedVod = null, string? movieFolders = null, string password = "p", int[]? selectedSeries = null)
     {
         if (forceFullSync)
         {
@@ -501,6 +560,7 @@ public class UnreadCategoryKeepTests : IDisposable
                 // list each run changes the config fingerprint and makes every run a full sync.
                 EnableIncrementalSync = incremental,
                 SelectedVodCategoryIds = selectedVod ?? Array.Empty<int>(),
+                SelectedSeriesCategoryIds = selectedSeries ?? Array.Empty<int>(),
                 MovieFolderMode = movieFolders is null ? "Single" : "Multiple",
                 MovieFolderMappings = movieFolders ?? string.Empty,
                 FullSyncIntervalDays = 7,
@@ -524,6 +584,7 @@ public class UnreadCategoryKeepTests : IDisposable
             new Mock<ILibraryManager>().Object,
             new Mock<IMetadataLookupService>().Object,
             new SnapshotService(appPaths.Object, NullLogger<SnapshotService>.Instance),
+            new SeriesCatalogStore(appPaths.Object, NullLogger<SeriesCatalogStore>.Instance),
             new LiveTvService(_client.Object, new Mock<IDispatcharrClient>().Object, appPaths.Object, host.Object, NullLogger<LiveTvService>.Instance),
             appPaths.Object,
             NullLogger<StrmSyncService>.Instance);
