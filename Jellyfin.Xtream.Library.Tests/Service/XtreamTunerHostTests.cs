@@ -14,13 +14,16 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #pragma warning disable CS0618 // Legacy config fields used in test setup; Providers[0] is populated separately
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Threading.Tasks;
 using FluentAssertions;
 using Jellyfin.Xtream.Library.Client;
 using Jellyfin.Xtream.Library.Client.Models;
 using Jellyfin.Xtream.Library.Service;
+using Jellyfin.Xtream.Library.Service.Models;
 using Jellyfin.Xtream.Library.Tests.Helpers;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
@@ -29,6 +32,7 @@ using MediaBrowser.Model.Serialization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using Newtonsoft.Json;
 using Xunit;
 
 namespace Jellyfin.Xtream.Library.Tests.Service;
@@ -36,7 +40,9 @@ namespace Jellyfin.Xtream.Library.Tests.Service;
 [Collection("PluginSingletonTests")]
 public class XtreamTunerHostTests : IDisposable
 {
+    private readonly string _tempPath = Path.Combine(Path.GetTempPath(), "test-tuner-" + System.Guid.NewGuid().ToString("N"));
     private readonly Mock<IXtreamClient> _mockClient;
+    private readonly Mock<IDispatcharrClient> _mockDispatcharrClient = new();
     private readonly LiveTvService _liveTvService;
     private readonly Mock<IHttpClientFactory> _mockHttpClientFactory;
     private readonly XtreamTunerHost _tunerHost;
@@ -44,7 +50,7 @@ public class XtreamTunerHostTests : IDisposable
     public XtreamTunerHostTests()
     {
         // Initialize Plugin.Instance so Plugin.Instance.Configuration works
-        var tempPath = Path.Combine(Path.GetTempPath(), "claude", "test-tuner-config");
+        var tempPath = _tempPath;
         var appPaths = new Mock<IApplicationPaths>();
         appPaths.Setup(p => p.PluginConfigurationsPath).Returns(tempPath);
         appPaths.Setup(p => p.DataPath).Returns(tempPath);
@@ -68,12 +74,15 @@ public class XtreamTunerHostTests : IDisposable
         Plugin.Instance.Configuration.Providers.Add(TestDataBuilder.CreateProviderConfig());
 
         _mockClient = new Mock<IXtreamClient>();
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category>());
         var serverAppPaths = new Mock<IServerApplicationPaths>();
         serverAppPaths.Setup(p => p.DataPath).Returns(tempPath);
         var appHostMock = new Mock<IServerApplicationHost>();
         appHostMock.Setup(h => h.GetApiUrlForLocalAccess(It.IsAny<System.Net.IPAddress>(), It.IsAny<bool>()))
             .Returns("http://127.0.0.1:8096");
-        _liveTvService = new LiveTvService(_mockClient.Object, new Mock<IDispatcharrClient>().Object, serverAppPaths.Object, appHostMock.Object, NullLogger<LiveTvService>.Instance);
+        _liveTvService = new LiveTvService(_mockClient.Object, _mockDispatcharrClient.Object, serverAppPaths.Object, appHostMock.Object, NullLogger<LiveTvService>.Instance);
         _mockHttpClientFactory = new Mock<IHttpClientFactory>();
         _tunerHost = new XtreamTunerHost(
             _liveTvService,
@@ -84,6 +93,11 @@ public class XtreamTunerHostTests : IDisposable
     public void Dispose()
     {
         _liveTvService.Dispose();
+        if (Directory.Exists(_tempPath))
+        {
+            Directory.Delete(_tempPath, recursive: true);
+        }
+
         GC.SuppressFinalize(this);
     }
 
@@ -192,6 +206,373 @@ public class XtreamTunerHostTests : IDisposable
         // Local-path logo is rewritten to the ChannelLogo proxy endpoint (issue #53).
         result[2].Id.Should().Be("xtream_300");
         result[2].ImageUrl.Should().Be("http://127.0.0.1:8096/XtreamLibrary/ChannelLogo/300");
+    }
+
+    [Fact]
+    public async Task FilteredScope_IsConsistentAcrossM3U_EpgAndNativeTuner_AndInvalidatesCaches()
+    {
+        var config = Plugin.Instance.Configuration;
+        config.EnableLiveTv = true;
+        config.EnableNativeTuner = true;
+        config.EnableEpg = false;
+        config.EnableChannelNameCleaning = false;
+        config.LiveChannelMode = LiveChannelSelectionMode.Custom;
+        config.SelectedLiveCategoryIds = new[] { 10 };
+        config.ExcludedLiveStreamIds = new[] { 13 };
+        config.IncludeAdultChannels = false;
+        config.LiveTvOutputFormat = "ts";
+
+        var allProviderChannels = new List<LiveStreamInfo>
+        {
+            new() { StreamId = 11, Name = "Shared Sports", Num = 11, CategoryId = 20, CategoryIds = new[] { 20, 10 }, EpgChannelId = "shared" },
+            new() { StreamId = 12, Name = "Other Group", Num = 12, CategoryId = 20, EpgChannelId = "other" },
+            new() { StreamId = 13, Name = "Excluded", Num = 13, CategoryId = 10, EpgChannelId = "excluded" },
+            new() { StreamId = 14, Name = "Adult", Num = 14, CategoryId = 10, IsAdult = true, EpgChannelId = "adult" },
+        };
+
+        _mockClient
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(allProviderChannels);
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category>
+            {
+                new() { CategoryId = 10, CategoryName = "Sports" },
+                new() { CategoryId = 20, CategoryName = "Other" },
+            });
+        _mockClient
+            .Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("<tv></tv>");
+
+        var snapshotDirectory = Path.Combine(_tempPath, "xtream-library");
+        Directory.CreateDirectory(snapshotDirectory);
+        var oldSnapshot = LiveChannelSnapshot.FromChannels(new[]
+        {
+            new LiveStreamInfo { StreamId = 99, Name = "Old Custom Scope", Num = 99, CategoryId = 10 },
+        });
+        oldSnapshot.Version = 2;
+        File.WriteAllText(
+            Path.Combine(snapshotDirectory, "live-tv-channels.json"),
+            JsonConvert.SerializeObject(oldSnapshot));
+
+        var firstM3u = await _liveTvService.GetM3UPlaylistAsync(CancellationToken.None);
+        var firstEpg = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        var firstTunerChannels = await _tunerHost.GetChannels(true, CancellationToken.None);
+
+        firstM3u.Should().Contain("/11.ts")
+            .And.NotContain("/12.ts")
+            .And.NotContain("/13.ts")
+            .And.NotContain("/14.ts")
+            .And.NotContain("/99.ts");
+        firstEpg.Should().Contain("<channel id=\"xtream_11\">")
+            .And.NotContain("xtream_12")
+            .And.NotContain("xtream_13")
+            .And.NotContain("xtream_14");
+        firstTunerChannels.Select(channel => channel.Id).Should().Equal("xtream_11");
+
+        var provider = config.Providers[0];
+        var providerKey = LiveTvService.BuildLiveChannelCatalogProviderKey(provider);
+        var catalogPath = Path.Combine(_tempPath, "xtream-library", "live-tv-catalog", $"provider-{providerKey}", "catalog.json");
+        var rawCatalog = JsonConvert.DeserializeObject<LiveChannelCatalogSnapshot>(File.ReadAllText(catalogPath));
+        rawCatalog.Should().NotBeNull();
+        rawCatalog!.Channels.Keys.Should().BeEquivalentTo(new[] { 11, 12, 13, 14 });
+        rawCatalog.Channels[13].StreamId.Should().Be(13, "stream exclusions are applied only after the raw catalog is persisted");
+        rawCatalog.Channels[14].IsAdult.Should().BeTrue("the adult flag is raw listing metadata");
+        rawCatalog.Channels[11].CategoryIds.Should().BeEquivalentTo(new[] { 20, 10 });
+        rawCatalog.Categories.Keys.Should().BeEquivalentTo(new[] { 10, 20 });
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Once);
+        _mockClient.Verify(c => c.GetLiveStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockClient.Verify(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockClient.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+
+        config.SelectedLiveCategoryIds = new[] { 20 };
+
+        var secondM3u = await _liveTvService.GetM3UPlaylistAsync(CancellationToken.None);
+        var secondEpg = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        var secondTunerChannels = await _tunerHost.GetChannels(true, CancellationToken.None);
+
+        secondM3u.Should().Contain("/11.ts").And.Contain("/12.ts").And.NotContain("/13.ts").And.NotContain("/14.ts");
+        secondEpg.Should().Contain("xtream_11").And.Contain("xtream_12").And.NotContain("xtream_13").And.NotContain("xtream_14");
+        secondTunerChannels.Select(channel => channel.Id).Should().Equal("xtream_11", "xtream_12");
+
+        config.LiveTvOutputFormat = "m3u8";
+        (await _liveTvService.GetM3UPlaylistAsync(CancellationToken.None)).Should().Contain("/12.m3u8");
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task GetFilteredChannels_UsesFreshPersistedRawCatalogWithoutProviderRequests()
+    {
+        var config = Plugin.Instance.Configuration;
+        config.LiveChannelMode = LiveChannelSelectionMode.Custom;
+        config.SelectedLiveCategoryIds = new[] { 10 };
+        config.M3UCacheMinutes = 15;
+        var provider = config.Providers[0];
+        var providerKey = LiveTvService.BuildLiveChannelCatalogProviderKey(provider);
+        var store = new LiveChannelCatalogStore(
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            NullLogger<LiveChannelCatalogStore>.Instance);
+        await store.SaveAsync(LiveChannelCatalogSnapshot.FromListings(
+            providerKey,
+            new[] { new Category { CategoryId = 10, CategoryName = "Selected" } },
+            new[]
+            {
+                new LiveStreamInfo { StreamId = 1, Name = "Selected", CategoryId = 10 },
+                new LiveStreamInfo { StreamId = 2, Name = "Out of scope", CategoryId = 20 },
+            },
+            provider.Username,
+            provider.Password), CancellationToken.None);
+
+        using var service = new LiveTvService(
+            _mockClient.Object,
+            new Mock<IDispatcharrClient>().Object,
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            Mock.Of<IServerApplicationHost>(),
+            NullLogger<LiveTvService>.Instance,
+            store);
+
+        var channels = await service.GetFilteredChannelsAsync(CancellationToken.None);
+
+        channels.Select(channel => channel.StreamId).Should().Equal(1);
+        _mockClient.Verify(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GetM3UPlaylist_AfterRestart_UsesFreshPersistedRawCatalogWithoutBackgroundRefresh()
+    {
+        var config = Plugin.Instance.Configuration;
+        config.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        config.M3UCacheMinutes = 15;
+        _mockClient
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo> { new() { StreamId = 100, Name = "News" } });
+
+        await _liveTvService.RefreshChannelsAsync(CancellationToken.None);
+        _mockClient.Invocations.Clear();
+
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .Callback(() => refreshStarted.TrySetResult())
+            .ReturnsAsync(new List<Category>());
+        using var restartedService = new LiveTvService(
+            _mockClient.Object,
+            _mockDispatcharrClient.Object,
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            Mock.Of<IServerApplicationHost>(),
+            NullLogger<LiveTvService>.Instance,
+            new LiveChannelCatalogStore(
+                Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+                NullLogger<LiveChannelCatalogStore>.Instance));
+
+        var playlist = await restartedService.GetM3UPlaylistAsync(CancellationToken.None);
+        playlist.Should().Contain("/100.ts");
+
+        await Task.WhenAny(refreshStarted.Task, Task.Delay(250));
+        refreshStarted.Task.IsCompleted.Should().BeFalse("a fresh persisted provider catalog must survive a process restart");
+        _mockClient.Verify(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GetFilteredChannels_DoesNotServeExpiredCatalogWhenRefreshFails()
+    {
+        var config = Plugin.Instance.Configuration;
+        config.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        config.M3UCacheMinutes = 1;
+        var provider = config.Providers[0];
+        var providerKey = LiveTvService.BuildLiveChannelCatalogProviderKey(provider);
+        var store = new LiveChannelCatalogStore(
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            NullLogger<LiveChannelCatalogStore>.Instance);
+        var expired = LiveChannelCatalogSnapshot.FromListings(
+            providerKey,
+            new[] { new Category { CategoryId = 10, CategoryName = "Old" } },
+            new[] { new LiveStreamInfo { StreamId = 99, Name = "Expired", CategoryId = 10 } },
+            provider.Username,
+            provider.Password);
+        expired.CreatedAt = DateTime.UtcNow.AddHours(-1);
+        await store.SaveAsync(expired, CancellationToken.None);
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("provider unavailable"));
+
+        using var service = new LiveTvService(
+            _mockClient.Object,
+            new Mock<IDispatcharrClient>().Object,
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            Mock.Of<IServerApplicationHost>(),
+            NullLogger<LiveTvService>.Instance,
+            store);
+
+        await FluentActions.Awaiting(() => service.GetFilteredChannelsAsync(CancellationToken.None))
+            .Should().ThrowAsync<HttpRequestException>();
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
+        (await store.LoadAsync(providerKey, CancellationToken.None))!.Channels.Should().ContainKey(99);
+    }
+
+    [Fact]
+    public async Task GetFilteredChannels_CancellationDoesNotPersistAnEmptyCatalog()
+    {
+        var config = Plugin.Instance.Configuration;
+        var provider = config.Providers[0];
+        var providerKey = LiveTvService.BuildLiveChannelCatalogProviderKey(provider);
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new OperationCanceledException());
+
+        await FluentActions.Awaiting(() => _liveTvService.GetFilteredChannelsAsync(CancellationToken.None))
+            .Should().ThrowAsync<OperationCanceledException>();
+
+        var path = Path.Combine(_tempPath, "xtream-library", "live-tv-catalog", $"provider-{providerKey}", "catalog.json");
+        File.Exists(path).Should().BeFalse();
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task RefreshChannelsAsync_ForceRefreshesTheProviderCatalog()
+    {
+        var config = Plugin.Instance.Configuration;
+        config.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        _mockClient
+            .SetupSequence(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo> { new() { StreamId = 1, Name = "Old" } })
+            .ReturnsAsync(new List<LiveStreamInfo> { new() { StreamId = 2, Name = "New" } });
+
+        await _liveTvService.RefreshChannelsAsync(CancellationToken.None);
+        await _liveTvService.RefreshChannelsAsync(CancellationToken.None);
+
+        var provider = config.Providers[0];
+        var providerKey = LiveTvService.BuildLiveChannelCatalogProviderKey(provider);
+        var path = Path.Combine(_tempPath, "xtream-library", "live-tv-catalog", $"provider-{providerKey}", "catalog.json");
+        var catalog = JsonConvert.DeserializeObject<LiveChannelCatalogSnapshot>(File.ReadAllText(path));
+        catalog.Should().NotBeNull();
+        catalog!.Channels.Keys.Should().Equal(2);
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task RefreshChannelsAsync_FailedForceRefreshLeavesStoredCatalogAndThrows()
+    {
+        var config = Plugin.Instance.Configuration;
+        var provider = config.Providers[0];
+        var providerKey = LiveTvService.BuildLiveChannelCatalogProviderKey(provider);
+        var store = new LiveChannelCatalogStore(
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            NullLogger<LiveChannelCatalogStore>.Instance);
+        var original = LiveChannelCatalogSnapshot.FromListings(
+            providerKey,
+            new[] { new Category { CategoryId = 10, CategoryName = "Old" } },
+            new[] { new LiveStreamInfo { StreamId = 99, Name = "Stored" } },
+            provider.Username,
+            provider.Password);
+        await store.SaveAsync(original, CancellationToken.None);
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("provider unavailable"));
+
+        using var service = new LiveTvService(
+            _mockClient.Object,
+            _mockDispatcharrClient.Object,
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            Mock.Of<IServerApplicationHost>(),
+            NullLogger<LiveTvService>.Instance,
+            store);
+
+        await FluentActions.Awaiting(() => service.RefreshChannelsAsync(CancellationToken.None))
+            .Should().ThrowAsync<HttpRequestException>();
+
+        var stillStored = await store.LoadAsync(providerKey, CancellationToken.None);
+        stillStored.Should().NotBeNull();
+        stillStored!.Channels.Keys.Should().Equal(99);
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task RefreshChannelsAsync_ConcurrentForceRefreshesCoalescePerProvider()
+    {
+        var config = Plugin.Instance.Configuration;
+        config.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        var categoryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCategories = new TaskCompletionSource<List<Category>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                categoryStarted.TrySetResult();
+                return releaseCategories.Task;
+            });
+        _mockClient
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo> { new() { StreamId = 1, Name = "Channel" } });
+        using var service = new LiveTvService(
+            _mockClient.Object,
+            _mockDispatcharrClient.Object,
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            Mock.Of<IServerApplicationHost>(),
+            NullLogger<LiveTvService>.Instance,
+            new LiveChannelCatalogStore(
+                Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+                NullLogger<LiveChannelCatalogStore>.Instance));
+
+        var first = service.RefreshChannelsAsync(CancellationToken.None);
+        await categoryStarted.Task;
+        var second = service.RefreshChannelsAsync(CancellationToken.None);
+        await Task.Delay(25);
+        releaseCategories.SetResult(new List<Category>());
+        await Task.WhenAll(first, second);
+
+        _mockClient.Verify(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Once);
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task GetFilteredChannels_SeparatesSameIdsAcrossProviders()
+    {
+        var config = Plugin.Instance.Configuration;
+        config.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        var providerA = config.Providers[0];
+        providerA.BaseUrl = "https://provider-a.example.test";
+        providerA.Username = "fake-user-a";
+        providerA.Password = "fake-password-a";
+        var providerB = TestDataBuilder.CreateProviderConfig();
+        providerB.BaseUrl = "https://provider-b.example.test";
+        providerB.Username = "fake-user-b";
+        providerB.Password = "fake-password-b";
+        config.Providers.Add(providerB);
+
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo connection, CancellationToken _) =>
+            {
+                var name = connection.BaseUrl.Contains("provider-a", StringComparison.Ordinal) ? "Provider A" : "Provider B";
+                return new List<Category> { new() { CategoryId = 10, CategoryName = name } };
+            });
+        _mockClient
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo connection, CancellationToken _) =>
+            {
+                var name = connection.BaseUrl.Contains("provider-a", StringComparison.Ordinal) ? "Provider A" : "Provider B";
+                return new List<LiveStreamInfo> { new() { StreamId = 7, Name = name, CategoryId = 10 } };
+            });
+
+        var channels = await _liveTvService.GetFilteredChannelsAsync(CancellationToken.None);
+
+        channels.Select(channel => channel.ProviderIndex).Should().Equal(0, 1);
+        channels.Select(channel => channel.Name).Should().Equal("Provider A", "Provider B");
+        var keyA = LiveTvService.BuildLiveChannelCatalogProviderKey(providerA);
+        var keyB = LiveTvService.BuildLiveChannelCatalogProviderKey(providerB);
+        keyA.Should().NotBe(keyB);
+
+        var catalogAPath = Path.Combine(_tempPath, "xtream-library", "live-tv-catalog", $"provider-{keyA}", "catalog.json");
+        var catalogBPath = Path.Combine(_tempPath, "xtream-library", "live-tv-catalog", $"provider-{keyB}", "catalog.json");
+        var catalogA = JsonConvert.DeserializeObject<LiveChannelCatalogSnapshot>(File.ReadAllText(catalogAPath));
+        var catalogB = JsonConvert.DeserializeObject<LiveChannelCatalogSnapshot>(File.ReadAllText(catalogBPath));
+        catalogA!.Channels[7].Name.Should().Be("Provider A");
+        catalogB!.Channels[7].Name.Should().Be("Provider B");
+        catalogA.Categories[10].CategoryName.Should().Be("Provider A");
+        catalogB.Categories[10].CategoryName.Should().Be("Provider B");
     }
 
     // GitHub #86. The channel number is both the guide's sort key and the key the tuner resolves
@@ -381,7 +762,7 @@ public class XtreamTunerHostTests : IDisposable
     }
 
     [Fact]
-    public async Task GetChannels_FailsClosed_WhenCategoriesFailToLoad()
+    public async Task GetChannels_PropagatesCatalogRefreshFailure_WhenCategoriesFailToLoad()
     {
         var config = Plugin.Instance.Configuration;
         config.EnableLiveTv = true;
@@ -401,12 +782,8 @@ public class XtreamTunerHostTests : IDisposable
             .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new HttpRequestException("down"));
 
-        var result = await _tunerHost.GetChannels(false, CancellationToken.None);
-
-        // Null would keep last refresh's tags, so a channel that left the group stays visible to
-        // an allowed-tags account. An empty array hides it instead (homelab-ops #550, option A).
-        result[0].Tags.Should().NotBeNull().And.BeEmpty();
-        result[1].Tags.Should().Equal("news");
+        var act = () => _tunerHost.GetChannels(false, CancellationToken.None);
+        await act.Should().ThrowAsync<HttpRequestException>();
     }
 
     [Fact]
@@ -605,7 +982,6 @@ public class XtreamTunerHostTests : IDisposable
         config.Username = "testuser";
         config.Password = "testpass";
         config.EnableChannelNameCleaning = false;
-
         var channels = new List<LiveStreamInfo>
         {
             new LiveStreamInfo
@@ -965,7 +1341,6 @@ public class XtreamTunerHostTests : IDisposable
         config.Username = "testuser";
         config.Password = "testpass";
         config.EnableChannelNameCleaning = false;
-
         var channels = new List<LiveStreamInfo>
         {
             new LiveStreamInfo { StreamId = 100, Name = "Channel A", Num = 1 },
@@ -1004,6 +1379,7 @@ public class XtreamTunerHostTests : IDisposable
         config.Username = "testuser";
         config.Password = "testpass";
         config.EnableChannelNameCleaning = false;
+        config.M3UCacheMinutes = 0;
 
         // First fetch
         var channels1 = new List<LiveStreamInfo>
@@ -1026,6 +1402,8 @@ public class XtreamTunerHostTests : IDisposable
             .ReturnsAsync(channels2);
 
         await _tunerHost.GetChannels(false, CancellationToken.None);
+        _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Exactly(4),
+            "zero minutes disables the raw-catalog cache for both listing and category-name lookups");
 
         _mockHttpClientFactory
             .Setup(f => f.CreateClient(It.IsAny<string>()))
@@ -1240,13 +1618,19 @@ public class XtreamTunerHostTests : IDisposable
         config.Providers[0].DispatcharrApiUser = "api";
         _mockClient
             .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new List<LiveStreamInfo> { new() { StreamId = 100, Name = "Test Channel", Num = 1, DispatcharrUuid = "abc" } });
+            .ReturnsAsync(new List<LiveStreamInfo> { new() { StreamId = 100, Name = "Test Channel", Num = 1 } });
+        _mockDispatcharrClient
+            .Setup(d => d.GetChannelsAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<DispatcharrChannel>
+            {
+                new() { Uuid = "086aab97-3c36-41f0-a417-b97f39a69f0f", Streams = [new DispatcharrChannelSource { StreamId = 100 }] },
+            });
         await _tunerHost.GetChannels(false, CancellationToken.None);
 
         config.Providers[0].DispatcharrBaseUrl = "http://new-dispatcharr:9191";
         var result = await _tunerHost.GetChannelStreamMediaSources("xtream_100", CancellationToken.None);
 
-        result[0].Path.Should().Be("http://new-dispatcharr:9191/proxy/ts/stream/abc");
+        result[0].Path.Should().Be("http://new-dispatcharr:9191/proxy/ts/stream/086aab97-3c36-41f0-a417-b97f39a69f0f");
     }
 
     [Fact]

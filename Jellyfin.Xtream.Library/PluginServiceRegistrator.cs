@@ -42,6 +42,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<SeriesCatalogStore>();
         serviceCollection.AddSingleton<ISeriesCatalogStore>(
             serviceProvider => serviceProvider.GetRequiredService<SeriesCatalogStore>());
+        serviceCollection.AddSingleton<LiveChannelCatalogStore>();
+        serviceCollection.AddSingleton<ILiveChannelCatalogStore>(
+            serviceProvider => serviceProvider.GetRequiredService<LiveChannelCatalogStore>());
         serviceCollection.AddSingleton<StrmSyncService>();
         serviceCollection.AddSingleton<LiveTvService>();
         serviceCollection.AddSingleton<ITunerHost, XtreamTunerHost>();

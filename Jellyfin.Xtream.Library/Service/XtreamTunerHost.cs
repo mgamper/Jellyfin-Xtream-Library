@@ -58,8 +58,7 @@ public class XtreamTunerHost : ITunerHost
     private volatile Dictionary<string, string> _dispatcharrUuids = new();
     private List<ChannelInfo>? _cachedChannels;
     private DateTime _cacheTime = DateTime.MinValue;
-    private bool _cachedNumberByCategory;
-    private bool _cachedCategoryAsTag;
+    private string? _cachedScopeSignature;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="XtreamTunerHost"/> class.
@@ -96,14 +95,12 @@ public class XtreamTunerHost : ITunerHost
             return new List<ChannelInfo>();
         }
 
+        var scopeSignature = LiveChannelScopeSignature.CreateTunerCacheSignature(config);
+
         // Return cached channels if available and not expired
-        // The numbering flag is part of the cache identity: flipping it changes every number, and
-        // serving the previous list would leave the numbers and the resolver map disagreeing.
-        // The category tag flag is too: a list cached under the other setting carries the wrong tags.
         if (enableCache
             && _cachedChannels != null
-            && _cachedNumberByCategory == config.LiveTvNumberByCategory
-            && _cachedCategoryAsTag == config.LiveTvCategoryAsTag
+            && string.Equals(_cachedScopeSignature, scopeSignature, StringComparison.Ordinal)
             && DateTime.UtcNow - _cacheTime < CacheDuration)
         {
             _logger.LogDebug("Returning cached channel list ({Count} channels)", _cachedChannels.Count);
@@ -194,8 +191,7 @@ public class XtreamTunerHost : ITunerHost
         _dispatcharrUuids = newUuids;
         _cachedChannels = result;
         _cacheTime = DateTime.UtcNow;
-        _cachedNumberByCategory = config.LiveTvNumberByCategory;
-        _cachedCategoryAsTag = config.LiveTvCategoryAsTag;
+        _cachedScopeSignature = scopeSignature;
         _logger.LogInformation(
             "Channel list cached with {Count} channels ({StatsCount} with stream stats, {ProxyCount} with a Dispatcharr URL without credentials)",
             result.Count,

@@ -30,10 +30,11 @@ namespace Jellyfin.Xtream.Library.Service.Models;
 public class LiveChannelSnapshot
 {
     /// <summary>
-    /// Format version of a snapshot that carries everything M3U rendering needs.
-    /// Version 1 tracked only change-detection fields.
+    /// Format version of a snapshot that carries everything M3U rendering needs and records the
+    /// scope it completely represents.
+    /// Version 1 tracked only change-detection fields; version 2 had no scope signature.
     /// </summary>
-    public const int RenderableVersion = 2;
+    public const int RenderableVersion = 3;
 
     /// <summary>
     /// Gets or sets the snapshot format version.
@@ -44,6 +45,11 @@ public class LiveChannelSnapshot
     /// Gets or sets when this snapshot was created.
     /// </summary>
     public DateTime CreatedAt { get; set; }
+
+    /// <summary>
+    /// Gets or sets the hash of the scope and provider identities this snapshot represents.
+    /// </summary>
+    public string ScopeSignature { get; set; } = string.Empty;
 
     /// <summary>
     /// Gets or sets the channels indexed by <see cref="ChannelKey(int, int)"/>. Keyed on provider *and*
@@ -72,17 +78,20 @@ public class LiveChannelSnapshot
     /// <param name="channels">The current channels from the provider.</param>
     /// <param name="categoryNames">Optional category id to name map to persist alongside the channels.</param>
     /// <param name="providerFingerprints">Optional provider index to identity fingerprint map.</param>
+    /// <param name="scopeSignature">Optional signature of the scope this snapshot represents.</param>
     /// <returns>A new snapshot stamped with the current time.</returns>
     public static LiveChannelSnapshot FromChannels(
         IEnumerable<LiveStreamInfo> channels,
         IReadOnlyDictionary<int, string>? categoryNames = null,
-        IReadOnlyDictionary<int, string>? providerFingerprints = null)
+        IReadOnlyDictionary<int, string>? providerFingerprints = null,
+        string? scopeSignature = null)
     {
         ArgumentNullException.ThrowIfNull(channels);
 
         var snapshot = new LiveChannelSnapshot
         {
             CreatedAt = DateTime.UtcNow,
+            ScopeSignature = scopeSignature ?? string.Empty,
         };
 
         foreach (var channel in channels)
@@ -110,6 +119,15 @@ public class LiveChannelSnapshot
 
         return snapshot;
     }
+
+    /// <summary>
+    /// Checks whether this snapshot was written for the current channel scope.
+    /// </summary>
+    /// <param name="currentSignature">The current scope signature.</param>
+    /// <returns>True when this snapshot can represent the current scope.</returns>
+    public bool MatchesScope(string currentSignature)
+        => !string.IsNullOrEmpty(ScopeSignature)
+            && string.Equals(ScopeSignature, currentSignature, StringComparison.Ordinal);
 
     /// <summary>
     /// Checks that every provider index the stored channels point at still identifies the same

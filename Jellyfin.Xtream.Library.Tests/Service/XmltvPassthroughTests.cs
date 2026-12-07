@@ -40,6 +40,9 @@ public sealed class XmltvPassthroughTests : IDisposable
 
     public XmltvPassthroughTests()
     {
+        _client
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category>());
         var appPaths = new Mock<IApplicationPaths>();
         appPaths.Setup(p => p.PluginConfigurationsPath).Returns(_tempPath);
         appPaths.Setup(p => p.DataPath).Returns(_tempPath);

@@ -160,6 +160,16 @@ public class PluginConfigurationTests
     }
 
     [Fact]
+    public void Validate_ClampsM3UCacheMinutesToOne()
+    {
+        var config = new PluginConfiguration { M3UCacheMinutes = 0 };
+
+        config.Validate();
+
+        config.M3UCacheMinutes.Should().Be(1);
+    }
+
+    [Fact]
     public void Validate_DelegatesToEachProvider()
     {
         var config = new PluginConfiguration();

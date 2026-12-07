@@ -498,7 +498,7 @@ public class LiveTvServiceTests
 
         var direct = LiveTvService.GenerateM3U(channels, config, catchupOnly: false, "http://127.0.0.1:8096", new Dictionary<int, string>());
         var restored = LiveTvService.GenerateM3U(
-            LiveChannelSnapshot.FromChannels(channels).ToChannels(),
+            LiveChannelSnapshot.FromChannels(channels).ToChannels()!,
             config,
             catchupOnly: false,
             "http://127.0.0.1:8096",
@@ -589,7 +589,7 @@ public class LiveTvServiceTests
 
         var direct = LiveTvService.GenerateM3U(channels, config, catchupOnly: false, "http://127.0.0.1:8096", new Dictionary<int, string>());
         var restored = LiveTvService.GenerateM3U(
-            LiveChannelSnapshot.FromChannels(channels).ToChannels(),
+            LiveChannelSnapshot.FromChannels(channels).ToChannels()!,
             config,
             catchupOnly: false,
             "http://127.0.0.1:8096",
@@ -749,7 +749,7 @@ public class LiveTvServiceTests
 
         var direct = LiveTvService.GenerateM3U(channels, config, catchupOnly: false, "http://127.0.0.1:8096", new Dictionary<int, string>());
         var restored = LiveTvService.GenerateM3U(
-            LiveChannelSnapshot.FromChannels(channels).ToChannels(),
+            LiveChannelSnapshot.FromChannels(channels).ToChannels()!,
             config,
             catchupOnly: false,
             "http://127.0.0.1:8096",
@@ -921,11 +921,12 @@ public class LiveTvServiceTests
     {
         var config = MakeM3UConfig();
         config.LiveChannelMode = LiveChannelSelectionMode.Custom;
+        config.SelectedLiveCategoryIds = new[] { 10 };
         config.ExcludedLiveStreamIds = new[] { 2 };
         var channels = new List<LiveStreamInfo>
         {
-            new() { StreamId = 1, Name = "BBC One", Num = 1 },
-            new() { StreamId = 2, Name = "Newly Excluded", Num = 2 },
+            new() { StreamId = 1, Name = "BBC One", Num = 1, CategoryId = 10 },
+            new() { StreamId = 2, Name = "Newly Excluded", Num = 2, CategoryId = 10 },
         };
 
         var result = LiveTvService.ApplyRenderTimeFilters(channels, config);

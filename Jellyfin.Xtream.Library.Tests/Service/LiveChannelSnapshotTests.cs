@@ -211,7 +211,7 @@ public class LiveChannelSnapshotTests
         {
             MakeChannel(101, "BBC One", epg: "bbc1.uk", icon: "https://example/bbc.png", num: 1),
             MakeChannel(202, "ITV", epg: "itv.uk", num: 3),
-        });
+        }, scopeSignature: "scope-a");
 
         var json = JsonConvert.SerializeObject(original);
         var restored = JsonConvert.DeserializeObject<LiveChannelSnapshot>(json);
@@ -223,6 +223,7 @@ public class LiveChannelSnapshotTests
         restored.Channels[LiveChannelSnapshot.ChannelKey(0, 101)].StreamIcon.Should().Be("https://example/bbc.png");
         restored.Channels[LiveChannelSnapshot.ChannelKey(0, 101)].Num.Should().Be(1);
         restored.Channels[LiveChannelSnapshot.ChannelKey(0, 101)].Checksum.Should().Be(original.Channels[LiveChannelSnapshot.ChannelKey(0, 101)].Checksum);
+        restored.ScopeSignature.Should().Be("scope-a");
     }
 
     [Fact]
@@ -273,9 +274,22 @@ public class LiveChannelSnapshotTests
     };
 
     [Fact]
-    public void FromChannels_StampsFormatVersion2()
+    public void FromChannels_StampsFormatVersion3()
     {
-        LiveChannelSnapshot.FromChannels(new[] { MakeChannel(1, "BBC One") }).Version.Should().Be(2);
+        LiveChannelSnapshot.FromChannels(new[] { MakeChannel(1, "BBC One") }).Version.Should().Be(3);
+    }
+
+    [Fact]
+    public void MatchesScope_RequiresTheStoredSignatureToMatch()
+    {
+        var snapshot = LiveChannelSnapshot.FromChannels(
+            new[] { MakeChannel(1, "BBC One") },
+            scopeSignature: "scope-a");
+
+        snapshot.MatchesScope("scope-a").Should().BeTrue();
+        snapshot.MatchesScope("scope-b").Should().BeFalse();
+        LiveChannelSnapshot.FromChannels(new[] { MakeChannel(1, "BBC One") })
+            .MatchesScope("scope-a").Should().BeFalse();
     }
 
     [Fact]
@@ -353,7 +367,7 @@ public class LiveChannelSnapshotTests
         var restored = snapshot.ToChannels();
         restored.Should().NotBeNull();
         restored!.Should().HaveCount(2);
-        restored.Select(c => c.Name).Should().BeEquivalentTo(new[] { "Provider A Channel", "Provider B Channel" });
+        restored!.Select(c => c.Name).Should().BeEquivalentTo(new[] { "Provider A Channel", "Provider B Channel" });
     }
 
     [Fact]
@@ -451,5 +465,16 @@ public class LiveChannelSnapshotTests
         snapshot.Version = 1;
 
         snapshot.ToChannels().Should().BeNull();
+    }
+
+    [Fact]
+    public void ToChannels_Version2SnapshotWithoutScopeSignature_RefusesToRender()
+    {
+        var snapshot = LiveChannelSnapshot.FromChannels(new[] { MakeRichChannel(7) }, scopeSignature: "scope-a");
+        snapshot.Version = 2;
+        snapshot.ScopeSignature = string.Empty;
+
+        snapshot.ToChannels().Should().BeNull();
+        snapshot.MatchesScope("scope-a").Should().BeFalse();
     }
 }
