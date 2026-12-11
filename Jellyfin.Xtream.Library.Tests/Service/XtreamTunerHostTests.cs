@@ -19,9 +19,11 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 using FluentAssertions;
 using Jellyfin.Xtream.Library.Client;
 using Jellyfin.Xtream.Library.Client.Models;
+using Jellyfin.Xtream.Library.Configuration;
 using Jellyfin.Xtream.Library.Service;
 using Jellyfin.Xtream.Library.Service.Models;
 using Jellyfin.Xtream.Library.Tests.Helpers;
@@ -336,6 +338,82 @@ public class XtreamTunerHostTests : IDisposable
         channels.Select(channel => channel.StreamId).Should().Equal(1);
         _mockClient.Verify(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
         _mockClient.Verify(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GetFilteredChannels_RefreshesOnlyTheStaleProviderCatalog()
+    {
+        var config = Plugin.Instance.Configuration;
+        var providerA = config.Providers[0];
+        providerA.BaseUrl = "http://fresh-provider.example.test";
+        providerA.Username = "fresh-user";
+        providerA.Password = "fresh-password";
+        var providerB = TestDataBuilder.CreateProviderConfig(
+            baseUrl: "http://stale-provider.example.test",
+            username: "stale-user",
+            password: "stale-password");
+        config.Providers.Add(providerB);
+        config.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        config.M3UCacheMinutes = 15;
+
+        var store = new LiveChannelCatalogStore(
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            NullLogger<LiveChannelCatalogStore>.Instance);
+        var freshProviderKey = LiveTvService.BuildLiveChannelCatalogProviderKey(providerA);
+        var staleProviderKey = LiveTvService.BuildLiveChannelCatalogProviderKey(providerB);
+        await store.SaveAsync(
+            LiveChannelCatalogSnapshot.FromListings(
+                freshProviderKey,
+                new[] { new Category { CategoryId = 10, CategoryName = "Fresh" } },
+                new[] { new LiveStreamInfo { StreamId = 1, Name = "Fresh channel", CategoryId = 10 } },
+                providerA.Username,
+                providerA.Password),
+            CancellationToken.None);
+        var staleCatalog = LiveChannelCatalogSnapshot.FromListings(
+            staleProviderKey,
+            new[] { new Category { CategoryId = 20, CategoryName = "Stale" } },
+            new[] { new LiveStreamInfo { StreamId = 2, Name = "Old stale channel", CategoryId = 20 } },
+            providerB.Username,
+            providerB.Password);
+        staleCatalog.CreatedAt = DateTime.UtcNow.AddHours(-1);
+        await store.SaveAsync(staleCatalog, CancellationToken.None);
+
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(
+                It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerB.BaseUrl),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 20, CategoryName = "Updated" } });
+        _mockClient
+            .Setup(c => c.GetAllLiveStreamsAsync(
+                It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerB.BaseUrl),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo> { new() { StreamId = 2, Name = "Updated stale channel", CategoryId = 20 } });
+
+        using var service = new LiveTvService(
+            _mockClient.Object,
+            _mockDispatcharrClient.Object,
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            Mock.Of<IServerApplicationHost>(),
+            NullLogger<LiveTvService>.Instance,
+            store);
+
+        var channels = await service.GetFilteredChannelsAsync(CancellationToken.None);
+
+        channels.Select(channel => (channel.ProviderIndex, channel.StreamId))
+            .Should().Equal((0, 1), (1, 2));
+        channels.Single(channel => channel.ProviderIndex == 1).Name.Should().Be("Updated stale channel");
+        _mockClient.Verify(
+            c => c.GetLiveCategoryAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerA.BaseUrl), It.IsAny<CancellationToken>()),
+            Times.Never);
+        _mockClient.Verify(
+            c => c.GetAllLiveStreamsAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerA.BaseUrl), It.IsAny<CancellationToken>()),
+            Times.Never);
+        _mockClient.Verify(
+            c => c.GetLiveCategoryAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerB.BaseUrl), It.IsAny<CancellationToken>()),
+            Times.Once);
+        _mockClient.Verify(
+            c => c.GetAllLiveStreamsAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerB.BaseUrl), It.IsAny<CancellationToken>()),
+            Times.Once);
     }
 
     [Fact]
@@ -759,6 +837,242 @@ public class XtreamTunerHostTests : IDisposable
 
         before[0].Tags.Should().BeNull();
         after[0].Tags.Should().Equal("Kinderen");
+    }
+
+    [Fact]
+    public async Task RuleScopeChange_RebuildsAllOutputsAndReprojectsFromRawCatalogAfterRestart()
+    {
+        var config = Plugin.Instance.Configuration;
+        var providerA = config.Providers[0];
+        providerA.BaseUrl = "http://provider-a.example.test";
+        providerA.Username = "user-a";
+        providerA.Password = "password-a";
+        var providerB = TestDataBuilder.CreateProviderConfig(
+            baseUrl: "http://provider-b.example.test",
+            username: "user-b",
+            password: "password-b");
+        config.Providers.Add(providerB);
+        config.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        config.EnableLiveTv = true;
+        config.EnableEpg = true;
+        config.EnableNativeTuner = true;
+        config.EnableCatchup = true;
+        config.EnableChannelNameCleaning = false;
+        config.LiveTvOutputFormat = "ts";
+        config.M3UCacheMinutes = 15;
+        config.EpgCacheMinutes = 15;
+        config.EnableLiveChannelRules = false;
+
+        static LiveStreamInfo ArchiveChannel(int streamId, string name, int categoryId, string epgChannelId)
+            => new()
+            {
+                StreamId = streamId,
+                Name = name,
+                Num = streamId,
+                CategoryId = categoryId,
+                EpgChannelId = epgChannelId,
+                TvArchive = true,
+                TvArchiveDuration = 3,
+            };
+
+        _mockClient
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo connection, CancellationToken _) =>
+                connection.BaseUrl == providerA.BaseUrl
+                    ? new List<Category>
+                    {
+                        new() { CategoryId = 10, CategoryName = "DE" },
+                        new() { CategoryId = 11, CategoryName = "Adult" },
+                        new() { CategoryId = 12, CategoryName = "General" },
+                    }
+                    : new List<Category>
+                    {
+                        new() { CategoryId = 10, CategoryName = "Sports" },
+                        new() { CategoryId = 13, CategoryName = "General" },
+                        new() { CategoryId = 14, CategoryName = "General" },
+                    });
+        _mockClient
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo connection, CancellationToken _) =>
+                connection.BaseUrl == providerA.BaseUrl
+                    ? new List<LiveStreamInfo>
+                    {
+                        ArchiveChannel(100, "DE: A normal", 10, "shared"),
+                        ArchiveChannel(101, "EN: A normal", 12, "a-en"),
+                        ArchiveChannel(102, "DE: A adult", 11, "a-adult"),
+                    }
+                    : new List<LiveStreamInfo>
+                    {
+                        ArchiveChannel(100, "EN: B sport", 10, "shared"),
+                        ArchiveChannel(104, "FR: B sport", 10, "b-fr"),
+                        ArchiveChannel(105, "IT: B normal", 13, "b-it"),
+                        ArchiveChannel(106, "Unknown", 14, "b-unknown"),
+                    });
+
+        var start = DateTimeOffset.UtcNow.AddMinutes(-10).UtcDateTime.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture) + " +0000";
+        var stop = DateTimeOffset.UtcNow.AddMinutes(50).UtcDateTime.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture) + " +0000";
+        static string Programme(string channelId, string title, string start, string stop)
+            => $"<programme start=\"{start}\" stop=\"{stop}\" channel=\"{channelId}\"><title>{title}</title></programme>";
+        var xmlA = "<tv>"
+            + Programme("shared", "Provider A shared", start, stop)
+            + Programme("a-en", "Provider A English", start, stop)
+            + Programme("a-adult", "Provider A adult", start, stop)
+            + "</tv>";
+        var xmlB = "<tv>"
+            + Programme("shared", "Provider B shared", start, stop)
+            + Programme("b-fr", "Provider B French", start, stop)
+            + Programme("b-it", "Provider B Italian", start, stop)
+            + Programme("b-unknown", "Provider B unknown", start, stop)
+            + "</tv>";
+        _mockClient
+            .Setup(c => c.GetXmltvAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerA.BaseUrl), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(xmlA);
+        _mockClient
+            .Setup(c => c.GetXmltvAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerB.BaseUrl), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(xmlB);
+
+        var initialM3u = await _liveTvService.GetM3UPlaylistAsync(CancellationToken.None);
+        var snapshotPath = Path.Combine(_tempPath, "xtream-library", "live-tv-channels.json");
+        var disabledSnapshotJson = File.ReadAllText(snapshotPath);
+        var disabledSnapshot = JsonConvert.DeserializeObject<LiveChannelSnapshot>(disabledSnapshotJson);
+        var initialCatchupM3u = await _liveTvService.GetCatchupM3UPlaylistAsync(CancellationToken.None);
+        var initialEpg = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        var initialTuner = await _tunerHost.GetChannels(true, CancellationToken.None);
+
+        initialM3u.Should().Contain("/live/user-a/password-a/100.ts")
+            .And.Contain("/live/user-b/password-b/100.ts");
+        initialCatchupM3u.Should().Contain("/live/user-a/password-a/100.ts")
+            .And.Contain("/live/user-b/password-b/100.ts");
+        initialTuner.Select(channel => channel.Id)
+            .Should().Contain("xtream_100").And.Contain("xtream_1_100");
+        var initialEpgDocument = XDocument.Parse(initialEpg);
+        initialEpgDocument.Descendants("channel")
+            .Select(channel => channel.Attribute("id")!.Value)
+            .Should().Contain("xtream_100").And.Contain("xtream_1_100");
+        initialEpgDocument.Descendants("programme")
+            .Where(programme => programme.Element("title")?.Value is "Provider A shared" or "Provider B shared")
+            .Select(programme => (Title: programme.Element("title")!.Value, Channel: programme.Attribute("channel")!.Value))
+            .Should().BeEquivalentTo(
+            [
+                (Title: "Provider A shared", Channel: "xtream_100"),
+                (Title: "Provider B shared", Channel: "xtream_1_100"),
+            ]);
+
+        config.EnableLiveChannelRules = true;
+        var defaultRuleM3u = await _liveTvService.GetM3UPlaylistAsync(CancellationToken.None);
+        var defaultRuleCatchupM3u = await _liveTvService.GetCatchupM3UPlaylistAsync(CancellationToken.None);
+        var defaultRuleEpg = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        var defaultRuleTuner = await _tunerHost.GetChannels(true, CancellationToken.None);
+        var defaultRuleIds = new[] { "xtream_100", "xtream_1_100", "xtream_1_104", "xtream_1_106" };
+
+        defaultRuleM3u.Should().Contain("/live/user-a/password-a/100.ts")
+            .And.Contain("/live/user-b/password-b/100.ts")
+            .And.Contain("/live/user-b/password-b/104.ts")
+            .And.Contain("/live/user-b/password-b/106.ts")
+            .And.NotContain("/live/user-a/password-a/101.ts")
+            .And.NotContain("/live/user-a/password-a/102.ts")
+            .And.NotContain("/live/user-b/password-b/105.ts");
+        defaultRuleCatchupM3u.Should().Contain("/live/user-a/password-a/100.ts")
+            .And.Contain("/live/user-b/password-b/100.ts")
+            .And.NotContain("/live/user-a/password-a/101.ts");
+        defaultRuleTuner.Select(channel => channel.Id).Should().Equal(defaultRuleIds);
+        XDocument.Parse(defaultRuleEpg).Descendants("channel")
+            .Select(channel => channel.Attribute("id")!.Value)
+            .Should().Equal(defaultRuleIds);
+        var defaultRuleProgrammes = XDocument.Parse(defaultRuleEpg).Descendants("programme").ToList();
+        defaultRuleProgrammes.Any(programme =>
+            programme.Element("title")?.Value == "Provider A shared"
+            && programme.Attribute("channel")?.Value == "xtream_100").Should().BeTrue();
+        defaultRuleProgrammes.Any(programme =>
+            programme.Element("title")?.Value == "Provider B shared"
+            && programme.Attribute("channel")?.Value == "xtream_1_100").Should().BeTrue();
+        defaultRuleProgrammes.Any(programme => programme.Attribute("channel")?.Value == "xtream_0_101")
+            .Should().BeFalse();
+
+        config.PreferredLiveLanguages = [LiveChannelLanguagePreference.DE, LiveChannelLanguagePreference.FR];
+        config.SportExceptionLanguages = [LiveChannelLanguagePreference.DE, LiveChannelLanguagePreference.FR, LiveChannelLanguagePreference.IT];
+        config.UnknownLiveChannelBehavior = LiveChannelUnknownBehavior.Exclude;
+
+        var changedM3u = await _liveTvService.GetM3UPlaylistAsync(CancellationToken.None);
+        var changedCatchupM3u = await _liveTvService.GetCatchupM3UPlaylistAsync(CancellationToken.None);
+        var changedEpg = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        var changedTuner = await _tunerHost.GetChannels(true, CancellationToken.None);
+        var changedIds = new[] { "xtream_100", "xtream_1_104" };
+
+        changedM3u.Should().NotBe(defaultRuleM3u)
+            .And.Contain("/live/user-a/password-a/100.ts")
+            .And.Contain("/live/user-b/password-b/104.ts")
+            .And.NotContain("/live/user-b/password-b/100.ts")
+            .And.NotContain("/live/user-a/password-a/101.ts")
+            .And.NotContain("/live/user-a/password-a/102.ts")
+            .And.NotContain("/live/user-b/password-b/105.ts")
+            .And.NotContain("/live/user-b/password-b/106.ts");
+        changedCatchupM3u.Should().NotBe(defaultRuleCatchupM3u)
+            .And.Contain("/live/user-a/password-a/100.ts")
+            .And.Contain("/live/user-b/password-b/104.ts")
+            .And.NotContain("/live/user-b/password-b/100.ts");
+        changedTuner.Select(channel => channel.Id).Should().Equal(changedIds);
+        XDocument.Parse(changedEpg).Descendants("channel")
+            .Select(channel => channel.Attribute("id")!.Value)
+            .Should().Equal(changedIds);
+        changedEpg.Should().NotContain("Provider B shared");
+
+        var restrictedSnapshotJson = File.ReadAllText(snapshotPath);
+        var restrictedSnapshot = JsonConvert.DeserializeObject<LiveChannelSnapshot>(restrictedSnapshotJson);
+        restrictedSnapshot.Should().NotBeNull();
+        disabledSnapshot.Should().NotBeNull();
+        restrictedSnapshot!.ScopeSignature.Should().NotBe(disabledSnapshot!.ScopeSignature);
+        restrictedSnapshot.Channels.Keys.Should().BeEquivalentTo("0:100", "1:104");
+
+        File.WriteAllText(snapshotPath, restrictedSnapshotJson);
+        config.PreferredLiveLanguages =
+        [
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.IT,
+        ];
+        config.SportExceptionLanguages =
+        [
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.IT,
+        ];
+        config.UnknownLiveChannelBehavior = LiveChannelUnknownBehavior.Keep;
+        config.IncludeAdultChannels = true;
+
+        using var restartedService = new LiveTvService(
+            _mockClient.Object,
+            _mockDispatcharrClient.Object,
+            Mock.Of<IServerApplicationPaths>(paths => paths.DataPath == _tempPath),
+            Mock.Of<IServerApplicationHost>(),
+            NullLogger<LiveTvService>.Instance);
+        var reprojectedM3u = await restartedService.GetM3UPlaylistAsync(CancellationToken.None);
+        reprojectedM3u.Should().Contain("/live/user-a/password-a/100.ts")
+            .And.Contain("/live/user-a/password-a/101.ts")
+            .And.Contain("/live/user-a/password-a/102.ts")
+            .And.Contain("/live/user-b/password-b/100.ts")
+            .And.Contain("/live/user-b/password-b/104.ts")
+            .And.Contain("/live/user-b/password-b/105.ts")
+            .And.Contain("/live/user-b/password-b/106.ts");
+
+        foreach (var provider in new[] { providerA, providerB })
+        {
+            _mockClient.Verify(
+                c => c.GetLiveCategoryAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == provider.BaseUrl), It.IsAny<CancellationToken>()),
+                Times.Once);
+            _mockClient.Verify(
+                c => c.GetAllLiveStreamsAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == provider.BaseUrl), It.IsAny<CancellationToken>()),
+                Times.Once);
+            _mockClient.Verify(
+                c => c.GetXmltvAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == provider.BaseUrl), It.IsAny<CancellationToken>()),
+                Times.Exactly(3));
+        }
+
+        _mockClient.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
+            Times.Never);
     }
 
     [Fact]

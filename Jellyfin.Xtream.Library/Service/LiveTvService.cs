@@ -796,6 +796,9 @@ public class LiveTvService : IDisposable
         var config = Plugin.Instance.Configuration;
         ApplyClientTimeout(config);
         var liveTvProviders = ResolveLiveTvProviders(config).ToList();
+        var ruleConfiguration = config.EnableLiveChannelRules
+            ? LiveChannelRuleConfigurationMapper.Map(config)
+            : null;
         var allChannels = new List<LiveStreamInfo>();
 
         foreach (var provider in liveTvProviders)
@@ -810,6 +813,15 @@ public class LiveTvService : IDisposable
                 .Select(channel => channel.ToLiveStreamInfo())
                 .ToList();
             providerChannels = LiveChannelScopeFilter.Apply(providerChannels, config);
+            if (ruleConfiguration is not null)
+            {
+                providerChannels = providerChannels
+                    .Where(channel => LiveChannelRulePolicy.Evaluate(
+                        LiveChannelClassifier.Classify(catalog.Channels[channel.StreamId], catalog.Categories),
+                        ruleConfiguration).Decision == LiveChannelRuleDecision.Keep)
+                    .ToList();
+            }
+
             ApplyChannelOverridesAndProviderIndex(providerChannels, provider.Index, config);
             await StampDispatcharrUuidsAsync(provider.Provider, providerChannels, cancellationToken).ConfigureAwait(false);
             allChannels.AddRange(providerChannels);

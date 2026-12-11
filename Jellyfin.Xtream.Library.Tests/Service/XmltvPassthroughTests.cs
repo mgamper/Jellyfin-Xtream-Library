@@ -20,6 +20,7 @@ using System.Xml.Linq;
 using FluentAssertions;
 using Jellyfin.Xtream.Library.Client;
 using Jellyfin.Xtream.Library.Client.Models;
+using Jellyfin.Xtream.Library.Configuration;
 using Jellyfin.Xtream.Library.Service;
 using Jellyfin.Xtream.Library.Tests.Helpers;
 using MediaBrowser.Common.Configuration;
@@ -336,5 +337,134 @@ public sealed class XmltvPassthroughTests : IDisposable
             c => c.GetSimpleDataTableAsync(It.Is<ConnectionInfo>(conn => conn.BaseUrl == baseUrlA), It.IsAny<int>(), It.IsAny<CancellationToken>()),
             Times.Never,
             "provider A's XMLTV already succeeded, so it must not also be re-fetched through the JSON fallback");
+    }
+
+    [Fact]
+    public async Task RuleFilteredProviderWithNoVisibleChannelsGetsNoXmltvRequest()
+    {
+        var config = Plugin.Instance.Configuration;
+        var providerA = config.Providers[0];
+        providerA.BaseUrl = "http://english.example.com";
+        providerA.Username = "english-user";
+        providerA.Password = "english-password";
+        var providerB = TestDataBuilder.CreateProviderConfig(
+            baseUrl: "http://german.example.com",
+            username: "german-user",
+            password: "german-password");
+        config.Providers.Add(providerB);
+        config.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        config.EnableLiveChannelRules = true;
+        config.PreferredLiveLanguages = [LiveChannelLanguagePreference.DE];
+
+        var baseUrlA = providerA.BaseUrl;
+        var baseUrlB = providerB.BaseUrl;
+        _client
+            .Setup(c => c.GetLiveCategoryAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrlA), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 10, CategoryName = "General" } });
+        _client
+            .Setup(c => c.GetLiveCategoryAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrlB), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 10, CategoryName = "DE" } });
+        _client
+            .Setup(c => c.GetAllLiveStreamsAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrlA), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo>
+            {
+                new() { StreamId = 1, Name = "EN: Hidden", CategoryId = 10, EpgChannelId = "a-en" },
+            });
+        _client
+            .Setup(c => c.GetAllLiveStreamsAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrlB), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo>
+            {
+                new() { StreamId = 10, Name = "DE: Visible", CategoryId = 10, EpgChannelId = "b-de" },
+            });
+
+        var now = DateTimeOffset.UtcNow;
+        _client
+            .Setup(c => c.GetXmltvAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrlA), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("<tv>"
+                + $"<programme start=\"{XmltvTime(now.AddMinutes(-30))}\" stop=\"{XmltvTime(now.AddMinutes(30))}\" channel=\"a-en\"><title>Hidden</title></programme>"
+                + "</tv>");
+        _client
+            .Setup(c => c.GetXmltvAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrlB), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("<tv>"
+                + $"<programme start=\"{XmltvTime(now.AddMinutes(-30))}\" stop=\"{XmltvTime(now.AddMinutes(30))}\" channel=\"b-de\"><title>Visible</title></programme>"
+                + "</tv>");
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+
+        xml.Should().Contain("<channel id=\"xtream_1_10\">")
+            .And.NotContain("xtream_0_1")
+            .And.Contain("Visible")
+            .And.NotContain("Hidden");
+        _client.Verify(
+            c => c.GetXmltvAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrlA), It.IsAny<CancellationToken>()),
+            Times.Never);
+        _client.Verify(
+            c => c.GetXmltvAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrlB), It.IsAny<CancellationToken>()),
+            Times.Once);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task XmltvFallbackRequestsOnlyRuleVisibleChannels()
+    {
+        var config = Plugin.Instance.Configuration;
+        var provider = config.Providers[0];
+        var baseUrl = provider.BaseUrl;
+        config.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        config.EnableLiveChannelRules = true;
+        config.PreferredLiveLanguages = [LiveChannelLanguagePreference.DE];
+
+        _client
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 10, CategoryName = "General" } });
+        _client
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo>
+            {
+                new() { StreamId = 1, Name = "DE: Visible", CategoryId = 10, EpgChannelId = "de" },
+                new() { StreamId = 2, Name = "EN: Hidden", CategoryId = 10, EpgChannelId = "en" },
+            });
+        _client
+            .Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("<tv><programme start=");
+        var now = DateTimeOffset.UtcNow;
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(
+                It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrl),
+                1,
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new EpgListings
+            {
+                Listings = new List<EpgProgram>
+                {
+                    new()
+                    {
+                        StartTimestamp = now.AddMinutes(-30).ToUnixTimeSeconds(),
+                        StopTimestamp = now.AddMinutes(30).ToUnixTimeSeconds(),
+                        Title = "VmlzaWJsZQ==",
+                        Description = string.Empty,
+                    },
+                },
+            });
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+
+        xml.Should().Contain("<channel id=\"xtream_1\">")
+            .And.NotContain("xtream_2")
+            .And.Contain("Visible");
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(
+                It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrl),
+                1,
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(
+                It.Is<ConnectionInfo>(connection => connection.BaseUrl == baseUrl),
+                2,
+                It.IsAny<CancellationToken>()),
+            Times.Never);
     }
 }

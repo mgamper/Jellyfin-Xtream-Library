@@ -83,13 +83,18 @@ internal static class LiveChannelScopeSignature
 
     private static List<string> CreateScopeParts(PluginConfiguration config)
     {
+        var ruleConfiguration = LiveChannelRuleConfigurationMapper.Map(config);
         var parts = new List<string>
         {
-            "live-tv-scope-v1",
+            "live-tv-scope-v2",
             config.LiveChannelMode.ToString(),
             NormalizeIds(config.SelectedLiveCategoryIds),
             NormalizeIds(config.ExcludedLiveStreamIds),
             config.IncludeAdultChannels.ToString(CultureInfo.InvariantCulture),
+            ruleConfiguration.Enabled.ToString(CultureInfo.InvariantCulture),
+            string.Join(",", ruleConfiguration.PreferredLanguages.Select(language => language.ToString())),
+            string.Join(",", ruleConfiguration.SportExceptionLanguages.Select(language => language.ToString())),
+            ruleConfiguration.UnknownBehavior.ToString(),
         };
 
         foreach (var (index, provider) in LiveTvService.ResolveLiveTvProviders(config))

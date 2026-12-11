@@ -16,20 +16,28 @@
 #pragma warning disable CS0618 // Legacy config fields exercised in regression tests for BUG-008
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using FluentAssertions;
 using Jellyfin.Xtream.Library;
 using Jellyfin.Xtream.Library.Client;
 using Jellyfin.Xtream.Library.Client.Models;
+using Jellyfin.Xtream.Library.Configuration;
 using Jellyfin.Xtream.Library.Service;
 using Jellyfin.Xtream.Library.Service.Models;
+using Jellyfin.Xtream.Library.Tests.Helpers;
+using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
+using MediaBrowser.Model.Serialization;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
 
 namespace Jellyfin.Xtream.Library.Tests.Service;
 
+[Collection("PluginSingletonTests")]
 public class LiveTvServiceTests
 {
     private readonly LiveTvService _service;
@@ -1182,5 +1190,154 @@ public class LiveTvServiceTests
     public void ResolveClientTimeout_NoUsableProviders_FallsBackToDefault()
     {
         LiveTvService.ResolveClientTimeout(new PluginConfiguration()).Should().Be(TimeSpan.FromMinutes(5));
+    }
+
+    [Fact]
+    public async Task GetFilteredChannels_IntersectsProviderLocalRulesAfterManualScope()
+    {
+        var tempPath = Path.Combine(Path.GetTempPath(), "live-tv-rules-" + Guid.NewGuid().ToString("N"));
+        var appPaths = new Mock<IApplicationPaths>();
+        appPaths.Setup(p => p.PluginConfigurationsPath).Returns(tempPath);
+        appPaths.Setup(p => p.DataPath).Returns(tempPath);
+        appPaths.Setup(p => p.ProgramDataPath).Returns(tempPath);
+        appPaths.Setup(p => p.CachePath).Returns(tempPath);
+        appPaths.Setup(p => p.LogDirectoryPath).Returns(tempPath);
+        appPaths.Setup(p => p.ConfigurationDirectoryPath).Returns(tempPath);
+        appPaths.Setup(p => p.TempDirectory).Returns(tempPath);
+        appPaths.Setup(p => p.PluginsPath).Returns(tempPath);
+        appPaths.Setup(p => p.WebPath).Returns(tempPath);
+        appPaths.Setup(p => p.ProgramSystemPath).Returns(tempPath);
+        var xmlSerializer = new Mock<IXmlSerializer>();
+        xmlSerializer
+            .Setup(s => s.DeserializeFromFile(It.IsAny<Type>(), It.IsAny<string>()))
+            .Returns(new PluginConfiguration());
+        _ = new Plugin(appPaths.Object, xmlSerializer.Object);
+
+        var config = Plugin.Instance.Configuration;
+        var providerA = new ProviderConfig
+        {
+            IsEnabled = true,
+            BaseUrl = "https://provider-a.example.test",
+            Username = "user-a",
+            Password = "password-a",
+        };
+        var providerB = new ProviderConfig
+        {
+            IsEnabled = true,
+            BaseUrl = "https://provider-b.example.test",
+            Username = "user-b",
+            Password = "password-b",
+        };
+        config.Providers.Add(providerA);
+        config.Providers.Add(providerB);
+        config.LiveChannelMode = LiveChannelSelectionMode.Custom;
+        config.SelectedLiveCategoryIds = [10, 11, 12, 13, 14];
+        config.ExcludedLiveStreamIds = [103];
+        config.IncludeAdultChannels = false;
+
+        var client = new Mock<IXtreamClient>();
+        client
+            .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo connection, CancellationToken _) =>
+                connection.BaseUrl == providerA.BaseUrl
+                    ? new List<Category>
+                    {
+                        new() { CategoryId = 10, CategoryName = "DE" },
+                        new() { CategoryId = 11, CategoryName = "Adult" },
+                        new() { CategoryId = 12, CategoryName = "General" },
+                    }
+                    : new List<Category>
+                    {
+                        new() { CategoryId = 10, CategoryName = "Sports" },
+                        new() { CategoryId = 13, CategoryName = "General" },
+                        new() { CategoryId = 14, CategoryName = "General" },
+                    });
+        client
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo connection, CancellationToken _) =>
+                connection.BaseUrl == providerA.BaseUrl
+                    ? new List<LiveStreamInfo>
+                    {
+                        new() { StreamId = 100, Name = "DE: A normal", CategoryId = 10, TvArchive = true, TvArchiveDuration = 3 },
+                        new() { StreamId = 101, Name = "EN: A normal", CategoryId = 12, TvArchive = true, TvArchiveDuration = 3 },
+                        new() { StreamId = 102, Name = "DE: A adult category", CategoryId = 11, TvArchive = true, TvArchiveDuration = 3 },
+                        new() { StreamId = 103, Name = "DE: A manually excluded", CategoryId = 10, TvArchive = true, TvArchiveDuration = 3 },
+                        new() { StreamId = 107, Name = "DE: A provider adult", CategoryId = 10, IsAdult = true, TvArchive = true, TvArchiveDuration = 3 },
+                    }
+                    : new List<LiveStreamInfo>
+                    {
+                        new() { StreamId = 100, Name = "EN: B sport", CategoryId = 10, TvArchive = true, TvArchiveDuration = 3 },
+                        new() { StreamId = 104, Name = "FR: B sport", CategoryId = 10, TvArchive = true, TvArchiveDuration = 3 },
+                        new() { StreamId = 105, Name = "IT: B normal", CategoryId = 13, TvArchive = true, TvArchiveDuration = 3 },
+                        new() { StreamId = 106, Name = "Unknown", CategoryId = 14, TvArchive = true, TvArchiveDuration = 3 },
+                    });
+
+        var serverAppPaths = new Mock<IServerApplicationPaths>();
+        serverAppPaths.Setup(p => p.DataPath).Returns(tempPath);
+        var appHost = new Mock<IServerApplicationHost>();
+        appHost.Setup(h => h.GetApiUrlForLocalAccess(It.IsAny<System.Net.IPAddress>(), It.IsAny<bool>()))
+            .Returns("http://127.0.0.1:8096");
+        using var service = new LiveTvService(
+            client.Object,
+            new Mock<IDispatcharrClient>().Object,
+            serverAppPaths.Object,
+            appHost.Object,
+            NullLogger<LiveTvService>.Instance);
+
+        try
+        {
+            var disabled = await service.GetFilteredChannelsAsync(CancellationToken.None);
+            disabled.Select(channel => (channel.ProviderIndex, channel.StreamId))
+                .Should().Equal((0, 100), (0, 101), (0, 102), (1, 100), (1, 104), (1, 105), (1, 106));
+
+            client.Verify(
+                c => c.GetLiveCategoryAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerA.BaseUrl), It.IsAny<CancellationToken>()),
+                Times.Once);
+            client.Verify(
+                c => c.GetLiveCategoryAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerB.BaseUrl), It.IsAny<CancellationToken>()),
+                Times.Once);
+            client.Verify(
+                c => c.GetAllLiveStreamsAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerA.BaseUrl), It.IsAny<CancellationToken>()),
+                Times.Once);
+            client.Verify(
+                c => c.GetAllLiveStreamsAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == providerB.BaseUrl), It.IsAny<CancellationToken>()),
+                Times.Once);
+
+            config.EnableLiveChannelRules = true;
+            var enabled = await service.GetFilteredChannelsAsync(CancellationToken.None);
+            enabled.Select(channel => (channel.ProviderIndex, channel.StreamId))
+                .Should().Equal((0, 100), (1, 100), (1, 104), (1, 106));
+            config.EnableLiveTv = true;
+            config.EnableCatchup = true;
+            config.ShowCatchupInJellyfin = true;
+            var catchupChannels = await service.GetCatchupCapableChannelsAsync(CancellationToken.None);
+            catchupChannels.Select(channel => (channel.ProviderIndex, channel.StreamId))
+                .Should().Equal((0, 100), (1, 100), (1, 104), (1, 106));
+
+            config.UnknownLiveChannelBehavior = LiveChannelUnknownBehavior.Exclude;
+            var unknownExcluded = await service.GetFilteredChannelsAsync(CancellationToken.None);
+            unknownExcluded.Select(channel => (channel.ProviderIndex, channel.StreamId))
+                .Should().Equal((0, 100), (1, 100), (1, 104));
+
+            config.IncludeAdultChannels = true;
+            config.SportExceptionLanguages = [LiveChannelLanguagePreference.DE, LiveChannelLanguagePreference.FR, LiveChannelLanguagePreference.IT];
+            var adultIncludedAndEnglishSportRemoved = await service.GetFilteredChannelsAsync(CancellationToken.None);
+            adultIncludedAndEnglishSportRemoved.Select(channel => (channel.ProviderIndex, channel.StreamId))
+                .Should().Equal((0, 100), (0, 102), (0, 107), (1, 104));
+
+            client.Verify(
+                c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()),
+                Times.Exactly(2));
+            client.Verify(
+                c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()),
+                Times.Exactly(2));
+        }
+        finally
+        {
+            if (Directory.Exists(tempPath))
+            {
+                Directory.Delete(tempPath, recursive: true);
+            }
+        }
     }
 }
