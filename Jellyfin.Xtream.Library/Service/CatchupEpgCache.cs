@@ -16,7 +16,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -48,28 +47,31 @@ public sealed class CatchupEpgCache
 
     private readonly IXtreamClient _client;
     private readonly ILogger<CatchupEpgCache> _logger;
-    private readonly ConcurrentDictionary<string, CacheEntry> _programmes = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<int, (ProviderClock Clock, DateTime FetchedUtc)> _clocks = new();
+    private readonly ConcurrentDictionary<(string ProviderKey, int StreamId), CacheEntry> _programmes = new();
+    private readonly ConcurrentDictionary<string, ClockCacheEntry> _clocks = new(StringComparer.Ordinal);
+    private readonly TimeProvider _timeProvider;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CatchupEpgCache"/> class.
     /// </summary>
     /// <param name="client">The Xtream client.</param>
     /// <param name="logger">Logger.</param>
-    public CatchupEpgCache(IXtreamClient client, ILogger<CatchupEpgCache> logger)
+    /// <param name="timeProvider">Clock source for cache timestamps.</param>
+    public CatchupEpgCache(IXtreamClient client, ILogger<CatchupEpgCache> logger, TimeProvider? timeProvider = null)
     {
         _client = client;
         _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <summary>
     /// Builds the cache key for one channel.
     /// </summary>
-    /// <param name="providerIndex">Index into the configured providers.</param>
+    /// <param name="providerKey">Stable identity of the provider.</param>
     /// <param name="streamId">Xtream live stream id.</param>
-    /// <returns>The key.</returns>
-    internal static string CacheKey(int providerIndex, int streamId)
-        => string.Create(CultureInfo.InvariantCulture, $"{providerIndex}:{streamId}");
+    /// <returns>The provider-qualified key.</returns>
+    internal static (string ProviderKey, int StreamId) CacheKey(string providerKey, int streamId)
+        => (providerKey, streamId);
 
     /// <summary>
     /// Whether a cached entry has aged out.
@@ -100,20 +102,24 @@ public sealed class CatchupEpgCache
     /// </para>
     /// </summary>
     /// <param name="providerIndex">Index into the configured providers.</param>
+    /// <param name="providerKey">Stable identity of the provider at that index.</param>
     /// <param name="streamId">Xtream live stream id.</param>
     /// <param name="ttlMinutes">How long an entry stays usable.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The channel's programmes, empty when the provider had none to give.</returns>
     public async Task<IReadOnlyList<EpgProgram>> GetProgrammesAsync(
         int providerIndex,
+        string providerKey,
         int streamId,
         int ttlMinutes,
         CancellationToken cancellationToken)
     {
-        var key = CacheKey(providerIndex, streamId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(providerKey);
+        var key = CacheKey(providerKey, streamId);
+        var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
 
         if (_programmes.TryGetValue(key, out var cached)
-            && !IsExpired(cached.FetchedUtc, DateTime.UtcNow, ttlMinutes))
+            && !IsExpired(cached.FetchedUtc, nowUtc, ttlMinutes))
         {
             return cached.Programmes;
         }
@@ -142,7 +148,7 @@ public sealed class CatchupEpgCache
         }
 
         Evict();
-        _programmes[key] = new CacheEntry(programmes, DateTime.UtcNow);
+        _programmes[key] = new CacheEntry(programmes, _timeProvider.GetUtcNow().UtcDateTime);
         return programmes;
     }
 
@@ -150,18 +156,23 @@ public sealed class CatchupEpgCache
     /// The provider's clock offset, measured once and then held.
     /// </summary>
     /// <param name="providerIndex">Index into the configured providers.</param>
+    /// <param name="providerKey">Stable identity of the provider at that index.</param>
     /// <param name="atUtc">The instant the offset is wanted for.</param>
     /// <param name="manualShiftMinutes">User correction.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The offset and where it came from.</returns>
     public async Task<ProviderClock> GetClockAsync(
         int providerIndex,
+        string providerKey,
         DateTimeOffset atUtc,
         int manualShiftMinutes,
         CancellationToken cancellationToken)
     {
-        if (_clocks.TryGetValue(providerIndex, out var held)
-            && DateTime.UtcNow - held.FetchedUtc < ClockTtl)
+        ArgumentException.ThrowIfNullOrWhiteSpace(providerKey);
+        var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
+        if (_clocks.TryGetValue(providerKey, out var held)
+            && held.ManualShiftMinutes == manualShiftMinutes
+            && nowUtc - held.FetchedUtc < ClockTtl)
         {
             return held.Clock;
         }
@@ -197,7 +208,7 @@ public sealed class CatchupEpgCache
             clock.Source,
             manualShiftMinutes);
 
-        _clocks[providerIndex] = (clock, DateTime.UtcNow);
+        _clocks[providerKey] = new ClockCacheEntry(clock, _timeProvider.GetUtcNow().UtcDateTime, manualShiftMinutes);
         return clock;
     }
 
@@ -224,4 +235,6 @@ public sealed class CatchupEpgCache
     }
 
     private readonly record struct CacheEntry(IReadOnlyList<EpgProgram> Programmes, DateTime FetchedUtc);
+
+    private readonly record struct ClockCacheEntry(ProviderClock Clock, DateTime FetchedUtc, int ManualShiftMinutes);
 }

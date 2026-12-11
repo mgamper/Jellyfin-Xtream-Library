@@ -1,0 +1,297 @@
+// Copyright (C) 2024  Roland Breitschaft
+
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentAssertions;
+using Jellyfin.Xtream.Library.Client;
+using Jellyfin.Xtream.Library.Client.Models;
+using Jellyfin.Xtream.Library.Service;
+using Jellyfin.Xtream.Library.Tests.Helpers;
+using MediaBrowser.Common.Configuration;
+using MediaBrowser.Model.Serialization;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Xunit;
+
+namespace Jellyfin.Xtream.Library.Tests.Service;
+
+[Collection("PluginSingletonTests")]
+public sealed class CatchupEpgCacheTests : IDisposable
+{
+    private readonly string _tempPath = Path.Combine(Path.GetTempPath(), "catchup-epg-cache-" + Guid.NewGuid().ToString("N"));
+    private readonly Mock<IXtreamClient> _client = new();
+    private readonly MutableTimeProvider _timeProvider = new();
+    private readonly PluginConfiguration _config;
+    private readonly CatchupEpgCache _cache;
+
+    public CatchupEpgCacheTests()
+    {
+        var appPaths = new Mock<IApplicationPaths>();
+        appPaths.Setup(p => p.PluginConfigurationsPath).Returns(_tempPath);
+        appPaths.Setup(p => p.DataPath).Returns(_tempPath);
+        appPaths.Setup(p => p.ProgramDataPath).Returns(_tempPath);
+        appPaths.Setup(p => p.CachePath).Returns(_tempPath);
+        appPaths.Setup(p => p.LogDirectoryPath).Returns(_tempPath);
+        appPaths.Setup(p => p.ConfigurationDirectoryPath).Returns(_tempPath);
+        appPaths.Setup(p => p.TempDirectory).Returns(_tempPath);
+        appPaths.Setup(p => p.PluginsPath).Returns(_tempPath);
+        appPaths.Setup(p => p.WebPath).Returns(_tempPath);
+        appPaths.Setup(p => p.ProgramSystemPath).Returns(_tempPath);
+        var xmlSerializer = new Mock<IXmlSerializer>();
+        xmlSerializer
+            .Setup(s => s.DeserializeFromFile(It.IsAny<Type>(), It.IsAny<string>()))
+            .Returns(new PluginConfiguration());
+        _ = new Plugin(appPaths.Object, xmlSerializer.Object);
+
+        _config = Plugin.Instance.Configuration;
+        _config.Providers.Add(TestDataBuilder.CreateProviderConfig(
+            baseUrl: "https://provider-a.example.test",
+            username: "user-a",
+            password: "pass-a"));
+        _config.Providers.Add(TestDataBuilder.CreateProviderConfig(
+            baseUrl: "https://provider-b.example.test",
+            username: "user-b",
+            password: "pass-b"));
+
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo connection, int _, CancellationToken _) => Guide(connection.BaseUrl));
+        _client
+            .Setup(c => c.GetUserAndServerInfoAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo connection, CancellationToken _) => new PlayerApi
+            {
+                ServerInfo = new ServerInfo
+                {
+                    Timezone = connection.BaseUrl switch
+                    {
+                        "https://provider-a.example.test" => "UTC",
+                        "https://provider-b.example.test" => "Europe/Amsterdam",
+                        "https://provider-c.example.test" => "Asia/Tokyo",
+                        _ => "UTC",
+                    },
+                },
+            });
+        _cache = new CatchupEpgCache(_client.Object, NullLogger<CatchupEpgCache>.Instance, _timeProvider);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempPath))
+        {
+            Directory.Delete(_tempPath, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SameProviderAndStreamReuseFreshProgrammeEntry()
+    {
+        var providerKey = ProviderKey(0);
+
+        var first = await _cache.GetProgrammesAsync(0, providerKey, 100, 5, CancellationToken.None);
+        var second = await _cache.GetProgrammesAsync(0, providerKey, 100, 5, CancellationToken.None);
+
+        first.Single().Title.Should().Be("https://provider-a.example.test");
+        second.Should().BeSameAs(first);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == "https://provider-a.example.test"), 100, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ProvidersSharingStreamIdKeepSeparateProgrammeEntries()
+    {
+        var providerA = ProviderKey(0);
+        var providerB = ProviderKey(1);
+
+        var guideA = await _cache.GetProgrammesAsync(0, providerA, 100, 5, CancellationToken.None);
+        var guideB = await _cache.GetProgrammesAsync(1, providerB, 100, 5, CancellationToken.None);
+        var cachedA = await _cache.GetProgrammesAsync(0, providerA, 100, 5, CancellationToken.None);
+        var cachedB = await _cache.GetProgrammesAsync(1, providerB, 100, 5, CancellationToken.None);
+
+        guideA.Single().Title.Should().Be("https://provider-a.example.test");
+        guideB.Single().Title.Should().Be("https://provider-b.example.test");
+        cachedA.Should().BeSameAs(guideA);
+        cachedB.Should().BeSameAs(guideB);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 100, It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task ReorderingProvidersDoesNotReuseAnotherProvidersProgrammeEntry()
+    {
+        var providerA = ProviderKey(0);
+        var guideA = await _cache.GetProgrammesAsync(0, providerA, 100, 5, CancellationToken.None);
+
+        (_config.Providers[0], _config.Providers[1]) = (_config.Providers[1], _config.Providers[0]);
+        var providerBNowAtZero = ProviderKey(0);
+        var providerANowAtOne = ProviderKey(1);
+
+        var guideB = await _cache.GetProgrammesAsync(0, providerBNowAtZero, 100, 5, CancellationToken.None);
+        var cachedA = await _cache.GetProgrammesAsync(1, providerANowAtOne, 100, 5, CancellationToken.None);
+        var cachedB = await _cache.GetProgrammesAsync(0, providerBNowAtZero, 100, 5, CancellationToken.None);
+
+        guideA.Single().Title.Should().Be("https://provider-a.example.test");
+        guideB.Single().Title.Should().Be("https://provider-b.example.test");
+        cachedA.Should().BeSameAs(guideA);
+        cachedB.Should().BeSameAs(guideB);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == "https://provider-a.example.test"), 100, It.IsAny<CancellationToken>()),
+            Times.Once);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.Is<ConnectionInfo>(connection => connection.BaseUrl == "https://provider-b.example.test"), 100, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ReplacingProviderAtSameIndexRequestsUsingReplacementCredentials()
+    {
+        var providerA = ProviderKey(0);
+        await _cache.GetProgrammesAsync(0, providerA, 100, 5, CancellationToken.None);
+
+        _config.Providers[0] = TestDataBuilder.CreateProviderConfig(
+            baseUrl: "https://provider-c.example.test",
+            username: "user-c",
+            password: "pass-c");
+        var providerC = ProviderKey(0);
+
+        var replacementGuide = await _cache.GetProgrammesAsync(0, providerC, 100, 5, CancellationToken.None);
+        var cachedReplacement = await _cache.GetProgrammesAsync(0, providerC, 100, 5, CancellationToken.None);
+
+        replacementGuide.Single().Title.Should().Be("https://provider-c.example.test");
+        cachedReplacement.Should().BeSameAs(replacementGuide);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(
+                It.Is<ConnectionInfo>(connection =>
+                    connection.BaseUrl == "https://provider-c.example.test"
+                    && connection.UserName == "user-c"
+                    && connection.Password == "pass-c"),
+                100,
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ExpiredEntryIsRefetchedAndRefreshedForTheSameProvider()
+    {
+        var providerKey = ProviderKey(0);
+        var sequence = new Queue<EpgListings>(new[]
+        {
+            Guide("first"),
+            Guide("refreshed"),
+        });
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 100, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => sequence.Dequeue());
+
+        var initial = await _cache.GetProgrammesAsync(0, providerKey, 100, 1, CancellationToken.None);
+        var cached = await _cache.GetProgrammesAsync(0, providerKey, 100, 1, CancellationToken.None);
+        _timeProvider.Advance(TimeSpan.FromMinutes(1) + TimeSpan.FromTicks(1));
+        var refreshed = await _cache.GetProgrammesAsync(0, providerKey, 100, 1, CancellationToken.None);
+        var refreshedHit = await _cache.GetProgrammesAsync(0, providerKey, 100, 1, CancellationToken.None);
+
+        initial.Single().Title.Should().Be("first");
+        cached.Should().BeSameAs(initial);
+        refreshed.Single().Title.Should().Be("refreshed");
+        refreshedHit.Should().BeSameAs(refreshed);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 100, It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task ProgrammeCacheStillEvictsOldestEntryAtCapacity()
+    {
+        var providerKey = ProviderKey(0);
+
+        for (var streamId = 1; streamId <= CatchupEpgCache.MaxEntries + 1; streamId++)
+        {
+            await _cache.GetProgrammesAsync(0, providerKey, streamId, 5, CancellationToken.None);
+            _timeProvider.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        await _cache.GetProgrammesAsync(0, providerKey, 1, 5, CancellationToken.None);
+
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
+            Times.Exactly(CatchupEpgCache.MaxEntries + 2));
+    }
+
+    [Fact]
+    public async Task ProviderClockEntriesRemainProviderQualifiedAcrossReorderAndShiftChanges()
+    {
+        var atUtc = new DateTimeOffset(2026, 7, 14, 20, 0, 0, TimeSpan.Zero);
+        var providerA = ProviderKey(0);
+        var providerB = ProviderKey(1);
+
+        var clockA = await _cache.GetClockAsync(0, providerA, atUtc, 0, CancellationToken.None);
+        var clockB = await _cache.GetClockAsync(1, providerB, atUtc, 0, CancellationToken.None);
+        var clockAHit = await _cache.GetClockAsync(0, providerA, atUtc, 0, CancellationToken.None);
+        var clockBHit = await _cache.GetClockAsync(1, providerB, atUtc, 0, CancellationToken.None);
+
+        (_config.Providers[0], _config.Providers[1]) = (_config.Providers[1], _config.Providers[0]);
+        var providerBNowAtZero = ProviderKey(0);
+        var providerANowAtOne = ProviderKey(1);
+        var reorderedB = await _cache.GetClockAsync(0, providerBNowAtZero, atUtc, 0, CancellationToken.None);
+        var reorderedA = await _cache.GetClockAsync(1, providerANowAtOne, atUtc, 0, CancellationToken.None);
+
+        var shiftedA = await _cache.GetClockAsync(1, providerANowAtOne, atUtc, 60, CancellationToken.None);
+        var shiftedAHit = await _cache.GetClockAsync(1, providerANowAtOne, atUtc, 60, CancellationToken.None);
+
+        _config.Providers[1] = TestDataBuilder.CreateProviderConfig(
+            baseUrl: "https://provider-c.example.test",
+            username: "user-c",
+            password: "pass-c");
+        var providerC = ProviderKey(1);
+        var replacementClock = await _cache.GetClockAsync(1, providerC, atUtc, 0, CancellationToken.None);
+
+        clockA.Offset.Should().Be(TimeSpan.Zero);
+        clockB.Offset.Should().Be(TimeSpan.FromHours(2));
+        clockAHit.Offset.Should().Be(clockA.Offset);
+        clockBHit.Offset.Should().Be(clockB.Offset);
+        reorderedB.Offset.Should().Be(clockB.Offset);
+        reorderedA.Offset.Should().Be(clockA.Offset);
+        shiftedA.Offset.Should().Be(TimeSpan.FromHours(1));
+        shiftedAHit.Offset.Should().Be(shiftedA.Offset);
+        replacementClock.Offset.Should().Be(TimeSpan.FromHours(9));
+        _client.Verify(c => c.GetUserAndServerInfoAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Exactly(4));
+    }
+
+    private string ProviderKey(int providerIndex)
+        => LiveTvService.BuildProviderFingerprints(_config)[providerIndex];
+
+    private static EpgListings Guide(string title)
+        => new()
+        {
+            Listings = new List<EpgProgram>
+            {
+                new() { Title = title, StartTimestamp = 1, StopTimestamp = 2 },
+            },
+        };
+
+    private sealed class MutableTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _utcNow = new(2026, 7, 14, 20, 0, 0, TimeSpan.Zero);
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public void Advance(TimeSpan amount) => _utcNow += amount;
+    }
+}

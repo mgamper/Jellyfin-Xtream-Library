@@ -204,6 +204,7 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
         var startUtc = DateTimeOffset.FromUnixTimeSeconds(reference.StartUnix);
         var clock = await _epgCache.GetClockAsync(
             reference.ProviderIndex,
+            GetProviderKey(config, reference.ProviderIndex),
             startUtc,
             config.CatchupTimeShiftMinutes,
             cancellationToken).ConfigureAwait(false);
@@ -344,6 +345,7 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
 
         var fresh = await _epgCache.GetProgrammesAsync(
             reference.ProviderIndex,
+            GetProviderKey(config, reference.ProviderIndex),
             reference.StreamId,
             config.EpgCacheMinutes,
             cancellationToken).ConfigureAwait(false);
@@ -405,6 +407,16 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
             config.CatchupBlockMinutes);
 
         return new ChannelItemResult { Items = items, TotalRecordCount = items.Count };
+    }
+
+    private static string GetProviderKey(PluginConfiguration config, int providerIndex)
+    {
+        if (LiveTvService.BuildProviderFingerprints(config).TryGetValue(providerIndex, out var providerKey))
+        {
+            return providerKey;
+        }
+
+        throw new InvalidOperationException($"Live TV provider {providerIndex} is no longer configured.");
     }
 
     /// <summary>
