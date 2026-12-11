@@ -235,6 +235,61 @@ public sealed class CatchupEpgCacheTests : IDisposable
     }
 
     [Fact]
+    public async Task CallerCancellationDoesNotCacheEmptyGuideAndNextRequestCanSucceed()
+    {
+        var providerKey = ProviderKey(0);
+        using var cts = new CancellationTokenSource();
+        var requestStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 100, It.IsAny<CancellationToken>()))
+            .Returns(async (ConnectionInfo _, int _, CancellationToken token) =>
+            {
+                if (Interlocked.Increment(ref attempts) == 1)
+                {
+                    requestStarted.TrySetResult(true);
+                    await Task.Delay(Timeout.Infinite, token);
+                    return null;
+                }
+
+                return Guide("recovered");
+            });
+
+        var cancelledRequest = _cache.GetProgrammesAsync(0, providerKey, 100, 5, cts.Token);
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+        await FluentActions.Awaiting(() => cancelledRequest)
+            .Should().ThrowAsync<OperationCanceledException>();
+
+        var recovered = await _cache.GetProgrammesAsync(0, providerKey, 100, 5, CancellationToken.None);
+        var cached = await _cache.GetProgrammesAsync(0, providerKey, 100, 5, CancellationToken.None);
+
+        recovered.Single().Title.Should().Be("recovered");
+        cached.Should().BeSameAs(recovered);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 100, It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task TransportCancellationWithLiveCallerTokenRetainsEmptyFailureCache()
+    {
+        var providerKey = ProviderKey(0);
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 100, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TaskCanceledException("transport went away"));
+
+        var result = await _cache.GetProgrammesAsync(0, providerKey, 100, 5, CancellationToken.None);
+        var cached = await _cache.GetProgrammesAsync(0, providerKey, 100, 5, CancellationToken.None);
+
+        result.Should().BeEmpty();
+        cached.Should().BeSameAs(result);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 100, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
     public async Task ProviderClockEntriesRemainProviderQualifiedAcrossReorderAndShiftChanges()
     {
         var atUtc = new DateTimeOffset(2026, 7, 14, 20, 0, 0, TimeSpan.Zero);

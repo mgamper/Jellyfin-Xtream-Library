@@ -488,6 +488,10 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
                 PlayerApiUrl(connectionInfo, $"action=get_simple_data_table&stream_id={streamId}"),
                 cancellationToken).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogDebug(ex, "Failed to fetch EPG data table for stream ID {StreamId}", streamId);
@@ -503,6 +507,10 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
             var path = string.IsNullOrEmpty(creds) ? "/xmltv.php" : $"/xmltv.php?{creds}";
             var uri = new Uri(connectionInfo.BaseUrl + path);
             return await GetStringWithRetryAsync(uri, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

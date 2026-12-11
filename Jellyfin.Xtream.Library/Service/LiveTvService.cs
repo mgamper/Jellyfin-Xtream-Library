@@ -267,6 +267,7 @@ public class LiveTvService : IDisposable
             _logger.LogInformation("Generating XMLTV EPG");
             var channels = await GetFilteredChannelsAsync(cancellationToken).ConfigureAwait(false);
             var epgXml = await GenerateXmltvAsync(channels, config, GetServerBaseUrl(), cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
 
             _cachedEpgXml = epgXml;
             _epgCacheTime = DateTime.UtcNow;
@@ -1886,6 +1887,7 @@ public class LiveTvService : IDisposable
                 // Use get_simple_data_table which returns more EPG data
                 var connectionInfo = Plugin.Instance.GetCreds(channel.ProviderIndex);
                 var epgListings = await _client.GetSimpleDataTableAsync(connectionInfo, channel.StreamId, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (epgListings?.Listings == null)
                 {
@@ -1902,12 +1904,19 @@ public class LiveTvService : IDisposable
 
                 // Before the window filter below: what has already aired is what the recorded
                 // catch-up guide is for.
+                cancellationToken.ThrowIfCancellationRequested();
                 history.Add(channel, epgListings.Listings);
 
                 // Filter to our time range
-                return epgListings.Listings
+                var visiblePrograms = epgListings.Listings
                     .Where(p => p.StopTimestamp > pastGraceTime.ToUnixTimeSeconds() && p.StartTimestamp < endTime.ToUnixTimeSeconds())
                     .ToList();
+                cancellationToken.ThrowIfCancellationRequested();
+                return visiblePrograms;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -1921,12 +1930,14 @@ public class LiveTvService : IDisposable
         });
 
         var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         foreach (var result in results)
         {
             allPrograms.AddRange(result);
         }
 
         _logger.LogInformation("Fetched {Count} EPG programs for {ChannelCount} channels", allPrograms.Count, channels.Count);
+        cancellationToken.ThrowIfCancellationRequested();
         return allPrograms;
     }
 

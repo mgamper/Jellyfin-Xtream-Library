@@ -115,12 +115,14 @@ public sealed class CatchupEpgCache
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(providerKey);
+        cancellationToken.ThrowIfCancellationRequested();
         var key = CacheKey(providerKey, streamId);
         var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
 
         if (_programmes.TryGetValue(key, out var cached)
             && !IsExpired(cached.FetchedUtc, nowUtc, ttlMinutes))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             return cached.Programmes;
         }
 
@@ -129,9 +131,10 @@ public sealed class CatchupEpgCache
         {
             var connection = Plugin.Instance.GetCreds(providerIndex);
             var listings = await _client.GetSimpleDataTableAsync(connection, streamId, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             programmes = listings?.Listings ?? new List<EpgProgram>();
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
@@ -148,6 +151,7 @@ public sealed class CatchupEpgCache
         }
 
         Evict();
+        cancellationToken.ThrowIfCancellationRequested();
         _programmes[key] = new CacheEntry(programmes, _timeProvider.GetUtcNow().UtcDateTime);
         return programmes;
     }

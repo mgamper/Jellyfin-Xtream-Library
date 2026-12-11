@@ -467,4 +467,135 @@ public sealed class XmltvPassthroughTests : IDisposable
                 It.IsAny<CancellationToken>()),
             Times.Never);
     }
+
+    [Fact]
+    public async Task AggregateXmltvCallerCancellationDoesNotTriggerJsonFallback()
+    {
+        SetupChannelsForFallback(new LiveStreamInfo { StreamId = 1, Num = 1, Name = "A", EpgChannelId = "a" });
+        using var cts = new CancellationTokenSource();
+        _client
+            .Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .Returns((ConnectionInfo _, CancellationToken _) =>
+            {
+                cts.Cancel();
+                return Task.FromException<string?>(new OperationCanceledException(cts.Token));
+            });
+
+        var act = () => _liveTvService.GetXmltvEpgAsync(cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task AggregateXmltvFailureStillUsesJsonFallback()
+    {
+        SetupChannelsForFallback(new LiveStreamInfo { StreamId = 1, Num = 1, Name = "A", EpgChannelId = "a" });
+        var now = DateTimeOffset.UtcNow;
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new EpgListings
+            {
+                Listings =
+                [
+                    new EpgProgram
+                    {
+                        StartTimestamp = now.AddMinutes(-10).ToUnixTimeSeconds(),
+                        StopTimestamp = now.AddMinutes(20).ToUnixTimeSeconds(),
+                        Title = "UmVjb3ZlcmVk",
+                    },
+                ],
+            });
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+
+        xml.Should().Contain("Recovered");
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task JsonFallbackRequestCallerCancellationPropagatesWithoutReturningXml()
+    {
+        SetupChannelsForFallback(new LiveStreamInfo { StreamId = 1, Num = 1, Name = "A", EpgChannelId = "a" });
+        using var cts = new CancellationTokenSource();
+        var requestStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .Returns(async (ConnectionInfo _, int _, CancellationToken token) =>
+            {
+                requestStarted.TrySetResult(true);
+                await Task.Delay(Timeout.Infinite, token);
+                return null;
+            });
+
+        var build = _liveTvService.GetXmltvEpgAsync(cts.Token);
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+
+        await FluentActions.Awaiting(() => build).Should().ThrowAsync<OperationCanceledException>();
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task FallbackTransportCancellationWithLiveCallerTokenRemainsProviderLocalDegradation()
+    {
+        SetupChannelsForFallback(new LiveStreamInfo { StreamId = 1, Num = 1, Name = "A", EpgChannelId = "a" });
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TaskCanceledException("transport went away"));
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+
+        XDocument.Parse(xml).Descendants("channel").Should().ContainSingle();
+        XDocument.Parse(xml).Descendants("programme").Should().BeEmpty();
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task JsonFallbackSemaphoreWaitCancellationPropagatesWithoutStartingAnotherRequest()
+    {
+        SetupChannelsForFallback(
+            new LiveStreamInfo { StreamId = 1, Num = 1, Name = "A", EpgChannelId = "a" },
+            new LiveStreamInfo { StreamId = 2, Num = 2, Name = "B", EpgChannelId = "b" });
+        Plugin.Instance.Configuration.EpgParallelism = 1;
+        using var cts = new CancellationTokenSource();
+        var firstRequestStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(async (ConnectionInfo _, int _, CancellationToken token) =>
+            {
+                firstRequestStarted.TrySetResult(true);
+                await Task.Delay(Timeout.Infinite, token);
+                return null;
+            });
+
+        var build = _liveTvService.GetXmltvEpgAsync(cts.Token);
+        await firstRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+
+        await FluentActions.Awaiting(() => build).Should().ThrowAsync<OperationCanceledException>();
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    private void SetupChannelsForFallback(params LiveStreamInfo[] channels)
+    {
+        Plugin.Instance.Configuration.LiveChannelMode = LiveChannelSelectionMode.IncludeAll;
+        Plugin.Instance.Configuration.EnableCatchup = false;
+        _client
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(channels.ToList());
+        _client
+            .Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
+    }
 }

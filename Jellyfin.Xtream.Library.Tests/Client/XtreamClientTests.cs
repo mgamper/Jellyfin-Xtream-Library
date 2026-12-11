@@ -369,6 +369,71 @@ public class XtreamClientTests : IDisposable
     }
 
     [Fact]
+    public async Task GetXmltvAsync_CallerCancels_Propagates()
+    {
+        using var cts = new CancellationTokenSource();
+        var handler = new DelayingHttpMessageHandler(_ => TimeSpan.FromSeconds(30), onRequest: cts.Cancel);
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object) { Timeout = TimeSpan.FromSeconds(30) };
+        client.UpdateUserAgent(null);
+        var connectionInfo = new ConnectionInfo("http://test.example.com", "user", "secret");
+
+        var act = () => client.GetXmltvAsync(connectionInfo, cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        handler.Attempts.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task GetSimpleDataTableAsync_CallerCancels_Propagates()
+    {
+        using var cts = new CancellationTokenSource();
+        var handler = new DelayingHttpMessageHandler(_ => TimeSpan.FromSeconds(30), onRequest: cts.Cancel);
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object) { Timeout = TimeSpan.FromSeconds(30) };
+        client.UpdateUserAgent(null);
+        var connectionInfo = new ConnectionInfo("http://test.example.com", "user", "secret");
+
+        var act = () => client.GetSimpleDataTableAsync(connectionInfo, 1, cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        handler.Attempts.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task EpgMethods_OrdinaryProviderFailure_ReturnNull()
+    {
+        var handler = new CapturingHttpMessageHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable));
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object) { MaxRetries = 0 };
+        client.UpdateUserAgent(null);
+        var connectionInfo = new ConnectionInfo("http://test.example.com", "user", "secret");
+
+        var xmltv = await client.GetXmltvAsync(connectionInfo, CancellationToken.None);
+        var simpleTable = await client.GetSimpleDataTableAsync(connectionInfo, 1, CancellationToken.None);
+
+        xmltv.Should().BeNull();
+        simpleTable.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task EpgMethods_TransportTaskCancellationWithLiveCallerToken_RetainsFailureDegradation()
+    {
+        var handler = new ThrowingHttpMessageHandler(() => new TaskCanceledException("transport went away"));
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent(null);
+        var connectionInfo = new ConnectionInfo("http://test.example.com", "user", "secret");
+
+        var xmltv = await client.GetXmltvAsync(connectionInfo, CancellationToken.None);
+        var simpleTable = await client.GetSimpleDataTableAsync(connectionInfo, 1, CancellationToken.None);
+
+        xmltv.Should().BeNull();
+        simpleTable.Should().BeNull();
+        handler.Attempts.Should().Be(2);
+    }
+
+    [Fact]
     public void RetryDelayMs_ClampedToAnUpperBound()
     {
         // Unbounded, a large configured delay plus exponential doubling turns an ordinary
