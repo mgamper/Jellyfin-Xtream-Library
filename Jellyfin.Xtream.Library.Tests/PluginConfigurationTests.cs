@@ -16,7 +16,11 @@
 using System.IO;
 using System.Xml.Serialization;
 using FluentAssertions;
+using Jellyfin.Xtream.Library.Configuration;
+using Jellyfin.Xtream.Library.Service;
 using Xunit;
+using InternalLiveChannelLanguage = Jellyfin.Xtream.Library.Service.Models.LiveChannelClassification.LiveChannelLanguage;
+using InternalUnknownBehavior = Jellyfin.Xtream.Library.Service.Models.LiveChannelRulePolicyConfig.UnknownLanguageBehavior;
 
 namespace Jellyfin.Xtream.Library.Tests;
 
@@ -304,6 +308,469 @@ public class PluginConfigurationTests
         roundtripped.Providers.Should().BeEmpty();
         roundtripped.SelectedLiveCategoryIds.Should().BeEmpty();
         roundtripped.BaseUrl.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void LiveChannelRules_DefaultValues_AreBackwardCompatible()
+    {
+        var config = new PluginConfiguration();
+
+        config.EnableLiveChannelRules.Should().BeFalse();
+        config.PreferredLiveLanguages.Should().Equal(LiveChannelLanguagePreference.DE);
+        config.SportExceptionLanguages.Should().Equal(
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.IT);
+        config.UnknownLiveChannelBehavior.Should().Be(LiveChannelUnknownBehavior.Keep);
+    }
+
+    [Fact]
+    public void LiveChannelRules_DefaultLanguageArrays_AreIndependentPerInstance()
+    {
+        var first = new PluginConfiguration();
+        var second = new PluginConfiguration();
+
+        first.PreferredLiveLanguages[0] = LiveChannelLanguagePreference.EN;
+        first.SportExceptionLanguages[0] = LiveChannelLanguagePreference.IT;
+
+        second.PreferredLiveLanguages.Should().Equal(LiveChannelLanguagePreference.DE);
+        second.SportExceptionLanguages.Should().Equal(
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.IT);
+    }
+
+    [Fact]
+    public void LiveChannelRules_NullArrays_UseDefaultsAndEmptyArraysStayEmpty()
+    {
+        var nullConfig = new PluginConfiguration
+        {
+            PreferredLiveLanguages = null!,
+            SportExceptionLanguages = null!,
+        };
+        var emptyConfig = new PluginConfiguration
+        {
+            PreferredLiveLanguages = [],
+            SportExceptionLanguages = [],
+        };
+
+        nullConfig.Validate();
+        emptyConfig.Validate();
+
+        nullConfig.PreferredLiveLanguages.Should().Equal(LiveChannelLanguagePreference.DE);
+        nullConfig.SportExceptionLanguages.Should().Equal(
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.IT);
+        emptyConfig.PreferredLiveLanguages.Should().BeEmpty();
+        emptyConfig.SportExceptionLanguages.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void LiveChannelRules_ValidateIsIdempotent()
+    {
+        var config = new PluginConfiguration
+        {
+            LiveChannelMode = LiveChannelSelectionMode.Custom,
+            SelectedLiveCategoryIds = [10, 20],
+            ExcludedLiveStreamIds = [31],
+            IncludeAdultChannels = true,
+            PreferredLiveLanguages =
+            [
+                LiveChannelLanguagePreference.IT,
+                LiveChannelLanguagePreference.DE,
+                LiveChannelLanguagePreference.DE,
+                (LiveChannelLanguagePreference)999,
+            ],
+            SportExceptionLanguages = [],
+            UnknownLiveChannelBehavior = (LiveChannelUnknownBehavior)999,
+        };
+
+        config.Validate();
+        var preferredAfterFirst = config.PreferredLiveLanguages;
+        var sportAfterFirst = config.SportExceptionLanguages;
+        config.Validate();
+        config.Validate();
+
+        config.PreferredLiveLanguages.Should().Equal(
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.IT);
+        config.SportExceptionLanguages.Should().BeEmpty();
+        config.UnknownLiveChannelBehavior.Should().Be(LiveChannelUnknownBehavior.Keep);
+        config.PreferredLiveLanguages.Should().Equal(preferredAfterFirst);
+        config.SportExceptionLanguages.Should().Equal(sportAfterFirst);
+        config.LiveChannelMode.Should().Be(LiveChannelSelectionMode.Custom);
+        config.SelectedLiveCategoryIds.Should().Equal(10, 20);
+        config.ExcludedLiveStreamIds.Should().Equal(31);
+        config.IncludeAdultChannels.Should().BeTrue();
+    }
+
+    [Fact]
+    public void LiveChannelRules_XmlRoundtrip_PreservesSettings()
+    {
+        var original = new PluginConfiguration
+        {
+            EnableLiveChannelRules = true,
+            PreferredLiveLanguages =
+            [
+                LiveChannelLanguagePreference.DE,
+                LiveChannelLanguagePreference.FR,
+            ],
+            SportExceptionLanguages =
+            [
+                LiveChannelLanguagePreference.EN,
+                LiveChannelLanguagePreference.IT,
+            ],
+            UnknownLiveChannelBehavior = LiveChannelUnknownBehavior.Exclude,
+        };
+
+        var roundtripped = XmlRoundtrip(original);
+
+        roundtripped.EnableLiveChannelRules.Should().BeTrue();
+        roundtripped.PreferredLiveLanguages.Should().Equal(
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.FR);
+        roundtripped.SportExceptionLanguages.Should().Equal(
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.IT);
+        roundtripped.UnknownLiveChannelBehavior.Should().Be(LiveChannelUnknownBehavior.Exclude);
+    }
+
+    [Fact]
+    public void LiveChannelRules_XmlRoundtrip_PreservesExplicitEmptyArrays()
+    {
+        var original = new PluginConfiguration
+        {
+            PreferredLiveLanguages = [],
+            SportExceptionLanguages = [],
+        };
+
+        var roundtripped = XmlRoundtrip(original);
+
+        roundtripped.PreferredLiveLanguages.Should().NotBeNull();
+        roundtripped.PreferredLiveLanguages.Should().BeEmpty();
+        roundtripped.SportExceptionLanguages.Should().NotBeNull();
+        roundtripped.SportExceptionLanguages.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void LiveChannelRules_OldXmlWithoutRulePropertiesRetainsDefaultsAndExistingLiveTvValues()
+    {
+        const string xml = """
+            <PluginConfiguration>
+              <LiveChannelMode>Custom</LiveChannelMode>
+              <SelectedLiveCategoryIds>
+                <int>10</int>
+                <int>20</int>
+              </SelectedLiveCategoryIds>
+              <ExcludedLiveStreamIds>
+                <int>31</int>
+              </ExcludedLiveStreamIds>
+              <IncludeAdultChannels>true</IncludeAdultChannels>
+            </PluginConfiguration>
+            """;
+
+        var config = DeserializePluginConfiguration(xml);
+        config.Validate();
+
+        config.EnableLiveChannelRules.Should().BeFalse();
+        config.PreferredLiveLanguages.Should().Equal(LiveChannelLanguagePreference.DE);
+        config.SportExceptionLanguages.Should().Equal(
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.IT);
+        config.UnknownLiveChannelBehavior.Should().Be(LiveChannelUnknownBehavior.Keep);
+        config.LiveChannelMode.Should().Be(LiveChannelSelectionMode.Custom);
+        config.SelectedLiveCategoryIds.Should().Equal(10, 20);
+        config.ExcludedLiveStreamIds.Should().Equal(31);
+        config.IncludeAdultChannels.Should().BeTrue();
+    }
+
+    [Fact]
+    public void LiveChannelRules_ValidateCanonicalizesAndRemovesInvalidLanguageValues()
+    {
+        var config = new PluginConfiguration
+        {
+            PreferredLiveLanguages =
+            [
+                LiveChannelLanguagePreference.IT,
+                LiveChannelLanguagePreference.DE,
+                LiveChannelLanguagePreference.EN,
+                LiveChannelLanguagePreference.DE,
+                (LiveChannelLanguagePreference)(-1),
+                (LiveChannelLanguagePreference)999,
+            ],
+            SportExceptionLanguages =
+            [
+                LiveChannelLanguagePreference.IT,
+                LiveChannelLanguagePreference.EN,
+                LiveChannelLanguagePreference.IT,
+                (LiveChannelLanguagePreference)(-1),
+                LiveChannelLanguagePreference.DE,
+                LiveChannelLanguagePreference.FR,
+                (LiveChannelLanguagePreference)999,
+            ],
+        };
+
+        config.Validate();
+
+        config.PreferredLiveLanguages.Should().Equal(
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.IT);
+        config.SportExceptionLanguages.Should().Equal(
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.IT);
+    }
+
+    [Fact]
+    public void LiveChannelRules_ValidatePreservesExplicitEmptyLanguageArrays()
+    {
+        var config = new PluginConfiguration
+        {
+            PreferredLiveLanguages = [],
+            SportExceptionLanguages = [],
+        };
+
+        config.Validate();
+
+        config.PreferredLiveLanguages.Should().BeEmpty();
+        config.SportExceptionLanguages.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(999)]
+    public void LiveChannelRules_ValidateFallsBackToKeepForInvalidUnknownBehavior(int value)
+    {
+        var config = new PluginConfiguration
+        {
+            UnknownLiveChannelBehavior = (LiveChannelUnknownBehavior)value,
+        };
+
+        config.Validate();
+
+        config.UnknownLiveChannelBehavior.Should().Be(LiveChannelUnknownBehavior.Keep);
+    }
+
+    [Theory]
+    [InlineData("<UnknownLiveChannelBehavior>UnknownValue</UnknownLiveChannelBehavior>")]
+    [InlineData(
+        "<PreferredLiveLanguages><LiveChannelLanguagePreference>UnknownValue</LiveChannelLanguagePreference></PreferredLiveLanguages>")]
+    public void XmlDeserialize_InvalidLiveChannelEnumName_ThrowsBeforeValidation(string rulePropertyXml)
+    {
+        var xml = $"<PluginConfiguration>{rulePropertyXml}</PluginConfiguration>";
+
+        Action act = () => DeserializePluginConfiguration(xml);
+
+        act.Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
+    public void LiveChannelRuleConfigurationMapper_MapsDisabledDefaults()
+    {
+        var mapped = LiveChannelRuleConfigurationMapper.Map(new PluginConfiguration());
+
+        mapped.Enabled.Should().BeFalse();
+        mapped.IncludeAdultChannels.Should().BeFalse();
+        mapped.PreferredLanguages.Should().Equal(InternalLiveChannelLanguage.DE);
+        mapped.SportExceptionLanguages.Should().Equal(
+            InternalLiveChannelLanguage.DE,
+            InternalLiveChannelLanguage.EN,
+            InternalLiveChannelLanguage.FR,
+            InternalLiveChannelLanguage.IT);
+        mapped.UnknownBehavior.Should().Be(InternalUnknownBehavior.Keep);
+    }
+
+    [Fact]
+    public void LiveChannelRuleConfigurationMapper_MapsEnabledSettingsExplicitly()
+    {
+        var config = new PluginConfiguration
+        {
+            EnableLiveChannelRules = true,
+            IncludeAdultChannels = true,
+            PreferredLiveLanguages =
+            [
+                LiveChannelLanguagePreference.IT,
+                LiveChannelLanguagePreference.DE,
+            ],
+            SportExceptionLanguages =
+            [
+                LiveChannelLanguagePreference.FR,
+                LiveChannelLanguagePreference.EN,
+            ],
+            UnknownLiveChannelBehavior = LiveChannelUnknownBehavior.Exclude,
+        };
+
+        var mapped = LiveChannelRuleConfigurationMapper.Map(config);
+
+        mapped.Enabled.Should().BeTrue();
+        mapped.IncludeAdultChannels.Should().BeTrue();
+        mapped.PreferredLanguages.Should().Equal(
+            InternalLiveChannelLanguage.DE,
+            InternalLiveChannelLanguage.IT);
+        mapped.SportExceptionLanguages.Should().Equal(
+            InternalLiveChannelLanguage.EN,
+            InternalLiveChannelLanguage.FR);
+        mapped.UnknownBehavior.Should().Be(InternalUnknownBehavior.Exclude);
+    }
+
+    [Fact]
+    public void LiveChannelRuleConfigurationMapper_PreservesEmptyAndFiltersInvalidValues()
+    {
+        var config = new PluginConfiguration
+        {
+            PreferredLiveLanguages = [],
+            SportExceptionLanguages =
+            [
+                (LiveChannelLanguagePreference)(-1),
+                LiveChannelLanguagePreference.FR,
+                (LiveChannelLanguagePreference)999,
+            ],
+            UnknownLiveChannelBehavior = (LiveChannelUnknownBehavior)999,
+        };
+
+        var mapped = LiveChannelRuleConfigurationMapper.Map(config);
+
+        mapped.PreferredLanguages.Should().BeEmpty();
+        mapped.SportExceptionLanguages.Should().Equal(InternalLiveChannelLanguage.FR);
+        mapped.UnknownBehavior.Should().Be(InternalUnknownBehavior.Keep);
+    }
+
+    [Fact]
+    public void LiveChannelRuleConfigurationMapper_TreatsNullArraysAsDefaultsAndPreservesPersistedSettings()
+    {
+        var config = new PluginConfiguration
+        {
+            PreferredLiveLanguages = null!,
+            SportExceptionLanguages = null!,
+        };
+
+        var mapped = LiveChannelRuleConfigurationMapper.Map(config);
+
+        mapped.PreferredLanguages.Should().Equal(InternalLiveChannelLanguage.DE);
+        mapped.SportExceptionLanguages.Should().Equal(
+            InternalLiveChannelLanguage.DE,
+            InternalLiveChannelLanguage.EN,
+            InternalLiveChannelLanguage.FR,
+            InternalLiveChannelLanguage.IT);
+        config.PreferredLiveLanguages.Should().BeNull();
+        config.SportExceptionLanguages.Should().BeNull();
+    }
+
+    [Fact]
+    public void LiveChannelRuleConfigurationMapper_MapNullConfigurationThrowsArgumentNullException()
+    {
+        Action act = () => LiveChannelRuleConfigurationMapper.Map(null!);
+
+        act.Should().Throw<ArgumentNullException>()
+            .WithParameterName("configuration");
+    }
+
+    [Fact]
+    public void LiveChannelRuleConfigurationMapper_SourceArrayMutationDoesNotAlterEffectivePolicy()
+    {
+        var preferred = new[]
+        {
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.FR,
+        };
+        var sportExceptions = new[]
+        {
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.IT,
+        };
+        var config = new PluginConfiguration
+        {
+            PreferredLiveLanguages = preferred,
+            SportExceptionLanguages = sportExceptions,
+        };
+
+        var mapped = LiveChannelRuleConfigurationMapper.Map(config);
+
+        preferred[0] = LiveChannelLanguagePreference.IT;
+        sportExceptions[0] = LiveChannelLanguagePreference.DE;
+
+        mapped.PreferredLanguages.Should().Equal(
+            InternalLiveChannelLanguage.DE,
+            InternalLiveChannelLanguage.FR);
+        mapped.SportExceptionLanguages.Should().Equal(
+            InternalLiveChannelLanguage.EN,
+            InternalLiveChannelLanguage.IT);
+        Action preferredMutation = () => ((IList<InternalLiveChannelLanguage>)
+            mapped.PreferredLanguages)[0] = InternalLiveChannelLanguage.IT;
+        preferredMutation.Should().Throw<NotSupportedException>();
+    }
+
+    [Fact]
+    public void LiveChannelRuleConfigurationMapper_NonNullArraysDoNotMutatePersistedConfiguration()
+    {
+        var preferred = new[]
+        {
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.FR,
+        };
+        var sportExceptions = new[]
+        {
+            LiveChannelLanguagePreference.IT,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.IT,
+        };
+        var config = new PluginConfiguration
+        {
+            EnableLiveChannelRules = true,
+            IncludeAdultChannels = true,
+            PreferredLiveLanguages = preferred,
+            SportExceptionLanguages = sportExceptions,
+            UnknownLiveChannelBehavior = LiveChannelUnknownBehavior.Exclude,
+        };
+
+        var preferredReference = config.PreferredLiveLanguages;
+        var sportReference = config.SportExceptionLanguages;
+
+        var mapped = LiveChannelRuleConfigurationMapper.Map(config);
+
+        config.PreferredLiveLanguages.Should().BeSameAs(preferredReference);
+        config.SportExceptionLanguages.Should().BeSameAs(sportReference);
+        config.PreferredLiveLanguages.Should().Equal(
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.FR);
+        config.SportExceptionLanguages.Should().Equal(
+            LiveChannelLanguagePreference.IT,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.IT);
+        config.EnableLiveChannelRules.Should().BeTrue();
+        config.IncludeAdultChannels.Should().BeTrue();
+        config.UnknownLiveChannelBehavior.Should().Be(LiveChannelUnknownBehavior.Exclude);
+        mapped.PreferredLanguages.Should().Equal(
+            InternalLiveChannelLanguage.DE,
+            InternalLiveChannelLanguage.FR);
+        mapped.SportExceptionLanguages.Should().Equal(
+            InternalLiveChannelLanguage.EN,
+            InternalLiveChannelLanguage.IT);
+    }
+
+    private static PluginConfiguration XmlRoundtrip(PluginConfiguration configuration)
+    {
+        var serializer = new XmlSerializer(typeof(PluginConfiguration));
+        using var writer = new StringWriter();
+        serializer.Serialize(writer, configuration);
+        return DeserializePluginConfiguration(writer.ToString());
+    }
+
+    private static PluginConfiguration DeserializePluginConfiguration(string xml)
+    {
+        var serializer = new XmlSerializer(typeof(PluginConfiguration));
+        using var reader = new StringReader(xml);
+        return (PluginConfiguration)serializer.Deserialize(reader)!;
     }
 
     // =====================

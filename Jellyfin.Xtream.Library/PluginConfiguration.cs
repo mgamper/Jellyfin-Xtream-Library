@@ -16,6 +16,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Jellyfin.Xtream.Library.Configuration;
 using MediaBrowser.Model.Plugins;
 
 namespace Jellyfin.Xtream.Library;
@@ -293,6 +294,34 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Gets or sets a value indicating whether to include adult channels.
     /// </summary>
     public bool IncludeAdultChannels { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether Live TV metadata rules are enabled.
+    /// </summary>
+    public bool EnableLiveChannelRules { get; set; }
+
+    /// <summary>
+    /// Gets or sets the preferred languages for Live TV metadata rules.
+    /// </summary>
+    public LiveChannelLanguagePreference[] PreferredLiveLanguages { get; set; } =
+        [LiveChannelLanguagePreference.DE];
+
+    /// <summary>
+    /// Gets or sets languages allowed as exceptions for sport channels.
+    /// </summary>
+    public LiveChannelLanguagePreference[] SportExceptionLanguages { get; set; } =
+    [
+        LiveChannelLanguagePreference.DE,
+        LiveChannelLanguagePreference.EN,
+        LiveChannelLanguagePreference.FR,
+        LiveChannelLanguagePreference.IT,
+    ];
+
+    /// <summary>
+    /// Gets or sets how Live TV metadata rules handle unknown language evidence.
+    /// </summary>
+    public LiveChannelUnknownBehavior UnknownLiveChannelBehavior { get; set; } =
+        LiveChannelUnknownBehavior.Keep;
 
     /// <summary>
     /// Gets or sets the number of parallel EPG fetch requests.
@@ -613,6 +642,23 @@ public class PluginConfiguration : BasePluginConfiguration
         CatchupTimeShiftMinutes = Math.Clamp(CatchupTimeShiftMinutes, -720, 720);
         CatchupBlockMinutes = CatchupBlockMinutes <= 0 ? 0 : Math.Clamp(CatchupBlockMinutes, 5, 240);
 
+        PreferredLiveLanguages = NormalizeLiveLanguages(
+            PreferredLiveLanguages,
+            [LiveChannelLanguagePreference.DE]);
+        SportExceptionLanguages = NormalizeLiveLanguages(
+            SportExceptionLanguages,
+            [
+                LiveChannelLanguagePreference.DE,
+                LiveChannelLanguagePreference.EN,
+                LiveChannelLanguagePreference.FR,
+                LiveChannelLanguagePreference.IT,
+            ]);
+        if (UnknownLiveChannelBehavior != LiveChannelUnknownBehavior.Keep
+            && UnknownLiveChannelBehavior != LiveChannelUnknownBehavior.Exclude)
+        {
+            UnknownLiveChannelBehavior = LiveChannelUnknownBehavior.Keep;
+        }
+
         // Global: daily schedule
         SyncDailyHour = Math.Clamp(SyncDailyHour, 0, 23);
         SyncDailyMinute = Math.Clamp(SyncDailyMinute, 0, 59);
@@ -629,5 +675,24 @@ public class PluginConfiguration : BasePluginConfiguration
             .Select(p => p.EffectiveLibraryPath)
             .ToList();
         HasDuplicateLibraryPaths = paths.Count != paths.Distinct(StringComparer.OrdinalIgnoreCase).Count();
+    }
+
+    private static LiveChannelLanguagePreference[] NormalizeLiveLanguages(
+        IEnumerable<LiveChannelLanguagePreference>? configuredLanguages,
+        IEnumerable<LiveChannelLanguagePreference> nullFallback)
+    {
+        var selected = new HashSet<LiveChannelLanguagePreference>(
+            configuredLanguages ?? nullFallback);
+        LiveChannelLanguagePreference[] canonicalOrder =
+        [
+            LiveChannelLanguagePreference.DE,
+            LiveChannelLanguagePreference.EN,
+            LiveChannelLanguagePreference.FR,
+            LiveChannelLanguagePreference.IT,
+        ];
+
+        return canonicalOrder
+            .Where(selected.Contains)
+            .ToArray();
     }
 }
