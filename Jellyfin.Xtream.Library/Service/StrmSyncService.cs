@@ -700,7 +700,7 @@ public partial class StrmSyncService
 
             if (provider.SyncSeries)
             {
-                CollectExistingStrmFiles(seriesPath, existingStrmFiles);
+                CollectExistingSeriesStrmFiles(seriesPath, existingStrmFiles, _logger);
             }
         }
 
@@ -771,6 +771,7 @@ public partial class StrmSyncService
                             seriesPath,
                             claimedPaths,
                             syncedFiles,
+                            existingStrmFiles,
                             result,
                             previousSnapshot,
                             hintSnapshot,
@@ -816,6 +817,7 @@ public partial class StrmSyncService
                     seriesPath,
                     claimedPaths,
                     syncedFiles,
+                    existingStrmFiles,
                     result,
                     previousSnapshot,
                     hintSnapshot,
@@ -2738,6 +2740,7 @@ public partial class StrmSyncService
         string seriesPath,
         ConcurrentDictionary<string, byte> claimedPaths,
         ConcurrentDictionary<string, byte> syncedFiles,
+        IReadOnlyCollection<string> existingStrmFiles,
         SyncResult result,
         ContentSnapshot? previousSnapshot,
         ContentSnapshot? hintSnapshot,
@@ -2758,6 +2761,16 @@ public partial class StrmSyncService
 
         // Every episode URL this provider writes starts with this (see the write loop below).
         var seriesUrlPrefix = $"{connectionInfo.BaseUrl}/series/{connectionInfo.UserName}/{connectionInfo.Password}/";
+        var seriesOwnerPrefix = $"{connectionInfo.BaseUrl}/series/{connectionInfo.UserName}/";
+        var samePathProviders = SharingProviders(Plugin.Instance.Configuration.Providers, provider);
+        bool seriesOwnerPrefixIsUnique = samePathProviders.Count(other =>
+        {
+            var otherConnection = new ConnectionInfo(other.BaseUrl, other.Username, other.Password);
+            return string.Equals(
+                $"{otherConnection.BaseUrl}/series/{otherConnection.UserName}/",
+                seriesOwnerPrefix,
+                StringComparison.Ordinal);
+        }) == 1;
         var globalConfig = Plugin.Instance.Configuration;
         var allCategories = await _client.GetSeriesCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
         var seriesCategoryNameById = allCategories.ToDictionary(
@@ -2921,18 +2934,34 @@ public partial class StrmSyncService
         var enableProactiveMediaInfo = provider.EnableProactiveMediaInfo;
         _logger.LogInformation("Processing series with parallelism={Parallelism}, smartSkip={SmartSkip}, metadataLookup={MetadataLookup}, proactiveMediaInfo={ProactiveMediaInfo}", parallelism, provider.SmartSkipExisting, enableMetadataLookup, enableProactiveMediaInfo);
 
-        // Pre-scan existing series folders for fast skip-before-API-call detection
-        // seriesFolderLookup provides O(1) lookup by (parentDir, baseName) instead of O(N) linear scan
+        // The write path also resolves existing folders through this index, even when both
+        // smart skip and orphan cleanup are disabled.
         var existingSeriesFolderCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var seriesFolderLookup = new Dictionary<string, (string Path, int Count)>(StringComparer.OrdinalIgnoreCase);
-        if ((provider.SmartSkipExisting || provider.CleanupOrphans) && Directory.Exists(seriesPath))
+        var seriesFolderPathsByKey = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var ambiguousSeriesFolderKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unreadableSeriesFolderKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var failedSeriesFolderScanParents = new HashSet<string>(PathClaimComparer);
+        if (Directory.Exists(seriesPath))
         {
             CurrentProgress.Phase = "Scanning existing series";
             _logger.LogInformation("Pre-scanning existing series folders...");
 
             // Scan all series directories and count STRM files
-            var scanDirs = new List<string> { seriesPath };
-            if (folderMappings.Count > 0)
+            var scanDirs = new HashSet<string>(PathClaimComparer) { seriesPath };
+            bool seriesRootIsReparsePoint;
+            try
+            {
+                seriesRootIsReparsePoint = IsReparsePoint(seriesPath);
+            }
+            catch (Exception ex)
+            {
+                seriesRootIsReparsePoint = true;
+                failedSeriesFolderScanParents.Add(seriesPath);
+                _logger.LogDebug(ex, "Error inspecting series root: {Dir}", seriesPath);
+            }
+
+            if (!seriesRootIsReparsePoint && folderMappings.Count > 0)
             {
                 foreach (var subfolder in folderMappings.Values.SelectMany(v => v).Distinct())
                 {
@@ -2946,24 +2975,65 @@ public partial class StrmSyncService
 
             foreach (var scanDir in scanDirs)
             {
+                string[] seriesDirectories;
                 try
                 {
-                    foreach (var seriesDir in Directory.GetDirectories(scanDir))
+                    if (IsReparsePoint(scanDir))
                     {
-                        var strmCount = Directory.GetFiles(seriesDir, "*.strm", SearchOption.AllDirectories).Length;
-                        existingSeriesFolderCounts.TryAdd(seriesDir, strmCount);
-
-                        // Build O(1) lookup: key = "parentDir|baseName" (without the id tag)
-                        var folderName = Path.GetFileName(seriesDir);
-                        var baseKey = FolderIdentity.StripIdTag(folderName);
-                        var parentDir = Path.GetDirectoryName(seriesDir)!;
-                        var lookupKey = parentDir + "|" + baseKey;
-                        seriesFolderLookup.TryAdd(lookupKey, (seriesDir, strmCount));
+                        failedSeriesFolderScanParents.Add(scanDir);
+                        continue;
                     }
+
+                    seriesDirectories = Directory.GetDirectories(scanDir);
                 }
                 catch (Exception ex)
                 {
+                    failedSeriesFolderScanParents.Add(scanDir);
                     _logger.LogDebug(ex, "Error scanning series directory: {Dir}", scanDir);
+                    continue;
+                }
+
+                foreach (var seriesDir in seriesDirectories)
+                {
+                    var folderName = Path.GetFileName(seriesDir);
+                    var baseKey = FolderIdentity.StripIdTag(folderName);
+                    var parentDir = Path.GetDirectoryName(seriesDir)!;
+                    var lookupKey = parentDir + "|" + baseKey;
+                    if (!seriesFolderPathsByKey.TryGetValue(lookupKey, out var paths))
+                    {
+                        paths = new List<string>();
+                        seriesFolderPathsByKey.Add(lookupKey, paths);
+                    }
+
+                    if (!paths.Contains(seriesDir, PathClaimComparer))
+                    {
+                        paths.Add(seriesDir);
+                    }
+
+                    try
+                    {
+                        if (IsReparsePoint(seriesDir))
+                        {
+                            unreadableSeriesFolderKeys.Add(lookupKey);
+                            continue;
+                        }
+
+                        var strms = GetSeriesStrmFiles(seriesDir);
+                        int strmCount = strms.Length;
+                        existingSeriesFolderCounts.TryAdd(seriesDir, strmCount);
+
+                        // Multiple directories can normalize to the same folder identity. Do not
+                        // let enumeration order decide which one the writer will use.
+                        if (!seriesFolderLookup.TryAdd(lookupKey, (seriesDir, strmCount)))
+                        {
+                            ambiguousSeriesFolderKeys.Add(lookupKey);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        unreadableSeriesFolderKeys.Add(lookupKey);
+                        _logger.LogDebug(ex, "Error scanning existing series folder: {Dir}", seriesDir);
+                    }
                 }
             }
 
@@ -3142,10 +3212,100 @@ public partial class StrmSyncService
                     totalBatches);
             }
 
-            // Track all collected series for snapshot building
-            foreach (var (series, _) in batchSeries)
+            // Resolve ownership for every existing candidate before incremental skips, detail
+            // prefetches, or writes. A display-name match alone never authorizes reuse.
+            var seriesWithOwnershipConflicts = new List<(Series Series, HashSet<int> CategoryIds)>();
+            foreach (var entry in batchSeries)
             {
-                allCollectedSeries.Add(series);
+                string seriesName = SanitizeFileName(entry.Series.Name, provider.CustomTitleRemoveTerms);
+                int? year = ExtractYear(entry.Series.Name);
+                string baseName = year.HasValue ? $"{seriesName} ({year})" : seriesName;
+                bool ownershipConflict = false;
+                var targetFolders = BuildSeriesTargetFolders(entry.CategoryIds, folderMappings);
+
+                foreach (var targetFolder in targetFolders)
+                {
+                    string parentPath = string.IsNullOrEmpty(targetFolder)
+                        ? seriesPath
+                        : Path.Combine(seriesPath, targetFolder);
+                    string lookupKey = parentPath + "|" + baseName;
+                    if (failedSeriesFolderScanParents.Contains(seriesPath) ||
+                        failedSeriesFolderScanParents.Contains(parentPath) ||
+                        ambiguousSeriesFolderKeys.Contains(lookupKey) ||
+                        unreadableSeriesFolderKeys.Contains(lookupKey))
+                    {
+                        ownershipConflict = true;
+                        break;
+                    }
+
+                    if (!seriesFolderPathsByKey.TryGetValue(lookupKey, out var candidates))
+                    {
+                        continue;
+                    }
+
+                    if (candidates.Count != 1 ||
+                        !IsSeriesFolderOwnedByProvider(
+                            candidates[0],
+                            seriesOwnerPrefix,
+                            seriesOwnerPrefixIsUnique,
+                            directoryCache))
+                    {
+                        ownershipConflict = true;
+                        break;
+                    }
+                }
+
+                if (ownershipConflict)
+                {
+                    foreach (var targetFolder in targetFolders)
+                    {
+                        string parentPath = string.IsNullOrEmpty(targetFolder)
+                            ? seriesPath
+                            : Path.Combine(seriesPath, targetFolder);
+                        string lookupKey = parentPath + "|" + baseName;
+                        if (seriesFolderPathsByKey.TryGetValue(lookupKey, out var candidates))
+                        {
+                            foreach (var candidate in candidates)
+                            {
+                                KeepSeriesFolderFilesForProtection(candidate, existingStrmFiles, syncedFiles);
+                            }
+                        }
+                        else if (failedSeriesFolderScanParents.Contains(parentPath) ||
+                            failedSeriesFolderScanParents.Contains(seriesPath))
+                        {
+                            string protectedPath = failedSeriesFolderScanParents.Contains(parentPath)
+                                ? parentPath
+                                : seriesPath;
+                            KeepSeriesFolderFilesForProtection(protectedPath, existingStrmFiles, syncedFiles);
+                        }
+                    }
+
+                    const string conflictMessage =
+                        "Existing Series folder ownership is foreign, mixed, or unknown; no files were written.";
+                    _logger.LogWarning(
+                        "Skipping Series {SeriesName} ({SeriesId}): existing folder ownership is foreign, mixed, or unknown",
+                        entry.Series.Name,
+                        entry.Series.SeriesId);
+                    Interlocked.Increment(ref errors);
+                    Interlocked.Increment(ref seriesSkipped);
+                    failedItems.Add(new FailedItem
+                    {
+                        ItemType = "Series",
+                        ItemId = entry.Series.SeriesId,
+                        Name = entry.Series.Name,
+                        ErrorMessage = conflictMessage,
+                    });
+                    CurrentProgress.IncrementItemsProcessed();
+                    seriesWithOwnershipConflicts.Add(entry);
+                    continue;
+                }
+
+                allCollectedSeries.Add(entry.Series);
+            }
+
+            if (seriesWithOwnershipConflicts.Count > 0)
+            {
+                batchSeries = batchSeries.Except(seriesWithOwnershipConflicts).ToList();
             }
 
             // Incremental sync: filter to only new/modified series
@@ -3165,7 +3325,15 @@ public partial class StrmSyncService
                             int? year = ExtractYear(s.Series.Name);
                             string baseName = year.HasValue ? $"{seriesName} ({year})" : seriesName;
 
-                            if (HasCompleteExistingSeriesFolders(seriesPath, baseName, s.CategoryIds, folderMappings, seriesFolderLookup, prev.EpisodeCount))
+                            if (HasCompleteExistingSeriesFolders(
+                                seriesPath,
+                                baseName,
+                                s.CategoryIds,
+                                folderMappings,
+                                seriesFolderLookup,
+                                prev.EpisodeCount,
+                                prev.EpisodeNumbers,
+                                directoryCache))
                             {
                                 unchangedSeries.Add(s);
                                 return false; // Unchanged and locally complete
@@ -3212,7 +3380,7 @@ public partial class StrmSyncService
 
                             try
                             {
-                                foreach (var strm in Directory.GetFiles(match.Path, "*.strm", SearchOption.AllDirectories))
+                                foreach (var strm in GetSeriesStrmFiles(match.Path))
                                 {
                                     syncedFiles.TryAdd(strm, 0);
                                 }
@@ -3278,7 +3446,13 @@ public partial class StrmSyncService
                     {
                         string basePath = string.IsNullOrEmpty(folder) ? seriesPath : Path.Combine(seriesPath, folder);
                         var key = basePath + "|" + sBase;
-                        if (!seriesFolderLookup.TryGetValue(key, out var m) || m.Count < hintEntry.EpisodeCount)
+                        if (!seriesFolderLookup.TryGetValue(key, out var m) ||
+                            m.Count < hintEntry.EpisodeCount ||
+                            !EpisodeNumberSet.FolderHasEvery(
+                                m.Path,
+                                hintEntry.EpisodeNumbers,
+                                hintEntry.EpisodeCount,
+                                directoryCache))
                         {
                             return true; // Would not be smart-skipped
                         }
@@ -3324,7 +3498,7 @@ public partial class StrmSyncService
             }
 
             CurrentProgress.SeriesPhase = $"Syncing Series (batch {batchIndex + 1}/{totalBatches})";
-            CurrentProgress.AddTotalItems(batchSeries.Count);
+            CurrentProgress.AddTotalItems(batchSeries.Count + seriesWithOwnershipConflicts.Count);
 
             // Process series in this batch
             await Parallel.ForEachAsync(
@@ -3387,7 +3561,12 @@ public partial class StrmSyncService
                             bool foundMatch = false;
                             var lookupKey = seriesBasePath + "|" + baseName;
                             if (seriesFolderLookup.TryGetValue(lookupKey, out var match) &&
-                                match.Count >= hintEntry.EpisodeCount)
+                                match.Count >= hintEntry.EpisodeCount &&
+                                EpisodeNumberSet.FolderHasEvery(
+                                    match.Path,
+                                    hintEntry.EpisodeNumbers,
+                                    hintEntry.EpisodeCount,
+                                    directoryCache))
                             {
                                 foundMatch = true;
                                 preSkipEpisodes += match.Count;
@@ -3403,7 +3582,7 @@ public partial class StrmSyncService
                                 // Add existing files to synced set (for orphan protection)
                                 try
                                 {
-                                    foreach (var strm in Directory.GetFiles(match.Path, "*.strm", SearchOption.AllDirectories))
+                                    foreach (var strm in GetSeriesStrmFiles(match.Path))
                                     {
                                         syncedFiles.TryAdd(strm, 0);
                                     }
@@ -3557,7 +3736,7 @@ public partial class StrmSyncService
                             // Use cached directory scan to avoid redundant I/O
                             var existingStrms = directoryCache.GetOrAdd(
                                 seriesFolderPath,
-                                path => Directory.GetFiles(path, "*.strm", SearchOption.AllDirectories));
+                                GetSeriesStrmFiles);
 
                             if (existingStrms.Length == 0)
                             {
@@ -3578,8 +3757,18 @@ public partial class StrmSyncService
                             }
 
                             // Check if provider has more episodes than we have locally
-                            int providerEpisodeCount = seriesInfo.Episodes.Values.Sum(seasonEps => seasonEps.Count);
-                            if (existingStrms.Length < providerEpisodeCount)
+                            string expectedEpisodeNumbers = EpisodeNumberSet.Encode(
+                                seriesInfo,
+                                seriesName,
+                                provider.CustomTitleRemoveTerms,
+                                provider.RegexRemovalPatterns) ?? "[]";
+                            int providerEpisodeCount = EpisodeNumberSet.Count(expectedEpisodeNumbers);
+                            if (existingStrms.Length < providerEpisodeCount ||
+                                !EpisodeNumberSet.FolderHasEvery(
+                                    seriesFolderPath,
+                                    expectedEpisodeNumbers,
+                                    providerEpisodeCount,
+                                    directoryCache))
                             {
                                 anyNeedsSync = true;
                                 break;
@@ -3614,7 +3803,7 @@ public partial class StrmSyncService
 
                                 var existingStrms = directoryCache.GetOrAdd(
                                     seriesFolderPath,
-                                    path => Directory.GetFiles(path, "*.strm", SearchOption.AllDirectories));
+                                    GetSeriesStrmFiles);
                                 var existingSeasonsCount = Directory.GetDirectories(seriesFolderPath, "Season *").Length;
                                 Interlocked.Add(ref seasonsSkipped, existingSeasonsCount);
                                 Interlocked.Add(ref episodesSkipped, existingStrms.Length);
@@ -4021,6 +4210,163 @@ public partial class StrmSyncService
         return TruncateFileNameToFsLimit(ApplyFileNameRegexPatterns(fileName, regexRemovalPatterns));
     }
 
+    private static bool IsSeriesFolderOwnedByProvider(
+        string seriesFolderPath,
+        string ownerPrefix,
+        bool ownerPrefixIsUnique,
+        ConcurrentDictionary<string, string[]> directoryCache)
+    {
+        string[] existingStrms;
+        try
+        {
+            if (ContainsReparsePointEntry(seriesFolderPath))
+            {
+                return false;
+            }
+
+            existingStrms = directoryCache.GetOrAdd(
+                seriesFolderPath,
+                GetSeriesStrmFiles);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        if (existingStrms.Length == 0)
+        {
+            try
+            {
+                return GetSeriesFiles(seriesFolderPath, "*").Length == 0;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        if (!ownerPrefixIsUnique ||
+            existingStrms.Any(strm =>
+                ReadStrmUrl(strm)?.StartsWith(ownerPrefix, StringComparison.Ordinal) != true))
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (var nfo in GetSeriesFiles(seriesFolderPath, "*.nfo"))
+            {
+                string? parentDirectory = Path.GetFileName(Path.GetDirectoryName(nfo));
+                if (parentDirectory == null ||
+                    !parentDirectory.StartsWith("Season ", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string strm = Path.ChangeExtension(nfo, ".strm");
+                if (!existingStrms.Contains(strm, PathClaimComparer))
+                {
+                    return false;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static void KeepSeriesFolderFilesForProtection(
+        string folderPath,
+        IReadOnlyCollection<string> existingStrmFiles,
+        ConcurrentDictionary<string, byte> syncedFiles)
+    {
+        try
+        {
+            foreach (var strm in GetSeriesStrmFiles(folderPath))
+            {
+                syncedFiles.TryAdd(strm, 0);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Fall back to the provider-wide pre-cleanup inventory below.
+        }
+
+        foreach (var strm in existingStrmFiles)
+        {
+            try
+            {
+                string relativePath = Path.GetRelativePath(folderPath, strm);
+                if (!Path.IsPathRooted(relativePath) &&
+                    relativePath != ".." &&
+                    !relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal) &&
+                    !relativePath.StartsWith($"..{Path.AltDirectorySeparatorChar}", StringComparison.Ordinal))
+                {
+                    syncedFiles.TryAdd(strm, 0);
+                }
+            }
+            catch (ArgumentException)
+            {
+                // Paths on unrelated roots are not contained by this candidate folder.
+            }
+        }
+    }
+
+    internal static string[] GetSeriesStrmFiles(string folderPath)
+        => GetSeriesFiles(folderPath, "*.strm");
+
+    private static string[] GetSeriesFiles(string folderPath, string pattern)
+    {
+        if (IsReparsePoint(folderPath))
+        {
+            throw new IOException($"Series folder is a reparse point: {folderPath}");
+        }
+
+        return Directory.GetFiles(
+            folderPath,
+            pattern,
+            new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+            });
+    }
+
+    private static bool ContainsReparsePointEntry(string folderPath)
+    {
+        if (IsReparsePoint(folderPath))
+        {
+            return true;
+        }
+
+        var pendingDirectories = new Stack<string>();
+        pendingDirectories.Push(folderPath);
+        while (pendingDirectories.Count > 0)
+        {
+            string currentDirectory = pendingDirectories.Pop();
+            foreach (var entry in Directory.GetFileSystemEntries(currentDirectory))
+            {
+                if (IsReparsePoint(entry))
+                {
+                    return true;
+                }
+
+                if ((File.GetAttributes(entry) & FileAttributes.Directory) != 0)
+                {
+                    pendingDirectories.Push(entry);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsReparsePoint(string path)
+        => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+
     private static void KeepExistingSeriesFiles(
         string seriesTitle,
         ProviderConfig provider,
@@ -4046,7 +4392,7 @@ public partial class StrmSyncService
 
             try
             {
-                foreach (var strm in Directory.GetFiles(match.Path, "*.strm", SearchOption.AllDirectories))
+                foreach (var strm in GetSeriesStrmFiles(match.Path))
                 {
                     syncedFiles.TryAdd(strm, 0);
                 }
@@ -4068,11 +4414,14 @@ public partial class StrmSyncService
         IEnumerable<int> categoryIds,
         Dictionary<int, List<string>> folderMappings,
         Dictionary<string, (string Path, int Count)> seriesFolderLookup,
-        int expectedEpisodeCount)
+        int expectedEpisodeCount,
+        string? expectedEpisodeNumbers = null,
+        ConcurrentDictionary<string, string[]>? listing = null)
     {
         if (expectedEpisodeCount <= 0)
         {
-            return true;
+            return expectedEpisodeNumbers == null ||
+                EpisodeNumberSet.IsValid(expectedEpisodeNumbers, expectedEpisodeCount);
         }
 
         foreach (var targetFolder in BuildSeriesTargetFolders(categoryIds, folderMappings))
@@ -4082,7 +4431,8 @@ public partial class StrmSyncService
                 : Path.Combine(seriesPath, targetFolder);
             var lookupKey = seriesBasePath + "|" + baseName;
             if (!seriesFolderLookup.TryGetValue(lookupKey, out var match) ||
-                match.Count < expectedEpisodeCount)
+                match.Count < expectedEpisodeCount ||
+                !EpisodeNumberSet.FolderHasEvery(match.Path, expectedEpisodeNumbers, expectedEpisodeCount, listing))
             {
                 return false;
             }
@@ -5474,23 +5824,30 @@ public partial class StrmSyncService
     }
 
     /// <summary>
-    /// Episode count to record for a series in the new snapshot. A series smart-skipped this run
-    /// has no fetched info, so it keeps the previous count while its last_modified is unchanged.
-    /// Recording 0 instead makes the next sync fetch every skipped series again. A series that was
-    /// fetched but came back without episodes stays at 0, so the next sync reads it again.
+    /// Count of unique writer output files to record for a series in the new snapshot. A series
+    /// smart-skipped this run has no fetched info, so it keeps the previous count while its
+    /// last_modified is unchanged. Recording 0 instead makes the next sync fetch every skipped
+    /// series again. A series fetched without episodes stays at 0, so the next sync reads it again.
     /// </summary>
     /// <param name="seriesInfo">Series info fetched during this run.</param>
     /// <param name="previousSnapshot">Snapshot from the previous run, may be null.</param>
     /// <param name="series">Series to look up.</param>
+    /// <param name="provider">Provider filename settings.</param>
     /// <returns>The episode count, or 0 when it is not known.</returns>
     internal static int EffectiveEpisodeCount(
         ConcurrentDictionary<int, SeriesStreamInfo> seriesInfo,
         ContentSnapshot? previousSnapshot,
-        Series series)
+        Series series,
+        ProviderConfig provider)
     {
         if (seriesInfo.TryGetValue(series.SeriesId, out var info))
         {
-            return info.Episodes?.Values.Sum(eps => eps.Count) ?? 0;
+            string seriesName = SanitizeFileName(series.Name, provider.CustomTitleRemoveTerms);
+            return EpisodeNumberSet.Count(EpisodeNumberSet.Encode(
+                info,
+                seriesName,
+                provider.CustomTitleRemoveTerms,
+                provider.RegexRemovalPatterns));
         }
 
         if (previousSnapshot != null &&
@@ -5501,6 +5858,41 @@ public partial class StrmSyncService
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// Episode output identities for a series in the new snapshot. A skipped series keeps the
+    /// earlier identities while its provider modification time is unchanged.
+    /// </summary>
+    /// <param name="seriesInfo">Series info fetched during this run.</param>
+    /// <param name="previousSnapshot">Snapshot from the previous run, may be null.</param>
+    /// <param name="series">Series to look up.</param>
+    /// <param name="provider">Provider filename settings.</param>
+    /// <returns>The encoded identities, or null when unavailable.</returns>
+    internal static string? EffectiveEpisodeNumbers(
+        ConcurrentDictionary<int, SeriesStreamInfo> seriesInfo,
+        ContentSnapshot? previousSnapshot,
+        Series series,
+        ProviderConfig provider)
+    {
+        if (seriesInfo.TryGetValue(series.SeriesId, out var info))
+        {
+            string seriesName = SanitizeFileName(series.Name, provider.CustomTitleRemoveTerms);
+            return EpisodeNumberSet.Encode(
+                info,
+                seriesName,
+                provider.CustomTitleRemoveTerms,
+                provider.RegexRemovalPatterns);
+        }
+
+        if (previousSnapshot != null &&
+            previousSnapshot.Series.TryGetValue(series.SeriesId, out var earlier) &&
+            Math.Abs((series.LastModified.GetValueOrDefault() - earlier.LastModified).TotalSeconds) < 1)
+        {
+            return earlier.EpisodeNumbers;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -5600,6 +5992,59 @@ public partial class StrmSyncService
         catch (IOException)
         {
             // I/O error during enumeration (permissions, corrupted filesystem, etc.)
+        }
+    }
+
+    private static void CollectExistingSeriesStrmFiles(
+        string basePath,
+        HashSet<string> files,
+        ILogger<StrmSyncService> logger)
+    {
+        if (!Directory.Exists(basePath))
+        {
+            return;
+        }
+
+        try
+        {
+            if (IsReparsePoint(basePath))
+            {
+                logger.LogWarning(
+                    "Skipping existing Series file inventory for reparse-point root {Path}",
+                    basePath);
+                return;
+            }
+
+            var pendingDirectories = new Stack<string>();
+            pendingDirectories.Push(basePath);
+            while (pendingDirectories.Count > 0)
+            {
+                string currentDirectory = pendingDirectories.Pop();
+                foreach (var file in Directory.EnumerateFiles(currentDirectory, "*.strm"))
+                {
+                    files.Add(file);
+                }
+
+                foreach (var subdirectory in Directory.GetDirectories(currentDirectory))
+                {
+                    if (!IsReparsePoint(subdirectory))
+                    {
+                        pendingDirectories.Push(subdirectory);
+                    }
+                }
+            }
+        }
+        catch (DirectoryNotFoundException ex)
+        {
+            logger.LogDebug(ex, "Series directory disappeared during inventory: {Path}", basePath);
+        }
+        catch (IOException ex)
+        {
+            logger.LogWarning(ex, "Could not complete existing Series file inventory: {Path}", basePath);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            logger.LogWarning(ex, "Could not access existing Series file inventory: {Path}", basePath);
         }
     }
 
@@ -6156,6 +6601,7 @@ public partial class StrmSyncService
         {
             entry.Checksum = string.Empty;
             entry.EpisodeCount = 0;
+            entry.EpisodeNumbers = null;
         }
 
         return entry;
@@ -6326,7 +6772,8 @@ public partial class StrmSyncService
             {
                 if (processedSeriesIds.Add(series.SeriesId) && !failedSeriesIds.Contains(series.SeriesId))
                 {
-                    var episodeCount = EffectiveEpisodeCount(seriesInfoDict, carryForwardFrom, series);
+                    var episodeCount = EffectiveEpisodeCount(seriesInfoDict, carryForwardFrom, series, provider);
+                    var episodeNumbers = EffectiveEpisodeNumbers(seriesInfoDict, carryForwardFrom, series, provider);
                     var seriesIdentity = EffectiveSeriesIdentity(seriesIdentities, carryForwardFrom, series.SeriesId);
                     snapshot.Series[series.SeriesId] = new SeriesSnapshot
                     {
@@ -6335,6 +6782,7 @@ public partial class StrmSyncService
                         Cover = series.Cover,
                         CategoryId = series.CategoryId ?? 0,
                         EpisodeCount = episodeCount,
+                        EpisodeNumbers = episodeNumbers,
                         LastModified = series.LastModified.GetValueOrDefault(),
                         Checksum = SnapshotService.CalculateChecksum(series, episodeCount),
 

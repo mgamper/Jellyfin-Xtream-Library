@@ -97,14 +97,28 @@ public class LoginChangeTests : IDisposable
     /// to keep any same-named series whose episode count had not grown, still on the old provider.
     /// </summary>
     [Fact]
-    public async Task AnotherProviderAddress_ReachesEveryEpisodeFile_WithSmartSkipOn()
+    public async Task AnotherProviderAddress_DoesNotRewriteSeriesFilesWithoutOwnershipProof()
     {
         await RunSyncAsync("old-pass", smartSkip: true, baseUrl: "http://old-provider.test").ConfigureAwait(true);
-        StrmUrls().Should().OnlyContain(u => u.StartsWith("http://old-provider.test/", StringComparison.Ordinal)).And.HaveCount(2);
+        SeriesStrmUrls().Should().OnlyContain(u => u.StartsWith("http://old-provider.test/", StringComparison.Ordinal)).And.HaveCount(1);
 
-        await RunSyncAsync("new-pass", smartSkip: true, baseUrl: "http://new-provider.test").ConfigureAwait(true);
+        var result = await RunSyncAsync("new-pass", smartSkip: true, baseUrl: "http://new-provider.test").ConfigureAwait(true);
 
-        StrmUrls().Should().OnlyContain(u => u.StartsWith("http://new-provider.test/", StringComparison.Ordinal) && u.Contains("/u/new-pass/", StringComparison.Ordinal), "the files must not keep the old provider").And.HaveCount(2);
+        MovieStrmUrls().Should().OnlyContain(
+            u => u.StartsWith("http://new-provider.test/", StringComparison.Ordinal) &&
+                u.Contains("/u/new-pass/", StringComparison.Ordinal));
+        SeriesStrmUrls().Should().OnlyContain(
+            u => u.StartsWith("http://old-provider.test/", StringComparison.Ordinal),
+            "an unknown prior endpoint is not proof of ownership");
+        result.FailedItems.Should().ContainSingle(item =>
+            item.ItemType == "Series" &&
+            item.ErrorMessage.Contains("ownership", StringComparison.OrdinalIgnoreCase));
+        _client.Verify(
+            c => c.GetSeriesStreamsBySeriesAsync(
+                It.Is<ConnectionInfo>(connection => connection.BaseUrl == "http://new-provider.test"),
+                7,
+                It.IsAny<CancellationToken>()),
+            Times.Never());
     }
 
     /// <summary>
@@ -183,6 +197,16 @@ public class LoginChangeTests : IDisposable
 
     private List<string> StrmUrls()
         => Directory.GetFiles(_libraryPath, "*.strm", SearchOption.AllDirectories)
+            .Select(f => File.ReadAllText(f).Trim())
+            .ToList();
+
+    private List<string> MovieStrmUrls()
+        => Directory.GetFiles(Path.Combine(_libraryPath, "Movies"), "*.strm", SearchOption.AllDirectories)
+            .Select(f => File.ReadAllText(f).Trim())
+            .ToList();
+
+    private List<string> SeriesStrmUrls()
+        => Directory.GetFiles(Path.Combine(_libraryPath, "Series"), "*.strm", SearchOption.AllDirectories)
             .Select(f => File.ReadAllText(f).Trim())
             .ToList();
 

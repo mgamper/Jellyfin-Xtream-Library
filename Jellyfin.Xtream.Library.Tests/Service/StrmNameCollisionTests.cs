@@ -2776,7 +2776,7 @@ public class StrmNameCollisionTests : IDisposable
     }
 
     [Fact]
-    public async Task OneProviderAlone_StillRemovesEpisodesOfAServerItNoLongerUses()
+    public async Task OneProviderAlone_FailsClosedWhenSeriesFolderContainsUnknownOwnership()
     {
         SetProviderSeries(0, 7, "Show A (2020)", 12);
         _configure = p => p.CleanupOrphans = true;
@@ -2784,13 +2784,18 @@ public class StrmNameCollisionTests : IDisposable
         var stray = Path.Combine(_libraryPath, "Series", "Show A (2020)", "Season 1", "Show A (2020) - S01E99.strm");
         File.WriteAllText(stray, "http://old-server.test/series/u/p/9999.mkv");
 
-        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false, providerCount: 1).ConfigureAwait(true);
+        var result = await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false, providerCount: 1).ConfigureAwait(true);
 
-        File.Exists(stray).Should().BeFalse("no configured provider writes that URL");
+        result.FailedItems.Should().ContainSingle(item =>
+            item.ItemType == "Series" &&
+            item.ErrorMessage.Contains("ownership", StringComparison.OrdinalIgnoreCase));
+        File.Exists(stray).Should().BeTrue("unknown Series ownership must be preserved");
+        File.ReadAllText(stray).Should().Be("http://old-server.test/series/u/p/9999.mkv");
+        result.EpisodesDeleted.Should().Be(0);
     }
 
     [Fact]
-    public async Task ASiblingWithoutAnAccount_DoesNotKeepStaleEpisodesOnItsHost()
+    public async Task ASiblingWithoutAnAccount_UnknownSeriesOwnershipFailsClosed()
     {
         SetProviderSeries(0, 7, "Show A (2020)", 12);
         _configure = p =>
@@ -2805,9 +2810,14 @@ public class StrmNameCollisionTests : IDisposable
         var stray = Path.Combine(_libraryPath, "Series", "Show A (2020)", "Season 1", "Show A (2020) - S01E99.strm");
         File.WriteAllText(stray, "http://provider1.test/series/old-user/p/9999.mkv");
 
-        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false, providerCount: 2).ConfigureAwait(true);
+        var result = await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false, providerCount: 2).ConfigureAwait(true);
 
-        File.Exists(stray).Should().BeFalse("a provider with no account syncs nothing, so it owns no files");
+        result.FailedItems.Should().ContainSingle(item =>
+            item.ItemType == "Series" &&
+            item.ErrorMessage.Contains("ownership", StringComparison.OrdinalIgnoreCase));
+        File.Exists(stray).Should().BeTrue("the accountless sibling cannot establish ownership");
+        File.ReadAllText(stray).Should().Be("http://provider1.test/series/old-user/p/9999.mkv");
+        result.EpisodesDeleted.Should().Be(0);
     }
 
     private void SetProviderSeries(int providerIndex, int seriesId, string name, int episodeCount)

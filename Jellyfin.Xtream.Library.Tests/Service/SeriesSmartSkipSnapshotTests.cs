@@ -30,6 +30,7 @@ using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using Newtonsoft.Json;
 using Xunit;
 
 namespace Jellyfin.Xtream.Library.Tests.Service;
@@ -104,12 +105,65 @@ public class SeriesSmartSkipSnapshotTests : IDisposable
     }
 
     [Fact]
+    public async Task IncrementalSync_DuplicateProviderListingsDoNotCauseRepeatedInfoRequests()
+    {
+        _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 7, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new SeriesStreamInfo
+            {
+                Seasons = new List<Season> { new() { SeasonNumber = 1 } },
+                Episodes = new Dictionary<int, ICollection<Episode>>
+                {
+                    [1] = new List<Episode>
+                    {
+                        new() { EpisodeId = 11, EpisodeNum = 1, Season = 1, Title = "Pilot", ContainerExtension = "mkv" },
+                        new() { EpisodeId = 99, EpisodeNum = 1, Season = 1, Title = "Pilot", ContainerExtension = "mkv" },
+                        new() { EpisodeId = 12, EpisodeNum = 2, Season = 1, Title = "Second", ContainerExtension = "mkv" },
+                    },
+                },
+            });
+
+        var first = await RunFullSyncAsync(1).ConfigureAwait(true);
+        var second = await RunFullSyncAsync(1).ConfigureAwait(true);
+
+        first.Success.Should().BeTrue(first.Error);
+        second.Success.Should().BeTrue(second.Error);
+        second.WasIncrementalSync.Should().BeTrue();
+        LatestSnapshotText().Should().MatchRegex("\"EpisodeCount\"\\s*:\\s*2");
+        _client.Verify(
+            c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 7, It.IsAny<CancellationToken>()),
+            Times.Once());
+    }
+
+    [Fact]
+    public async Task IncrementalSync_MalformedEpisodeSetIsRefreshedOnceThenReused()
+    {
+        await RunFullSyncAsync(1).ConfigureAwait(true);
+
+        var snapshot = JsonConvert.DeserializeObject<ContentSnapshot>(LatestSnapshotText());
+        snapshot.Should().NotBeNull();
+        snapshot!.Series[7].EpisodeNumbers = "files-v1:[{\"SeasonNumber\":2147483648}]";
+        File.WriteAllText(LatestSnapshotFile(), JsonConvert.SerializeObject(snapshot));
+
+        await RunFullSyncAsync(1).ConfigureAwait(true);
+        await RunFullSyncAsync(1).ConfigureAwait(true);
+
+        _client.Verify(
+            c => c.GetSeriesStreamsBySeriesAsync(It.IsAny<ConnectionInfo>(), 7, It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+        LatestSnapshotText().Should().Contain("files-v1:");
+    }
+
+    [Fact]
     public void EffectiveEpisodeCount_FetchedWithoutEpisodes_IsUnknown()
     {
         var info = new ConcurrentDictionary<int, SeriesStreamInfo>();
         info[7] = new SeriesStreamInfo { Episodes = null };
 
-        StrmSyncService.EffectiveEpisodeCount(info, Previous(2, Modified), Listed(Modified)).Should().Be(0);
+        StrmSyncService.EffectiveEpisodeCount(
+            info,
+            Previous(2, Modified),
+            Listed(Modified),
+            new ProviderConfig()).Should().Be(0);
     }
 
     [Fact]
@@ -118,16 +172,29 @@ public class SeriesSmartSkipSnapshotTests : IDisposable
         var info = new ConcurrentDictionary<int, SeriesStreamInfo>();
         info[7] = new SeriesStreamInfo
         {
-            Episodes = new Dictionary<int, ICollection<Episode>> { [1] = new List<Episode> { new(), new(), new() } },
+            Episodes = new Dictionary<int, ICollection<Episode>>
+            {
+                [1] = new List<Episode>
+                {
+                    new() { EpisodeId = 11, EpisodeNum = 1, Title = "One" },
+                    new() { EpisodeId = 12, EpisodeNum = 2, Title = "Two" },
+                    new() { EpisodeId = 13, EpisodeNum = 3, Title = "Three" },
+                },
+            },
         };
 
-        StrmSyncService.EffectiveEpisodeCount(info, Previous(2, Modified), Listed(Modified)).Should().Be(3);
+        StrmSyncService.EffectiveEpisodeCount(info, Previous(2, Modified), Listed(Modified), new ProviderConfig())
+            .Should().Be(3);
     }
 
     [Fact]
     public void EffectiveEpisodeCount_NotFetched_CarriesTheCountForward()
     {
-        StrmSyncService.EffectiveEpisodeCount(new ConcurrentDictionary<int, SeriesStreamInfo>(), Previous(2, Modified), Listed(Modified))
+        StrmSyncService.EffectiveEpisodeCount(
+                new ConcurrentDictionary<int, SeriesStreamInfo>(),
+                Previous(2, Modified),
+                Listed(Modified),
+                new ProviderConfig())
             .Should().Be(2);
     }
 
@@ -135,15 +202,49 @@ public class SeriesSmartSkipSnapshotTests : IDisposable
     public void EffectiveEpisodeCount_NotFetchedButChanged_IsUnknown()
     {
         // A changed series has to be read again, so its old count must not survive.
-        StrmSyncService.EffectiveEpisodeCount(new ConcurrentDictionary<int, SeriesStreamInfo>(), Previous(2, Modified), Listed(Modified.AddHours(1)))
+        StrmSyncService.EffectiveEpisodeCount(
+                new ConcurrentDictionary<int, SeriesStreamInfo>(),
+                Previous(2, Modified),
+                Listed(Modified.AddHours(1)),
+                new ProviderConfig())
             .Should().Be(0);
     }
 
     [Fact]
     public void EffectiveEpisodeCount_NoPreviousSnapshot_IsUnknown()
     {
-        StrmSyncService.EffectiveEpisodeCount(new ConcurrentDictionary<int, SeriesStreamInfo>(), null, Listed(Modified))
+        StrmSyncService.EffectiveEpisodeCount(
+                new ConcurrentDictionary<int, SeriesStreamInfo>(),
+                null,
+                Listed(Modified),
+                new ProviderConfig())
             .Should().Be(0);
+    }
+
+    [Fact]
+    public void EffectiveEpisodeNumbers_NotFetched_CarriesThePreviousSetForward()
+    {
+        var previous = Previous(2, Modified);
+        previous.Series[7].EpisodeNumbers = "[{\"SeasonNumber\":1,\"EpisodeNumber\":1,\"FileName\":\"Pilot.strm\"}]";
+
+        StrmSyncService.EffectiveEpisodeNumbers(
+                new ConcurrentDictionary<int, SeriesStreamInfo>(),
+                previous,
+                Listed(Modified),
+                new ProviderConfig())
+            .Should().Be(previous.Series[7].EpisodeNumbers);
+    }
+
+    [Fact]
+    public void SnapshotJsonWithoutEpisodeNumbers_RemainsReadableAsLegacyState()
+    {
+        const string oldSnapshot = "{\"Series\":{\"7\":{\"SeriesId\":7,\"EpisodeCount\":2}}}";
+
+        var snapshot = JsonConvert.DeserializeObject<ContentSnapshot>(oldSnapshot);
+
+        snapshot.Should().NotBeNull();
+        snapshot!.Series[7].EpisodeCount.Should().Be(2);
+        snapshot.Series[7].EpisodeNumbers.Should().BeNull();
     }
 
     private static Series Listed(DateTime modified) => new() { SeriesId = 7, Name = "Skip Show (2024)", LastModified = modified };
@@ -155,8 +256,12 @@ public class SeriesSmartSkipSnapshotTests : IDisposable
         return snapshot;
     }
 
-    private string LatestSnapshotText()
-        => File.ReadAllText(Directory.GetFiles(_libraryPath, "snapshot_*.json", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal).Last());
+    private string LatestSnapshotFile()
+        => Directory.GetFiles(_libraryPath, "snapshot_*.json", SearchOption.AllDirectories)
+            .OrderBy(f => f, StringComparer.Ordinal)
+            .Last();
+
+    private string LatestSnapshotText() => File.ReadAllText(LatestSnapshotFile());
 
     private async Task<SyncResult> RunFullSyncAsync(int run)
     {

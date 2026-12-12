@@ -180,9 +180,15 @@ public class SeriesSnapshot
     public int CategoryId { get; set; }
 
     /// <summary>
-    /// Gets or sets the total number of episodes across all seasons.
+    /// Gets or sets the number of unique episode output files the writer can produce.
     /// </summary>
     public int EpisodeCount { get; set; }
+
+    /// <summary>
+    /// Gets or sets the unique episode output identities expected from the provider listing.
+    /// Null in older snapshots, which continue to use the episode-count check until refreshed.
+    /// </summary>
+    public string? EpisodeNumbers { get; set; }
 
     /// <summary>
     /// Gets or sets when the series was last modified.
