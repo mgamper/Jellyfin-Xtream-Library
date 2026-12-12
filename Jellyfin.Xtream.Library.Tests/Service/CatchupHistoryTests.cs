@@ -630,6 +630,30 @@ public sealed class CatchupHistoryXmltvTests : IDisposable
     }
 
     [Fact]
+    public async Task InvalidProgrammeDoesNotEraseValidPastHistoryWhenGuideFallsBack()
+    {
+        var now = DateTimeOffset.UtcNow;
+        _client.Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo>
+            {
+                new() { StreamId = 1, Num = 1, Name = "Archive", EpgChannelId = "arch", TvArchive = true, TvArchiveDuration = 3 },
+            });
+        _client.Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("<tv>"
+                + Programme("arch", now.AddHours(-20), now.AddHours(-19), "Valid history")
+                + $"<programme start=\"bad\" stop=\"{XmltvTime(now.AddMinutes(30))}\" channel=\"arch\"><title>Invalid history</title></programme>"
+                + Programme("arch", now.AddHours(-18), now.AddHours(-17), "Later history")
+                + "</tv>");
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+
+        xml.Should().NotContain("Invalid history");
+        var recorded = await _liveTvService.CatchupHistory.LoadAsync(ProviderKey, 1, CancellationToken.None);
+        recorded.Select(e => e.Title).Should().Equal("Valid history", "Later history");
+        _client.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public async Task AProviderWithRecordedHistoryOnlyDoesNotMaskAnotherProvidersNeedForFallback()
     {
         // Provider A's XMLTV has only past programmes: written=0 but recorded>0. That is fine for

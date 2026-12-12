@@ -148,8 +148,14 @@ public sealed class XmltvPassthroughTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task AProgrammeWithoutAReadableStartIsNotTreatedAsADuplicate()
+    [Theory]
+    [InlineData("start=\"bad\" stop=\"{stop}\"")]
+    [InlineData("stop=\"{stop}\"")]
+    [InlineData("start=\"{start}\" stop=\"bad\"")]
+    [InlineData("start=\"{start}\"")]
+    [InlineData("start=\"{start}\" stop=\"{start}\"")]
+    [InlineData("start=\"{stop}\" stop=\"{start}\"")]
+    public async Task InvalidProgrammeIsSkippedWithoutSuppressingValidProgramme(string attributes)
     {
         var t = DateTimeOffset.UtcNow.AddMinutes(-10);
         _client
@@ -158,14 +164,112 @@ public sealed class XmltvPassthroughTests : IDisposable
         _client
             .Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync("<tv>"
-                + $"<programme start=\"bad\" stop=\"{XmltvTime(t.AddMinutes(120))}\" channel=\"1\"><title>Nieuws</title></programme>"
+                + $"<programme {attributes.Replace("{start}", XmltvTime(t), StringComparison.Ordinal).Replace("{stop}", XmltvTime(t.AddMinutes(120)), StringComparison.Ordinal)} channel=\"1\"><title>Invalid</title></programme>"
                 + $"<programme start=\"{XmltvTime(t.AddMinutes(60))}\" stop=\"{XmltvTime(t.AddMinutes(70))}\" channel=\"1\"><title>Nieuws</title></programme>"
                 + "</tv>");
 
         var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
 
-        XDocument.Parse(xml).Descendants("programme").Should().HaveCount(2,
-            "an unreadable start must not become a span from 1970 that covers the later programme");
+        XDocument.Parse(xml).Descendants("programme").Should().ContainSingle()
+            .Which.Element("title")!.Value.Should().Be("Nieuws");
+        _client.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task InvalidOnlyAggregateFallsBackOncePerProviderChannel()
+    {
+        var now = DateTimeOffset.UtcNow;
+        SetupChannelsForFallback(
+            new LiveStreamInfo { StreamId = 1, Num = 1, Name = "A", EpgChannelId = "a" },
+            new LiveStreamInfo { StreamId = 2, Num = 2, Name = "B", EpgChannelId = "b" });
+        _client.Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync($"<tv><programme start=\"bad\" stop=\"{XmltvTime(now.AddHours(1))}\" channel=\"a\"><title>Invalid</title></programme></tv>");
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+
+        XDocument.Parse(xml).Descendants("programme").Should().BeEmpty();
+        _client.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()), Times.Once);
+        _client.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 2, It.IsAny<CancellationToken>()), Times.Once);
+        _client.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BoundaryOnlyAggregateTriggersExistingProviderFallback(bool lowerBoundary)
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        _liveTvService.EpgUtcNow = () => now;
+        var boundary = lowerBoundary ? now.AddHours(-1) : now.AddDays(Plugin.Instance.Configuration.EpgDaysToFetch);
+        var start = lowerBoundary ? boundary.AddMinutes(-1) : boundary;
+        var stop = lowerBoundary ? boundary : boundary.AddMinutes(1);
+        SetupChannelsForFallback(new LiveStreamInfo { StreamId = 1, Num = 1, Name = "A", EpgChannelId = "a" });
+        _client.Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync($"<tv><programme start=\"{XmltvTime(start)}\" stop=\"{XmltvTime(stop)}\" channel=\"a\"><title>Boundary</title></programme></tv>");
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+
+        XDocument.Parse(xml).Descendants("programme").Should().BeEmpty();
+        _client.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task AllProvidersAndJsonFallbackUseOneHalfOpenWindow()
+    {
+        var now = new DateTimeOffset(2001, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        var lower = now.AddHours(-1);
+        var upper = now.AddDays(Plugin.Instance.Configuration.EpgDaysToFetch);
+        var calls = 0;
+        _liveTvService.EpgUtcNow = () => now.AddMinutes(calls++);
+
+        var config = Plugin.Instance.Configuration;
+        config.Providers.Add(TestDataBuilder.CreateProviderConfig(baseUrl: "http://second.example.com"));
+        config.Providers.Add(TestDataBuilder.CreateProviderConfig(baseUrl: "http://third.example.com"));
+        var first = config.Providers[0].BaseUrl;
+        var second = config.Providers[1].BaseUrl;
+        var third = config.Providers[2].BaseUrl;
+        foreach (var url in new[] { first, second, third })
+        {
+            _client.Setup(c => c.GetAllLiveStreamsAsync(It.Is<ConnectionInfo>(x => x.BaseUrl == url), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new List<LiveStreamInfo> { new() { StreamId = 1, Num = 1, Name = "Channel", EpgChannelId = "shared" } });
+        }
+
+        var intervals = new[]
+        {
+            (Name: "AtLower", Start: lower.AddMinutes(-10), Stop: lower),
+            (Name: "SpanLower", Start: lower.AddMinutes(-10), Stop: lower.AddMinutes(10)),
+            (Name: "Inside", Start: now, Stop: now.AddMinutes(10)),
+            (Name: "SpanUpper", Start: upper.AddMinutes(-10), Stop: upper.AddMinutes(10)),
+            (Name: "AtUpper", Start: upper, Stop: upper.AddMinutes(10)),
+        };
+        var aggregate = "<tv>" + string.Concat(intervals.Select(p =>
+            $"<programme start=\"{XmltvTime(p.Start)}\" stop=\"{XmltvTime(p.Stop)}\" channel=\"shared\"><title>{p.Name}</title></programme>")) + "</tv>";
+        _client.Setup(c => c.GetXmltvAsync(It.Is<ConnectionInfo>(x => x.BaseUrl == first), It.IsAny<CancellationToken>())).ReturnsAsync(aggregate);
+        _client.Setup(c => c.GetXmltvAsync(It.Is<ConnectionInfo>(x => x.BaseUrl == second), It.IsAny<CancellationToken>())).ReturnsAsync(aggregate);
+        _client.Setup(c => c.GetXmltvAsync(It.Is<ConnectionInfo>(x => x.BaseUrl == third), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("<tv><programme start=\"bad\" stop=\"bad\" channel=\"shared\" /></tv>");
+        _client.Setup(c => c.GetSimpleDataTableAsync(It.Is<ConnectionInfo>(x => x.BaseUrl == third), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new EpgListings
+            {
+                Listings = intervals.Select(p => new EpgProgram
+                {
+                    StartTimestamp = p.Start.ToUnixTimeSeconds(),
+                    StopTimestamp = p.Stop.ToUnixTimeSeconds(),
+                    Title = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(p.Name)),
+                }).ToList(),
+            });
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        var programmes = XDocument.Parse(xml).Descendants("programme").ToList();
+        foreach (var providerIndex in new[] { 0, 1, 2 })
+        {
+            programmes.Where(p => p.Attribute("channel")!.Value == XtreamTunerHost.BuildChannelId(providerIndex, 1))
+                .Select(p => p.Element("title")!.Value)
+                .Should().BeEquivalentTo("SpanLower", "Inside", "SpanUpper");
+        }
+
+        calls.Should().Be(1);
+        _client.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     // GitHub #147. LiveTv.m3u carries the provider's tvg-id, Epg.xml its own xtream_ ids, so

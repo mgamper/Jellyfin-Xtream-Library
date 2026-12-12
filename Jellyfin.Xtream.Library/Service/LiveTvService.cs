@@ -111,6 +111,8 @@ public class LiveTvService : IDisposable
         BySelectedCategories,
     }
 
+    internal Func<DateTimeOffset> EpgUtcNow { get; set; } = () => DateTimeOffset.UtcNow;
+
     /// <summary>
     /// Gets the recorded guide of catch-up channels (GitHub #108). Created on first use, next to
     /// the channel snapshot.
@@ -266,7 +268,9 @@ public class LiveTvService : IDisposable
 
             _logger.LogInformation("Generating XMLTV EPG");
             var channels = await GetFilteredChannelsAsync(cancellationToken).ConfigureAwait(false);
-            var epgXml = await GenerateXmltvAsync(channels, config, GetServerBaseUrl(), cancellationToken).ConfigureAwait(false);
+            var now = EpgUtcNow();
+            var window = (Start: now.AddHours(-1).ToUnixTimeSeconds(), End: now.AddDays(config.EpgDaysToFetch).ToUnixTimeSeconds());
+            var epgXml = await GenerateXmltvAsync(channels, config, GetServerBaseUrl(), window, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
 
             _cachedEpgXml = epgXml;
@@ -1428,7 +1432,7 @@ public class LiveTvService : IDisposable
         }
     }
 
-    private async Task<string> GenerateXmltvAsync(List<LiveStreamInfo> channels, PluginConfiguration config, string baseUrl, CancellationToken cancellationToken)
+    private async Task<string> GenerateXmltvAsync(List<LiveStreamInfo> channels, PluginConfiguration config, string baseUrl, (long Start, long End) window, CancellationToken cancellationToken)
     {
         var sb = new StringBuilder();
         sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
@@ -1510,7 +1514,7 @@ public class LiveTvService : IDisposable
                 foreach (var (providerIndex, upstreamXml) in fragments)
                 {
                     providersWithXml.Add(providerIndex);
-                    var (written, recorded) = AppendUpstreamProgrammes(sb, upstreamXml, idMap, history, providerIndex, config, cancellationToken);
+                    var (written, recorded) = AppendUpstreamProgrammes(sb, upstreamXml, idMap, history, providerIndex, config, window, cancellationToken);
                     passthroughCount += written;
 
                     // Nothing for the visible guide: fall back, or every channel of this provider
@@ -1558,7 +1562,7 @@ public class LiveTvService : IDisposable
                 // untouched, and so is a provider whose file was read in full.
                 history.ResetProviders(resetProviders);
                 var fallbackChannels = channels.Where(c => fallbackProviders.Contains(c.ProviderIndex)).ToList();
-                var epgData = await FetchEpgDataAsync(fallbackChannels, history, config, cancellationToken).ConfigureAwait(false);
+                var epgData = await FetchEpgDataAsync(fallbackChannels, history, config, window, cancellationToken).ConfigureAwait(false);
 
                 foreach (var program in epgData.OrderBy(p => p.StartTimestamp))
                 {
@@ -1632,6 +1636,7 @@ public class LiveTvService : IDisposable
         CatchupHistoryCollector history,
         int providerIndex,
         PluginConfiguration config,
+        (long Start, long End) window,
         CancellationToken cancellationToken)
     {
         var written = 0;
@@ -1640,10 +1645,7 @@ public class LiveTvService : IDisposable
         var kept = new ProgrammeOverlapFilter();
         var keptHistory = new ProgrammeOverlapFilter();
         var duplicates = 0;
-        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        // Keep programs that ended up to 1 hour ago to be resilient to timezone/clock skews
-        var pastGraceUnix = nowUnix - 3600;
-        var endUnix = DateTimeOffset.UtcNow.AddDays(config.EpgDaysToFetch).ToUnixTimeSeconds();
+        var invalidTimes = 0;
 
         var settings = new XmlReaderSettings
         {
@@ -1682,8 +1684,15 @@ public class LiveTvService : IDisposable
                 var stopAttr = reader.GetAttribute("stop");
                 bool hasStart = TryParseXmltvTime(startAttr, out var startUnix);
                 bool hasStop = TryParseXmltvTime(stopAttr, out var stopUnix);
-                bool outsideWindow = (hasStop && stopUnix < pastGraceUnix) || (hasStart && startUnix > endUnix);
-                bool isRecordable = hasStart && hasStop && history.Records(providerIndex, upstreamCh);
+                if (!hasStart || !hasStop || stopUnix <= startUnix)
+                {
+                    invalidTimes++;
+                    reader.Skip();
+                    continue;
+                }
+
+                bool outsideWindow = !IsInEpgWindow(startUnix, stopUnix, window);
+                bool isRecordable = history.Records(providerIndex, upstreamCh);
                 if (outsideWindow && !isRecordable)
                 {
                     reader.Skip();
@@ -1725,10 +1734,7 @@ public class LiveTvService : IDisposable
                 // A guide that merges two listings for one channel (Tivione's feed through
                 // Dispatcharr carries NPO 1 twice, 15 minutes apart) would show every programme
                 // twice, overlapping. Keep the first of two same-titled programmes that overlap.
-                // Only with both times read: a missing start would otherwise count as 1970 and
-                // swallow every later programme of that title.
-                if (hasStart && hasStop && startUnix < stopUnix
-                    && !kept.TryKeep(ourId, element.Element("title")?.Value, startUnix, stopUnix))
+                if (!kept.TryKeep(ourId, element.Element("title")?.Value, startUnix, stopUnix))
                 {
                     duplicates++;
                     continue;
@@ -1761,6 +1767,11 @@ public class LiveTvService : IDisposable
             _logger.LogWarning(ex, "Failed to parse upstream XMLTV; falling back to JSON EPG");
             sb.Length = startLength;
             return (0, 0);
+        }
+
+        if (invalidTimes > 0)
+        {
+            _logger.LogDebug("Skipped {Count} upstream programmes with invalid timestamps", invalidTimes);
         }
 
         if (duplicates > 0)
@@ -1807,11 +1818,13 @@ public class LiveTvService : IDisposable
             return false;
         }
 
-        // XMLTV format: "YYYYMMDDHHMMSS +ZZZZ" (offset optional)
-        // Can also be "YYYYMMDDHHMMSS +ZZ:ZZ" or "YYYYMMDDHHMM" or "YYYYMMDD"
         var space = value.IndexOf(' ', StringComparison.Ordinal);
         var datePart = space >= 0 ? value.Substring(0, space) : value;
-        var offsetPart = space >= 0 ? value.Substring(space + 1) : "+0000";
+        if ((datePart.Length != 8 && datePart.Length != 12 && datePart.Length != 14)
+            || datePart.Any(c => c < '0' || c > '9'))
+        {
+            return false;
+        }
 
         string[] formats = { "yyyyMMddHHmmss", "yyyyMMddHHmm", "yyyyMMdd" };
         if (!DateTime.TryParseExact(datePart, formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt))
@@ -1819,28 +1832,52 @@ public class LiveTvService : IDisposable
             return false;
         }
 
-        // Normalize offsetPart: handle +HH:MM by removing the colon
-        if (offsetPart.Contains(':', StringComparison.Ordinal))
-        {
-            offsetPart = offsetPart.Replace(":", string.Empty, StringComparison.Ordinal);
-        }
-
         var offset = TimeSpan.Zero;
-        if (offsetPart.Length >= 5 && (offsetPart[0] == '+' || offsetPart[0] == '-')
-            && int.TryParse(offsetPart.AsSpan(1, 2), NumberStyles.Integer, CultureInfo.InvariantCulture, out var hours)
-            && int.TryParse(offsetPart.AsSpan(3, 2), NumberStyles.Integer, CultureInfo.InvariantCulture, out var minutes))
+        if (space >= 0)
         {
+            var zone = value.AsSpan(space + 1);
+            if ((zone.Length != 5 && zone.Length != 6)
+                || (zone[0] != '+' && zone[0] != '-')
+                || (zone.Length == 6 && zone[3] != ':'))
+            {
+                return false;
+            }
+
+            var minuteIndex = zone.Length == 6 ? 4 : 3;
+            if (!char.IsAsciiDigit(zone[1]) || !char.IsAsciiDigit(zone[2])
+                || !char.IsAsciiDigit(zone[minuteIndex]) || !char.IsAsciiDigit(zone[minuteIndex + 1]))
+            {
+                return false;
+            }
+
+            var hours = ((zone[1] - '0') * 10) + zone[2] - '0';
+            var minutes = ((zone[minuteIndex] - '0') * 10) + zone[minuteIndex + 1] - '0';
+            if (minutes > 59 || hours > 14 || (hours == 14 && minutes != 0))
+            {
+                return false;
+            }
+
             offset = new TimeSpan(hours, minutes, 0);
-            if (offsetPart[0] == '-')
+            if (zone[0] == '-')
             {
                 offset = -offset;
             }
         }
 
-        var dto = new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Unspecified), offset);
-        unixSeconds = dto.ToUnixTimeSeconds();
-        return true;
+        try
+        {
+            var dto = new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Unspecified), offset);
+            unixSeconds = dto.ToUnixTimeSeconds();
+            return true;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return false;
+        }
     }
+
+    private static bool IsInEpgWindow(long start, long stop, (long Start, long End) window)
+        => stop > window.Start && start < window.End;
 
     /// <summary>
     /// Fetches each configured provider's upstream XMLTV, keeping them apart so a caller can
@@ -1868,16 +1905,11 @@ public class LiveTvService : IDisposable
         List<LiveStreamInfo> channels,
         CatchupHistoryCollector history,
         PluginConfiguration config,
+        (long Start, long End) window,
         CancellationToken cancellationToken)
     {
         var allPrograms = new List<EpgProgram>();
         using var semaphore = new SemaphoreSlim(config.EpgParallelism);
-
-        // Calculate EPG time range
-        var now = DateTimeOffset.UtcNow;
-        // Keep programs that ended up to 1 hour ago
-        var pastGraceTime = now.AddHours(-1);
-        var endTime = now.AddDays(config.EpgDaysToFetch);
 
         var tasks = channels.Select(async channel =>
         {
@@ -1909,7 +1941,7 @@ public class LiveTvService : IDisposable
 
                 // Filter to our time range
                 var visiblePrograms = epgListings.Listings
-                    .Where(p => p.StopTimestamp > pastGraceTime.ToUnixTimeSeconds() && p.StartTimestamp < endTime.ToUnixTimeSeconds())
+                    .Where(p => IsInEpgWindow(p.StartTimestamp, p.StopTimestamp, window))
                     .ToList();
                 cancellationToken.ThrowIfCancellationRequested();
                 return visiblePrograms;
