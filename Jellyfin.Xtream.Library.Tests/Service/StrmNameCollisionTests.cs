@@ -86,6 +86,34 @@ public class StrmNameCollisionTests : IDisposable
     }
 
     [Fact]
+    public void SnapshotTmdbIdentityMatches_RequiresUnchangedProviderIdentity()
+    {
+        var stream = new StreamInfo
+        {
+            StreamId = 100,
+            Name = "The Film (2024)",
+            ContainerExtension = "mp4",
+        };
+        var snapshot = new MovieSnapshot
+        {
+            StreamId = 100,
+            Name = stream.Name,
+            Checksum = SnapshotService.CalculateChecksum(stream),
+            TmdbId = 42,
+            TmdbIdSource = ItemIdSource.Provider,
+        };
+
+        StrmSyncService.SnapshotTmdbIdentityMatches(snapshot, stream).Should().BeTrue();
+
+        snapshot.Checksum = "changed";
+        StrmSyncService.SnapshotTmdbIdentityMatches(snapshot, stream).Should().BeFalse();
+
+        snapshot.Checksum = SnapshotService.CalculateChecksum(stream);
+        snapshot.TmdbIdSource = ItemIdSource.Lookup;
+        StrmSyncService.SnapshotTmdbIdentityMatches(snapshot, stream).Should().BeFalse();
+    }
+
+    [Fact]
     public async Task TwoStreamsSharingTitleAndQualityTag_BothAreKeptTheLowestIdAsPrimary()
     {
         // Both resolve to "Duplicate Movie (2024)" with version label "FHD", so both want
@@ -413,6 +441,12 @@ public class StrmNameCollisionTests : IDisposable
             Path.Combine(_libraryPath, "Movies", "The Film (2024) [tmdbid-42]"),
             "*.strm");
         files.Should().HaveCount(2);
+        var ids = new List<int>();
+        foreach (var file in files)
+        {
+            ids.Add((await StreamIdOfAsync(file).ConfigureAwait(true)).GetValueOrDefault());
+        }
+        ids.Should().BeEquivalentTo([100, 300]);
     }
 
     [Fact]
@@ -435,6 +469,90 @@ public class StrmNameCollisionTests : IDisposable
         files.Should().HaveCount(2);
         (await StreamIdOfAsync(files.Single(file => file.EndsWith(" - DE.strm", StringComparison.Ordinal))).ConfigureAwait(true)).Should().Be(100);
         (await StreamIdOfAsync(files.Single(file => file.EndsWith(" - EN.strm", StringComparison.Ordinal))).ConfigureAwait(true)).Should().Be(500);
+    }
+
+    [Fact]
+    public async Task OneStreamPerVersionLabel_MappedRootsRemoveLoserAndPreserveForeignFile()
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)")]),
+            (2, "DE - Kino", [Movie(300, "DE - The Film (2024)")]),
+        ];
+        _configure = provider =>
+        {
+            provider.OneStreamPerVersionLabel = true;
+            provider.MovieFolderMode = "Multiple";
+            provider.MovieFolderMappings = "Kids=1\nOther=2";
+            provider.CleanupOrphans = true;
+        };
+
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        string kidsFolder = Path.Combine(_libraryPath, "Movies", "Kids", "The Film (2024) [tmdbid-42]");
+        string otherFolder = Path.Combine(_libraryPath, "Movies", "Other", "The Film (2024) [tmdbid-42]");
+        var winnerFiles = Directory.GetFiles(kidsFolder, "*.strm");
+        winnerFiles.Should().ContainSingle();
+        (await StreamIdOfAsync(winnerFiles[0]).ConfigureAwait(true)).Should().Be(100);
+        if (Directory.Exists(otherFolder))
+        {
+            Directory.GetFiles(otherFolder, "*.strm").Should().BeEmpty();
+        }
+
+        string foreign = Path.Combine(otherFolder, "foreign.strm");
+        Directory.CreateDirectory(otherFolder);
+        await File.WriteAllTextAsync(foreign, "http://foreign.test/movie/u/p/300.mp4").ConfigureAwait(true);
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        File.Exists(foreign).Should().BeTrue();
+        StrmFiles("Movies").Should().OnlyContain(path =>
+            path.Contains("Kids", StringComparison.Ordinal) ||
+            path == Path.Combine("Other", "The Film (2024) [tmdbid-42]", "foreign.strm"),
+            "the actual loser 300 must not replace or remove the foreign file");
+    }
+
+    [Fact]
+    public async Task OneStreamPerVersionLabel_RenamedStreamRefreshesTmdbIdentity()
+    {
+        VodInfoWithTmdbId(100, "42");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+            [(1, "DE - Kino", [Movie(100, "DE - The Film (2024)")])];
+        _configure = provider => provider.OneStreamPerVersionLabel = true;
+
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+        categories = [(1, "DE - Kino", [Movie(100, "DE - The Renamed Film (2024)")])];
+
+        await RunLanguageSyncAsync(categories, incremental: true).ConfigureAwait(true);
+
+        _client.Verify(
+            client => client.GetVodInfoAsync(
+                It.IsAny<ConnectionInfo>(),
+                100,
+                It.IsAny<CancellationToken>()),
+            Times.Exactly(2),
+            "a changed/renamed stream must refresh provider TMDB identity instead of inheriting stale snapshot identity");
+    }
+
+    [Fact]
+    public async Task OneStreamPerVersionLabel_UnchangedStreamsDoNotAddVodInfoRequests()
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)"), Movie(300, "DE - The Film (2024)")]),
+        ];
+        _configure = provider => provider.OneStreamPerVersionLabel = true;
+
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+        _client.Invocations.Clear();
+        await RunLanguageSyncAsync(categories, incremental: true).ConfigureAwait(true);
+
+        _client.Invocations.Should().NotContain(invocation =>
+            invocation.Method.Name == nameof(IXtreamClient.GetVodInfoAsync),
+            "unchanged winner selection must reuse snapshot/catalog identity without extra detail calls");
     }
 
     [Fact]
@@ -755,6 +873,141 @@ public class StrmNameCollisionTests : IDisposable
 
     // The listings read ahead for the labels go through the same failure handling as a batch: a
     // category that fails to list keeps its films from the previous run and the others are written.
+    [Fact]
+    public async Task OneStreamPerVersionLabel_UnlistedPreviousCategory_PreservesEstablishedWinner()
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        _configure = p =>
+        {
+            p.CleanupOrphans = true;
+        };
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)")]),
+            (2, "DE - Kino", [Movie(300, "DE - The Film (2024)")]),
+        ];
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        _configure = p =>
+        {
+            p.OneStreamPerVersionLabel = true;
+            p.CleanupOrphans = true;
+        };
+        (int Id, string Name, StreamInfo[] Streams)[] emptyCategories = [];
+        var result = await RunLanguageSyncAsync(emptyCategories, incremental: true).ConfigureAwait(true);
+
+        var preserved = Directory.GetFiles(
+                Path.Combine(_libraryPath, "Movies", "The Film (2024) [tmdbid-42]"),
+                "*.strm");
+        preserved.Should().HaveCount(2);
+        var preservedIds = new List<int>();
+        foreach (var path in preserved)
+        {
+            preservedIds.Add((await StreamIdOfAsync(path).ConfigureAwait(true)).GetValueOrDefault());
+        }
+        preservedIds.Should().BeEquivalentTo([100, 300]);
+    }
+
+    [Fact]
+    public async Task OneStreamPerVersionLabel_DuplicateMappedRoot_DoesNotDuplicateDeletion()
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)")]),
+            (2, "DE - Kino", [Movie(300, "DE - The Film (2024)")]),
+        ];
+        _configure = provider =>
+        {
+            provider.OneStreamPerVersionLabel = true;
+            provider.MovieFolderMode = "Multiple";
+            provider.MovieFolderMappings = "Kids=1,2\nOther=2";
+            provider.CleanupOrphans = true;
+        };
+
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        StrmFiles("Movies").Should().ContainSingle();
+        StrmFiles("Movies").Should().OnlyContain(path =>
+            path.Contains("Kids", StringComparison.Ordinal) ||
+            path.Contains("Other", StringComparison.Ordinal));
+        var remaining = Directory.GetFiles(_libraryPath, "*.strm", SearchOption.AllDirectories).Should().ContainSingle().Subject;
+        (await StreamIdOfAsync(remaining).ConfigureAwait(true)).Should().Be(100);
+    }
+
+    [Fact]
+    public async Task OneStreamPerVersionLabel_CrossCategoryEmptyListing_PreservesBothFiles()
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        _configure = p =>
+        {
+            p.CleanupOrphans = true;
+        };
+        (int Id, string Name, StreamInfo[] Streams)[] complete =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)")]),
+            (2, "DE - Kino", [Movie(300, "DE - The Film (2024)")]),
+        ];
+        await RunLanguageSyncAsync(complete, incremental: false).ConfigureAwait(true);
+
+        _configure = p =>
+        {
+            p.OneStreamPerVersionLabel = true;
+            p.CleanupOrphans = true;
+        };
+        (int Id, string Name, StreamInfo[] Streams)[] secondEmpty =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)"), Movie(300, "DE - The Film (2024)")]),
+            (2, "DE - Kino", Array.Empty<StreamInfo>()),
+        ];
+        await RunLanguageSyncAsync(secondEmpty, incremental: true).ConfigureAwait(true);
+
+        var files = Directory.GetFiles(
+            Path.Combine(_libraryPath, "Movies", "The Film (2024) [tmdbid-42]"),
+            "*.strm");
+        files.Should().HaveCount(2);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OneStreamPerVersionLabel_IncompleteCategoryListing_PreservesEstablishedWinner(bool throwFailure)
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        _configure = p =>
+        {
+            p.CategoryBatchSize = 1;
+            p.CleanupOrphans = true;
+        };
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+            [(1, "DE - Kino", [Movie(100, "DE - The Film (2024)"), Movie(300, "DE - The Film (2024)")])];
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        _configure = p =>
+        {
+            p.CategoryBatchSize = 1;
+            p.OneStreamPerVersionLabel = true;
+            p.CleanupOrphans = true;
+        };
+        categories = [(1, "DE - Kino", throwFailure ? null! : Array.Empty<StreamInfo>())];
+        var result = await RunLanguageSyncAsync(categories, incremental: true).ConfigureAwait(true);
+
+        var preserved = Directory.GetFiles(
+                Path.Combine(_libraryPath, "Movies", "The Film (2024) [tmdbid-42]"),
+                "*.strm");
+        preserved.Should().HaveCount(2, "incomplete listing evidence must preserve both existing duplicates");
+        var preservedIds = new List<int>();
+        foreach (var path in preserved)
+        {
+            preservedIds.Add((await StreamIdOfAsync(path).ConfigureAwait(true)).GetValueOrDefault());
+        }
+        preservedIds.Should().BeEquivalentTo([100, 300]);
+    }
+
     [Fact]
     public async Task LanguageLabelReadAhead_AFailingCategory_KeepsItsFilmsAndWritesTheOthers()
     {

@@ -1692,6 +1692,8 @@ public partial class StrmSyncService
         Dictionary<int, HashSet<int>>? allCategoryIdsByStream = null;
         bool oneStreamPerVersionLabelActive =
             provider.OneStreamPerVersionLabel
+            && categoryFetchFailures == 0
+            && categories.Count > 0
             && VersionLanguageLabeler.LabelsApply(groupByTmdb, languageRules, provider.VersionLanguageDefault);
         if (groupByTmdb
             && ((languageRules.Count > 0 && totalBatches > 1)
@@ -1719,6 +1721,29 @@ public partial class StrmSyncService
             _logger.LogInformation(
                 "Listed the movies of all {Count} categories before writing, so language labels see every category a stream sits in",
                 categories.Count);
+        }
+
+        var previousMovieCategoryIds = previousSnapshot?.Movies.Values
+            .Select(movie => movie.CategoryId)
+            .ToHashSet() ?? new HashSet<int>();
+        var unreadMovieCategoryIds = UnreadCategories.Find(
+            categoryItemCounts,
+            failedCategoryIds.Keys,
+            previousMovieCategoryIds);
+        var listedCategoryIds = categories.Select(category => category.CategoryId).ToHashSet();
+        var unlistedMovieCategoryIds = previousMovieCategoryIds
+            .Where(categoryId =>
+                categoryId != 0
+                && selection.ShouldSync(categoryId)
+                && !listedCategoryIds.Contains(categoryId));
+        var selectedEmptyCategoryIds = categoryItemCounts
+            .Where(entry => entry.Value == 0 && selection.ShouldSync(entry.Key));
+        if (categoryFetchFailures > 0
+            || unreadMovieCategoryIds.Count > 0
+            || unlistedMovieCategoryIds.Any()
+            || selectedEmptyCategoryIds.Any())
+        {
+            oneStreamPerVersionLabelActive = false;
         }
 
         var vodInfoCache = new ConcurrentDictionary<int, VodInfoResponse?>();
@@ -1758,8 +1783,8 @@ public partial class StrmSyncService
                 if (vodInfoCache.TryGetValue(movie.Stream.StreamId, out _)
                     || previousSnapshot == null
                     || !previousSnapshot.Movies.TryGetValue(movie.Stream.StreamId, out var previousMovie)
-                    || previousMovie.TmdbId is not int snapshotTmdbId
-                    || previousMovie.TmdbIdSource != ItemIdSource.Provider)
+                    || !SnapshotTmdbIdentityMatches(previousMovie, movie.Stream)
+                    || previousMovie.TmdbId is not int snapshotTmdbId)
                 {
                     continue;
                 }
@@ -5117,8 +5142,21 @@ public partial class StrmSyncService
     }
 
     /// <summary>
+    /// Determines whether a snapshot TMDB identity can be reused for a catalog stream.
+    /// </summary>
+    /// <param name="previousMovie">The previous snapshot entry.</param>
+    /// <param name="stream">The current catalog stream.</param>
+    /// <returns>True only for an unchanged provider-sourced TMDB identity.</returns>
+    internal static bool SnapshotTmdbIdentityMatches(MovieSnapshot previousMovie, StreamInfo stream)
+        => previousMovie.TmdbIdSource == ItemIdSource.Provider
+        && previousMovie.TmdbId.HasValue
+        && string.Equals(
+            previousMovie.Checksum,
+            SnapshotService.CalculateChecksum(stream),
+            StringComparison.Ordinal);
+
+    /// <summary>
     /// Builds the deterministic one-stream-per-version-label key for a grouped Movie.
-    /// The key uses only provider catalog/TMDB data already available to the normal sync.
     /// </summary>
     /// <param name="stream">The provider stream.</param>
     /// <param name="categoryIds">The stream's category membership.</param>
@@ -5675,6 +5713,14 @@ public partial class StrmSyncService
             targetFolders.Add(string.Empty);
         }
 
+        foreach (var mappedFolders in folderMappings.Values)
+        {
+            foreach (var folder in mappedFolders)
+            {
+                targetFolders.Add(folder);
+            }
+        }
+
         var connection = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
         foreach (var targetFolder in targetFolders)
         {
@@ -6095,6 +6141,14 @@ public partial class StrmSyncService
         if (targetFolders.Count == 0)
         {
             targetFolders.Add(string.Empty);
+        }
+
+        foreach (var mappedFolders in folderMappings.Values)
+        {
+            foreach (var folder in mappedFolders)
+            {
+                targetFolders.Add(folder);
+            }
         }
 
         var connection = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
