@@ -210,7 +210,7 @@ jobs:
             export TAG RELEASE_NAME RELEASE_BODY PRERELEASE
             RELEASE_ID=$(api POST "${API}/releases" \
               -H "Content-Type: application/json" \
-              -d "$(python3 -c 'import json,os; print(json.dumps({\"tag_name\":os.environ[\"TAG\"],\"name\":os.environ[\"RELEASE_NAME\"],\"body\":os.environ[\"RELEASE_BODY\"],\"draft\":False,\"prerelease\":os.environ[\"PRERELEASE\"] == \"true\"}))')" \
+              -d "$(python3 -c 'import json,os; print(json.dumps({"tag_name":os.environ["TAG"],"name":os.environ["RELEASE_NAME"],"body":os.environ["RELEASE_BODY"],"draft":False,"prerelease":os.environ["PRERELEASE"] == "true"}))')" \
               | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('id',''))")
           else
             api PATCH "${API}/releases/${RELEASE_ID}" \
