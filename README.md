@@ -114,6 +114,16 @@ Pre-release versions ship to a separate beta channel before being promoted to st
 
 Beta releases will then appear in **Dashboard → Plugins → Catalog** alongside stable versions. Untick the box to opt back out. Beta releases may contain bugs or incomplete features — opting in helps catch regressions before they reach the stable channel.
 
+#### Integration Beta: 2.0.39.1
+
+The integration beta is tagged as `v2.0.39.1-beta.1`. It ships assembly
+version `2.0.39.1` and is marked as a GitHub pre-release. It is intended for
+real-world EPG/Live-TV validation and is not production-proven.
+
+Back up the Jellyfin configuration and plugin data before installing it.
+Real-provider EPG, Live-TV/Catch-up, real UI/JS, and Movie/Series smoke testing
+are still pending. Do not report credentials or provider URLs in issue reports.
+
 ## Configuration
 
 ### Initial Setup

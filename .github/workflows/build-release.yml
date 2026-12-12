@@ -34,13 +34,19 @@ jobs:
           else
             TAG="$GITHUB_REF_NAME"
           fi
-          # bash regex, not grep: grep matches per line, so a value carrying a newline would
-          # pass and then write a second line into GITHUB_OUTPUT, poisoning this step's output.
-          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag '$TAG' is not of the form vX.Y.Z.W"
+          if [[ $TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+)$ ]]; then
+            VER="${BASH_REMATCH[1]}"
+            PRERELEASE=true
+          elif [[ $TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            VER="${BASH_REMATCH[1]}"
+            PRERELEASE=false
+          else
+            echo "::error::Tag '$TAG' is not of the form vX.Y.Z.W or vX.Y.Z.W-beta.N"
             exit 1
           fi
           echo "version=$TAG" >> "$GITHUB_OUTPUT"
+          echo "numeric_version=$VER" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -51,11 +57,12 @@ jobs:
         id: asmver
         env:
           TAG: ${{ steps.tag.outputs.version }}
+          NUMERIC_VERSION: ${{ steps.tag.outputs.numeric_version }}
         run: |
           set -euo pipefail
-          VER="${TAG#v}"
+          VER="$NUMERIC_VERSION"
           if [[ ! $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag '$TAG' is not of the form vX.Y.Z.W, cannot derive an assembly version"
+            echo "::error::Could not derive a numeric assembly version from tag '$TAG'"
             exit 1
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
@@ -157,6 +164,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.version }}
           VERSION: ${{ steps.asmver.outputs.version }}
+          PRERELEASE: ${{ steps.tag.outputs.prerelease }}
         run: |
           set -euo pipefail
           export ASSET="jellyfin-xtream-library_${VERSION}.zip"
@@ -192,10 +200,22 @@ jobs:
 
           if [ -z "$RELEASE_ID" ]; then
             echo "Release $TAG not found. Creating..."
+            if [ "$PRERELEASE" = true ]; then
+              RELEASE_NAME="${TAG} — Integration Beta / Real-World Validation Pending"
+              RELEASE_BODY='Integration Beta / Real-World Validation Pending. Automated C# build/test validation has passed. Real-provider EPG, Live-TV/Catch-up, real Jellyfin UI/JS, and Movie/Series smoke validation remain pending. Back up Jellyfin configuration and plugin data before testing.'
+            else
+              RELEASE_NAME="$TAG"
+              RELEASE_BODY=''
+            fi
+            export TAG RELEASE_NAME RELEASE_BODY PRERELEASE
             RELEASE_ID=$(api POST "${API}/releases" \
               -H "Content-Type: application/json" \
-              -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\",\"draft\":false,\"prerelease\":false}" \
+              -d "$(python3 -c 'import json,os; print(json.dumps({\"tag_name\":os.environ[\"TAG\"],\"name\":os.environ[\"RELEASE_NAME\"],\"body\":os.environ[\"RELEASE_BODY\"],\"draft\":False,\"prerelease\":os.environ[\"PRERELEASE\"] == \"true\"}))')" \
               | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('id',''))")
+          else
+            api PATCH "${API}/releases/${RELEASE_ID}" \
+              -H "Content-Type: application/json" \
+              -d "{\"prerelease\":${PRERELEASE}}" > /dev/null
           fi
 
           [ -n "$RELEASE_ID" ] || { echo "::error::Could not resolve a release id for $TAG"; exit 1; }
