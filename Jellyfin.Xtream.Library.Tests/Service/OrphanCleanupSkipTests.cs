@@ -155,7 +155,8 @@ public class OrphanCleanupSkipTests : IDisposable
     [Fact]
     public async Task TwoProvidersBlocking_SumTheCountsAndReportTheStricterThreshold()
     {
-        SeedDeadMovies(12);
+        SeedDeadMovies(12, Path.Combine(_libraryPath, "provider0"), "http://provider0.test");
+        SeedDeadMovies(12, Path.Combine(_libraryPath, "provider1"), "http://provider1.test");
 
         // Different limits, both tripped. The number a user acts on is the one that blocked the
         // most, so the merged result carries the stricter of the two.
@@ -174,7 +175,8 @@ public class OrphanCleanupSkipTests : IDisposable
         // parseInt(value)/100 and Validate() clamps to [0, 1], so typing 0 lands here. Merging on
         // "threshold is non-zero" would drop it and leave the panel quoting the other provider's
         // 50% as the limit that blocked the run.
-        SeedDeadMovies(12);
+        SeedDeadMovies(12, Path.Combine(_libraryPath, "provider0"), "http://provider0.test");
+        SeedDeadMovies(12, Path.Combine(_libraryPath, "provider1"), "http://provider1.test");
 
         var result = await RunMovieSyncAsync(orphanSafetyThreshold: 0.0, secondProviderThreshold: 0.50)
             .ConfigureAwait(true);
@@ -183,15 +185,19 @@ public class OrphanCleanupSkipTests : IDisposable
         result.OrphanSafetyThresholdApplied.Should().Be(0.0, "0% is a real limit, not an unset value");
     }
 
-    private List<string> SeedDeadMovies(int count)
+    private List<string> SeedDeadMovies(
+        int count,
+        string? libraryPath = null,
+        string providerBaseUrl = "http://provider0.test")
     {
+        libraryPath ??= _libraryPath;
         var created = new List<string>();
         for (int i = 0; i < count; i++)
         {
-            var folder = Path.Combine(_libraryPath, "Movies", $"Dead Movie {i:D2} (2020)");
+            var folder = Path.Combine(libraryPath, "Movies", $"Dead Movie {i:D2} (2020)");
             Directory.CreateDirectory(folder);
             var path = Path.Combine(folder, $"Dead Movie {i:D2} (2020).strm");
-            File.WriteAllText(path, $"http://decommissioned.test/movie/{i}.mp4");
+            File.WriteAllText(path, $"{providerBaseUrl}/movie/u/p/{i}.mp4");
             created.Add(path);
         }
 
@@ -275,7 +281,9 @@ public class OrphanCleanupSkipTests : IDisposable
             BaseUrl = $"http://provider{i}.test",
             Username = "u",
             Password = "p",
-            LibraryPath = _libraryPath,
+            LibraryPath = secondProviderThreshold.HasValue
+                ? Path.Combine(_libraryPath, $"provider{i}")
+                : _libraryPath,
             SyncMovies = syncMovies,
             SyncSeries = syncSeries,
             CleanupOrphans = true,

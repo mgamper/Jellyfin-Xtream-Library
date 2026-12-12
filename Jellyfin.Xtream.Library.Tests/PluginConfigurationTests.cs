@@ -26,6 +26,12 @@ namespace Jellyfin.Xtream.Library.Tests;
 
 public class PluginConfigurationTests
 {
+    [Fact]
+    public void ProviderConfig_OneStreamPerVersionLabel_DefaultsFalse()
+    {
+        new ProviderConfig().OneStreamPerVersionLabel.Should().BeFalse();
+    }
+
     // =====================
     // ProviderConfig validation (per-provider fields)
     // =====================

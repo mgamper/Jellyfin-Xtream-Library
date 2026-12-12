@@ -58,6 +58,12 @@ public class ContentSnapshot
     public bool MovieLanguageLabelsWritten { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether this snapshot was produced with
+    /// one-stream-per-version-label reduction enabled for grouped Movies.
+    /// </summary>
+    public bool MovieOneStreamPerVersionLabel { get; set; }
+
+    /// <summary>
     /// Gets or sets all movies indexed by StreamId.
     /// </summary>
     public Dictionary<int, MovieSnapshot> Movies { get; set; } = new();

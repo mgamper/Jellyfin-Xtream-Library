@@ -691,11 +691,12 @@ public partial class StrmSyncService
         Directory.CreateDirectory(seriesPath);
 
         // Collect existing STRM files for orphan cleanup
+        bool movieInventoryComplete = true;
         if (provider.CleanupOrphans)
         {
             if (provider.SyncMovies)
             {
-                CollectExistingStrmFiles(moviesPath, existingStrmFiles);
+                movieInventoryComplete = CollectExistingStrmFiles(moviesPath, existingStrmFiles, _logger);
             }
 
             if (provider.SyncSeries)
@@ -714,6 +715,8 @@ public partial class StrmSyncService
         // "<name> - <stream id>.strm". Filled by the movie sync, settled once the last category
         // batch is in, and consulted again after orphan cleanup for promotions.
         var movieOwners = CreateOwnerResolver(provider);
+        var providerConnection = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        bool movieRouteIsUnique = IsMovieRouteUnique(Plugin.Instance.Configuration.Providers, provider);
         var roleLedger = new MovieRoleLedger(
             path => movieOwners.OwnerOf(ReadStrmUrl(path)),
             (folder, plainFileName, streamId) => AlternativePath(folder, plainFileName, streamId, movieOwners));
@@ -882,10 +885,37 @@ public partial class StrmSyncService
             // Files the movie sync already removed are not orphans; counted as such, a label change
             // made the whole library look gone. They stay in the count the threshold measures
             // against, which is the library as it was before this run.
+            var unknownMovieOrphans = existingStrmFiles
+                .Where(file => file.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase))
+                .Except(supersededFiles.Keys, StringComparer.OrdinalIgnoreCase)
+                .Except(syncedFiles.Keys, StringComparer.OrdinalIgnoreCase)
+                .Where(file =>
+                    !BelongsToSiblingProvider(file) &&
+                    (!movieRouteIsUnique ||
+                     !MovieFolderIndex.HasProviderRoute(
+                        ReadStrmUrl(file),
+                        providerConnection.BaseUrl,
+                        providerConnection.UserName)))
+                .ToList();
+            if (unknownMovieOrphans.Count > 0)
+            {
+                result.MovieOrphansSkipped += unknownMovieOrphans.Count;
+                _logger.LogWarning(
+                    "Preserving {Count} orphaned Movie STRM file(s) with unknown provider ownership",
+                    unknownMovieOrphans.Count);
+            }
+
             var orphanedFiles = existingStrmFiles
                 .Except(supersededFiles.Keys, StringComparer.OrdinalIgnoreCase)
                 .Except(syncedFiles.Keys, StringComparer.OrdinalIgnoreCase)
-                .Where(f => !BelongsToSiblingProvider(f))
+                .Where(f =>
+                    !BelongsToSiblingProvider(f) &&
+                    (!f.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase) ||
+                     (movieRouteIsUnique &&
+                      MovieFolderIndex.HasProviderRoute(
+                          ReadStrmUrl(f),
+                          providerConnection.BaseUrl,
+                          providerConnection.UserName))))
                 .ToList();
 
             // Protection: Check if deletion would exceed safety threshold (provider glitch protection)
@@ -948,7 +978,8 @@ public partial class StrmSyncService
             bool skipMovieForThreshold = existingMovieCount > 10 && movieDeletionRatio > safetyThreshold;
             bool skipEpisodeForThreshold = existingEpisodeCount > 10 && episodeDeletionRatio > safetyThreshold;
 
-            bool skipMovieCleanup = skipMovieForEmptySelection || skipMovieForThreshold;
+            bool skipMovieForInventory = !movieInventoryComplete;
+            bool skipMovieCleanup = skipMovieForEmptySelection || skipMovieForThreshold || skipMovieForInventory;
             bool skipEpisodeCleanup = skipEpisodeForEmptySelection || skipEpisodeForThreshold;
 
             if (skipMovieCleanup)
@@ -961,7 +992,12 @@ public partial class StrmSyncService
                 result.MovieOrphansSkipped += orphanedMovies;
                 result.MovieOrphansExamined += existingMovieCount;
 
-                if (skipMovieForEmptySelection)
+                if (skipMovieForInventory)
+                {
+                    _logger.LogWarning(
+                        "Skipping movie orphan cleanup because the existing Movie file inventory was incomplete");
+                }
+                else if (skipMovieForEmptySelection)
                 {
                     _logger.LogWarning(
                         "Skipping movie orphan cleanup: the movie category selection resolves to nothing, so all {OrphanCount} existing movie files would be deleted. Fix the folder configuration first.",
@@ -1031,7 +1067,7 @@ public partial class StrmSyncService
 
             var safeOrphans = orphanedFiles
                 .Where(f =>
-                    (relocatedMovies.Contains(f) && !skipMovieForEmptySelection) ||
+                    (relocatedMovies.Contains(f) && !skipMovieForEmptySelection && !skipMovieForInventory) ||
                     (relocatedEpisodes.Contains(f) && !skipEpisodeForEmptySelection) ||
                     (!(skipMovieCleanup && f.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase)) &&
                      !(skipEpisodeCleanup && f.StartsWith(seriesPath, StringComparison.OrdinalIgnoreCase))))
@@ -1306,6 +1342,7 @@ public partial class StrmSyncService
     {
         var connectionInfo = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
         var globalConfig = Plugin.Instance.Configuration;
+        bool movieRouteIsUnique = IsMovieRouteUnique(globalConfig.Providers, provider);
 
         // Stream ids repeat across providers, so on a library path that several providers write
         // to, a file only counts as ours when its URL also points at our server.
@@ -1509,6 +1546,7 @@ public partial class StrmSyncService
 
         // Pre-scan existing movie folders for faster skip detection
         var existingMovieFolders = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        var streamFolders = new Dictionary<string, Dictionary<int, List<string>>>(StringComparer.OrdinalIgnoreCase);
         if (Directory.Exists(moviesPath))
         {
             _logger.LogInformation("Pre-scanning existing movie folders...");
@@ -1516,8 +1554,15 @@ public partial class StrmSyncService
 
             // Scan root movie folder
             var rootFolders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var folder in Directory.GetDirectories(moviesPath))
+            foreach (var folder in MovieFolderIndex.ContainsReparsePoint(moviesPath, moviesPath)
+                ? Array.Empty<string>()
+                : Directory.GetDirectories(moviesPath))
             {
+                if (MovieFolderIndex.ContainsReparsePoint(moviesPath, folder))
+                {
+                    continue;
+                }
+
                 var folderName = Path.GetFileName(folder);
                 // Extract base name (without the [tmdbid-X] tag, if present)
                 var baseKey = FolderIdentity.StripIdTag(folderName);
@@ -1535,9 +1580,19 @@ public partial class StrmSyncService
                     var subPath = Path.Combine(moviesPath, subfolder);
                     if (Directory.Exists(subPath))
                     {
+                        if (MovieFolderIndex.ContainsReparsePoint(moviesPath, subPath))
+                        {
+                            continue;
+                        }
+
                         var subFolders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         foreach (var folder in Directory.GetDirectories(subPath))
                         {
+                            if (MovieFolderIndex.ContainsReparsePoint(moviesPath, folder))
+                            {
+                                continue;
+                            }
+
                             var folderName = Path.GetFileName(folder);
                             var baseKey = FolderIdentity.StripIdTag(folderName);
                             subFolders.TryAdd(baseKey, folderName);
@@ -1550,6 +1605,24 @@ public partial class StrmSyncService
 
             var totalFolders = existingMovieFolders.Values.Sum(d => d.Count);
             _logger.LogInformation("Found {Count} existing movie folders", totalFolders);
+
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var targetFolder in existingMovieFolders.Keys)
+            {
+                string basePath = string.IsNullOrEmpty(targetFolder)
+                    ? moviesPath
+                    : Path.Combine(moviesPath, targetFolder);
+                streamFolders[targetFolder] = MovieFolderIndex.Build(
+                    basePath,
+                    owners,
+                    provider.BaseUrl,
+                    connectionInfo.UserName,
+                    movieRouteIsUnique);
+            }
+
+            _logger.LogInformation(
+                "Indexed provider-owned movie stream placements in {Ms} ms",
+                stopwatch.ElapsedMilliseconds);
         }
 
         // Build the per-provider VOD exclusion set once; read-only inside the parallel fetch.
@@ -1617,7 +1690,12 @@ public partial class StrmSyncService
         // mapped folders (firestaerter3 on #201).
         var prefetchedBatches = new Dictionary<int, ConcurrentBag<(StreamInfo Stream, int CategoryId)>>();
         Dictionary<int, HashSet<int>>? allCategoryIdsByStream = null;
-        if (groupByTmdb && languageRules.Count > 0 && totalBatches > 1)
+        bool oneStreamPerVersionLabelActive =
+            provider.OneStreamPerVersionLabel
+            && VersionLanguageLabeler.LabelsApply(groupByTmdb, languageRules, provider.VersionLanguageDefault);
+        if (groupByTmdb
+            && ((languageRules.Count > 0 && totalBatches > 1)
+                || oneStreamPerVersionLabelActive))
         {
             allCategoryIdsByStream = new Dictionary<int, HashSet<int>>();
             for (int batchIndex = 0; batchIndex < totalBatches; batchIndex++)
@@ -1641,6 +1719,208 @@ public partial class StrmSyncService
             _logger.LogInformation(
                 "Listed the movies of all {Count} categories before writing, so language labels see every category a stream sits in",
                 categories.Count);
+        }
+
+        var vodInfoCache = new ConcurrentDictionary<int, VodInfoResponse?>();
+        var oneStreamWinners = new Dictionary<string, int>(StringComparer.Ordinal);
+        var oneStreamLosers = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
+
+        if (oneStreamPerVersionLabelActive)
+        {
+            var uniqueMovies = prefetchedBatches.Count > 0
+                ? prefetchedBatches.Values
+                    .SelectMany(batch => batch)
+                    .GroupBy(entry => entry.Stream.StreamId)
+                    .Select(group =>
+                    {
+                        var first = group.First();
+                        var categoryIds = group.Select(entry => entry.CategoryId).ToHashSet();
+                        return (Stream: first.Stream, CategoryIds: categoryIds);
+                    })
+                    .Where(movie => CatalogRuleFilter.ShouldIncludeMovie(
+                        movie.Stream.Name,
+                        movie.CategoryIds.Select(categoryId =>
+                            categoryNameById.TryGetValue(categoryId, out var categoryName)
+                                ? categoryName
+                                : string.Empty),
+                        provider))
+                    .ToArray()
+                : Array.Empty<(StreamInfo Stream, HashSet<int> CategoryIds)>();
+            var changedMovies = uniqueMovies
+                .Where(movie =>
+                    previousSnapshot == null
+                    || !previousSnapshot.Movies.TryGetValue(movie.Stream.StreamId, out var previous)
+                    || previous.Checksum != SnapshotService.CalculateChecksum(movie.Stream))
+                .ToArray();
+
+            foreach (var movie in uniqueMovies)
+            {
+                if (vodInfoCache.TryGetValue(movie.Stream.StreamId, out _)
+                    || previousSnapshot == null
+                    || !previousSnapshot.Movies.TryGetValue(movie.Stream.StreamId, out var previousMovie)
+                    || previousMovie.TmdbId is not int snapshotTmdbId
+                    || previousMovie.TmdbIdSource != ItemIdSource.Provider)
+                {
+                    continue;
+                }
+
+                vodInfoCache[movie.Stream.StreamId] = new VodInfoResponse
+                {
+                    Info = new VodInfoDetails { TmdbId = snapshotTmdbId.ToString(CultureInfo.InvariantCulture) },
+                };
+            }
+
+            if (changedMovies.Length > 0 && needProviderTmdbId)
+            {
+                int preFetched = 0;
+                await Parallel.ForEachAsync(
+                    changedMovies,
+                    new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = parallelism,
+                        CancellationToken = cancellationToken,
+                    },
+                    async (movie, ct) =>
+                    {
+                        var stream = movie.Stream;
+                        try
+                        {
+                            string name = SanitizeFileName(stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
+                            int? year = ExtractYear(stream.Name);
+                            string baseName = year.HasValue ? $"{name} ({year})" : name;
+                            if (tmdbOverrides.ContainsKey(baseName)
+                                || vodInfoCache.TryGetValue(stream.StreamId, out _))
+                            {
+                                return;
+                            }
+
+                            vodInfoCache[stream.StreamId] =
+                                await GetMovieAdvancedInfoAsync(
+                                    provider,
+                                    connectionInfo,
+                                    enableDispatcharrMode,
+                                    stream.StreamId,
+                                    ct).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogDebug(ex, "Failed to pre-fetch VOD info for one-stream-per-label selection of movie {StreamId}", stream.StreamId);
+                        }
+                        finally
+                        {
+                            Interlocked.Increment(ref preFetched);
+                        }
+                    }).ConfigureAwait(false);
+
+                _logger.LogInformation(
+                    "Pre-fetched {Cached}/{Total} movie VOD infos for deterministic version-label reduction",
+                    vodInfoCache.Count,
+                    changedMovies.Length);
+            }
+
+            foreach (var movie in uniqueMovies)
+            {
+                var stream = movie.Stream;
+                cancellationToken.ThrowIfCancellationRequested();
+                string name = SanitizeFileName(stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
+                int? year = ExtractYear(stream.Name);
+                string baseName = year.HasValue ? $"{name} ({year})" : name;
+                int tmdbId;
+                if (tmdbOverrides.TryGetValue(baseName, out int pinnedId))
+                {
+                    tmdbId = pinnedId;
+                }
+                else if (!vodInfoCache.TryGetValue(stream.StreamId, out var info)
+                    || string.IsNullOrEmpty(info?.Info?.TmdbId)
+                    || !int.TryParse(info.Info.TmdbId, out tmdbId)
+                    || !IsUsableMetadataId(tmdbId))
+                {
+                    continue;
+                }
+
+                HashSet<int>? streamCategories = null;
+                allCategoryIdsByStream?.TryGetValue(stream.StreamId, out streamCategories);
+                IEnumerable<int> categoryIds = streamCategories ?? Enumerable.Empty<int>();
+                string? languageLabel = VersionLanguageLabeler.Resolve(
+                    categoryIds
+                        .Select(id => categoryNameById.GetValueOrDefault(id, string.Empty)),
+                    stream.Name,
+                    languageRules,
+                    provider.VersionLanguageDefault,
+                    OnLanguageRuleTimeout);
+                string? versionLabel = ExtractVersionLabel(stream.Name, languageLabel);
+                string normalizedLabel = string.IsNullOrWhiteSpace(versionLabel)
+                    ? "<unlabeled>"
+                    : versionLabel.Trim().ToUpperInvariant();
+                string key = $"{tmdbId}\n{normalizedLabel}";
+
+                if (!oneStreamWinners.TryGetValue(key, out int currentWinner)
+                    || stream.StreamId < currentWinner)
+                {
+                    oneStreamWinners[key] = stream.StreamId;
+                }
+            }
+
+            foreach (var (key, winner) in oneStreamWinners)
+            {
+                foreach (var movie in uniqueMovies)
+                {
+                    var stream = movie.Stream;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string name = SanitizeFileName(stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
+                    int? year = ExtractYear(stream.Name);
+                    string baseName = year.HasValue ? $"{name} ({year})" : name;
+                    int tmdbId;
+                    if (tmdbOverrides.TryGetValue(baseName, out int pinnedId))
+                    {
+                        tmdbId = pinnedId;
+                    }
+                    else if (!vodInfoCache.TryGetValue(stream.StreamId, out var info)
+                        || string.IsNullOrEmpty(info?.Info?.TmdbId)
+                        || !int.TryParse(info.Info.TmdbId, out tmdbId)
+                        || !IsUsableMetadataId(tmdbId))
+                    {
+                        continue;
+                    }
+
+                    HashSet<int>? streamCategories = null;
+                    allCategoryIdsByStream?.TryGetValue(stream.StreamId, out streamCategories);
+                    IEnumerable<int> categoryIds = streamCategories ?? Enumerable.Empty<int>();
+                    string? languageLabel = VersionLanguageLabeler.Resolve(
+                        categoryIds
+                            .Select(id => categoryNameById.GetValueOrDefault(id, string.Empty)),
+                        stream.Name,
+                        languageRules,
+                        provider.VersionLanguageDefault,
+                        OnLanguageRuleTimeout);
+                    string? versionLabel = ExtractVersionLabel(stream.Name, languageLabel);
+                    string normalizedLabel = string.IsNullOrWhiteSpace(versionLabel)
+                        ? "<unlabeled>"
+                        : versionLabel.Trim().ToUpperInvariant();
+                    if (!string.Equals($"{tmdbId}\n{normalizedLabel}", key, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (stream.StreamId != winner)
+                    {
+                        if (!oneStreamLosers.TryGetValue(key, out var losers))
+                        {
+                            losers = new HashSet<int>();
+                            oneStreamLosers[key] = losers;
+                        }
+
+                        losers.Add(stream.StreamId);
+                    }
+                }
+            }
+
+            if (oneStreamWinners.Count > 0)
+            {
+                _logger.LogInformation(
+                    "One stream per version label active: retaining {Count} deterministic grouped Movie stream(s)",
+                    oneStreamWinners.Count);
+            }
         }
 
         // Process categories in batches to reduce memory usage
@@ -1716,6 +1996,35 @@ public partial class StrmSyncService
                 allCollectedMovies.Add(stream);
             }
 
+            if (oneStreamPerVersionLabelActive)
+            {
+                batchMovies = batchMovies
+                    .Where(movie =>
+                    {
+                        IEnumerable<int> categoryIds =
+                            allCategoryIdsByStream?.GetValueOrDefault(movie.Stream.StreamId)
+                            ?? movie.CategoryIds;
+                        if (!TryGetOneStreamVersionKey(
+                                movie.Stream,
+                                categoryIds,
+                                categoryNameById,
+                                tmdbOverrides,
+                                vodInfoCache,
+                                provider.CustomTitleRemoveTerms,
+                                languageRules,
+                                provider.VersionLanguageDefault,
+                                OnLanguageRuleTimeout,
+                                out string key)
+                            || !oneStreamWinners.TryGetValue(key, out int winner))
+                        {
+                            return true;
+                        }
+
+                        return movie.Stream.StreamId == winner;
+                    })
+                    .ToList();
+            }
+
             // Incremental sync: filter to only new/modified movies
             if (previousSnapshot != null)
             {
@@ -1739,6 +2048,44 @@ public partial class StrmSyncService
                 foreach (var m in unchangedMovies)
                 {
                     KeepExistingMovieFiles(m.Stream.Name, m.Stream.StreamId, m.CategoryIds, provider, moviesPath, folderMappings, existingMovieFolders, groupingHint, syncedFiles, roleLedger, owners);
+                    if (oneStreamPerVersionLabelActive
+                        && TryGetOneStreamVersionKey(
+                            m.Stream,
+                            allCategoryIdsByStream?.GetValueOrDefault(m.Stream.StreamId) ?? m.CategoryIds,
+                            categoryNameById,
+                            tmdbOverrides,
+                            vodInfoCache,
+                            provider.CustomTitleRemoveTerms,
+                            languageRules,
+                            provider.VersionLanguageDefault,
+                            OnLanguageRuleTimeout,
+                            out string unchangedKey)
+                        && oneStreamWinners.TryGetValue(unchangedKey, out int unchangedWinner)
+                        && m.Stream.StreamId != unchangedWinner
+                        && WinnerMovieFileExists(
+                            moviesPath,
+                            m.CategoryIds,
+                            provider,
+                            folderMappings,
+                            existingMovieFolders,
+                            groupingHint,
+                            unchangedWinner,
+                            owners))
+                    {
+                        RemoveSuppressedMovieFiles(
+                            moviesPath,
+                            m.Stream.Name,
+                            unchangedWinner,
+                            m.CategoryIds,
+                            provider,
+                            folderMappings,
+                            existingMovieFolders,
+                            groupingHint,
+                            new HashSet<int> { m.Stream.StreamId },
+                            owners,
+                            supersededFiles,
+                            IsMovieRouteUnique(Plugin.Instance.Configuration.Providers, provider));
+                    }
                 }
 
                 var skipped = unchangedMovies.Count;
@@ -1751,11 +2098,15 @@ public partial class StrmSyncService
 
             // Pre-fetch VOD info for new movies that need metadata lookup
             // This bulk phase is much faster than per-movie fetching during processing
-            var vodInfoCache = new ConcurrentDictionary<int, VodInfoResponse?>();
             if (needProviderTmdbId)
             {
                 var moviesToPreFetch = batchMovies.Where(m =>
                 {
+                    if (vodInfoCache.TryGetValue(m.Stream.StreamId, out _))
+                    {
+                        return false;
+                    }
+
                     string movieName = SanitizeFileName(m.Stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
                     int? year = ExtractYear(m.Stream.Name);
                     string baseName = year.HasValue ? $"{movieName} ({year})" : movieName;
@@ -1970,8 +2321,65 @@ public partial class StrmSyncService
                     // Quick check: does a folder for this movie already exist? If so, skip API calls
                     // Uses pre-scanned cache for O(1) lookup instead of filesystem scan
                     string? existingFolderName = null;
+                    MovieSnapshot? recordedPlacement = groupingHint != null &&
+                        groupingHint.Movies.TryGetValue(stream.StreamId, out var recordedMovie) &&
+                        string.Equals(recordedMovie.Name, stream.Name, StringComparison.Ordinal)
+                            ? recordedMovie
+                            : null;
+                    bool ambiguousPlacement = false;
+                    if (recordedPlacement != null &&
+                        streamFolders.Count > 0)
+                    {
+                        foreach (var targetFolder in targetFolders)
+                        {
+                            if (!streamFolders.TryGetValue(targetFolder, out var folderIndex) ||
+                                !folderIndex.TryGetValue(stream.StreamId, out var foldersOnDisk))
+                            {
+                                continue;
+                            }
+
+                            if (!MovieFolderIndex.TryPick(
+                                foldersOnDisk,
+                                recordedPlacement.FolderName,
+                                out existingFolderName))
+                            {
+                                ambiguousPlacement = true;
+                            }
+
+                            break;
+                        }
+                    }
+
+                    if (ambiguousPlacement)
+                    {
+                        throw new IOException(
+                            "Movie stream has provider-owned files in multiple folders without a matching recorded placement.");
+                    }
+
+                    if (existingFolderName == null &&
+                        recordedPlacement is { FolderName.Length: > 0 })
+                    {
+                        bool recordedFolderStillExists = targetFolders.Any(targetFolder =>
+                        {
+                            string movieBasePath = string.IsNullOrEmpty(targetFolder)
+                                ? moviesPath
+                                : Path.Combine(moviesPath, targetFolder);
+                            return Directory.Exists(Path.Combine(movieBasePath, recordedPlacement.FolderName));
+                        });
+                        if (recordedFolderStillExists)
+                        {
+                            throw new IOException(
+                                "The recorded Movie folder contains no verifiable file for this provider stream.");
+                        }
+                    }
+
                     foreach (var targetFolder in targetFolders)
                     {
+                        if (existingFolderName != null)
+                        {
+                            break;
+                        }
+
                         if (existingMovieFolders.TryGetValue(targetFolder, out var folderCache) &&
                             folderCache.TryGetValue(baseName, out var cachedFolder))
                         {
@@ -2292,6 +2700,11 @@ public partial class StrmSyncService
                         foreach (var (streamUrl, strmFileName) in strmEntries)
                         {
                         string strmPath = Path.Combine(movieFolder, strmFileName);
+                        if (MovieFolderIndex.ContainsReparsePoint(moviesPath, movieFolder) ||
+                            MovieFolderIndex.ContainsReparsePoint(moviesPath, strmPath))
+                        {
+                            throw new IOException("Movie output path contains a reparse point.");
+                        }
 
                         // TryAdd fails when another stream in this run already wrote this exact
                         // path. The name is built from the folder name and the version label only,
@@ -2362,6 +2775,21 @@ public partial class StrmSyncService
                                 continue;
                             }
 
+                            if (!MovieFolderIndex.HasProviderRoute(
+                                ReadStrmUrl(strmPath),
+                                connectionInfo.BaseUrl,
+                                connectionInfo.UserName))
+                            {
+                                throw new IOException(
+                                    "Existing Movie STRM ownership cannot be verified for this provider; the file was preserved.");
+                            }
+
+                            if (!movieRouteIsUnique)
+                            {
+                                throw new IOException(
+                                    "Existing Movie STRM ownership is ambiguous between providers; the file was preserved.");
+                            }
+
                             // Stream URL changed, update the STRM file
                             await File.WriteAllTextAsync(strmPath, streamUrl, ct).ConfigureAwait(false);
                             ownFilesNow.Add(strmPath);
@@ -2401,6 +2829,33 @@ public partial class StrmSyncService
                         _logger.LogDebug("Created movie STRM: {StrmPath}", strmPath);
                         } // end strmEntries foreach
 
+                        if (oneStreamPerVersionLabelActive
+                            && ownFilesNow.Count > 0
+                            && TryGetOneStreamVersionKey(
+                                stream,
+                                allCategoryIdsByStream?.GetValueOrDefault(stream.StreamId) ?? categoryIds,
+                                categoryNameById,
+                                tmdbOverrides,
+                                vodInfoCache,
+                                provider.CustomTitleRemoveTerms,
+                                languageRules,
+                                provider.VersionLanguageDefault,
+                                OnLanguageRuleTimeout,
+                                out string currentKey)
+                            && oneStreamLosers.TryGetValue(currentKey, out var loserIds))
+                        {
+                            RemoveSuppressedMovieFilesInFolder(
+                                moviesPath,
+                                movieFolder,
+                                stream.StreamId,
+                                loserIds,
+                                owners,
+                                supersededFiles,
+                                connectionInfo.BaseUrl,
+                                connectionInfo.UserName,
+                                movieRouteIsUnique);
+                        }
+
                         // A label change renames the stream's file: labels turned on or off, or a
                         // rule changed. The file it wrote before is removed here, once the current one
                         // holds the URL: orphan cleanup may be off or held back by its threshold, and
@@ -2408,7 +2863,17 @@ public partial class StrmSyncService
                         // stay (CodeRabbit). Only while labels may have renamed it (see removeSupersededFiles).
                         if (removeSupersededFiles && ownFilesNow.Count > 0)
                         {
-                            RemoveSupersededStrm(movieFolder, stream.StreamId, ownFilesNow, claimedPaths, owners, supersededFiles);
+                            RemoveSupersededStrm(
+                                moviesPath,
+                                movieFolder,
+                                stream.StreamId,
+                                ownFilesNow,
+                                claimedPaths,
+                                owners,
+                                supersededFiles,
+                                connectionInfo.BaseUrl,
+                                connectionInfo.UserName,
+                                movieRouteIsUnique);
                         }
 
                         // Write NFO with provider ID and/or media info (only for first target folder)
@@ -2454,6 +2919,10 @@ public partial class StrmSyncService
                             }
 
                             var nfoPath = Path.Combine(movieFolder, $"{folderName}.nfo");
+                            if (MovieFolderIndex.ContainsReparsePoint(moviesPath, nfoPath))
+                            {
+                                throw new IOException("Movie NFO output path contains a reparse point.");
+                            }
 
                             // Every version of a title (V1/V2/V3) resolves to the same folder and so to
                             // this same NFO path, and they are processed concurrently. Two guards, both
@@ -2532,6 +3001,11 @@ public partial class StrmSyncService
                         {
                             var posterExt = GetImageExtension(stream.StreamIcon);
                             var posterPath = Path.Combine(movieFolder, $"poster{posterExt}");
+                            if (MovieFolderIndex.ContainsReparsePoint(moviesPath, posterPath))
+                            {
+                                throw new IOException("Movie artwork output path contains a reparse point.");
+                            }
+
                             await DownloadImageAsync(stream.StreamIcon, posterPath, ct).ConfigureAwait(false);
                             firstPosterPath = posterPath;
                         }
@@ -2541,6 +3015,11 @@ public partial class StrmSyncService
                         {
                             var posterExt = Path.GetExtension(firstPosterPath);
                             var posterPath = Path.Combine(movieFolder, $"poster{posterExt}");
+                            if (MovieFolderIndex.ContainsReparsePoint(moviesPath, posterPath))
+                            {
+                                throw new IOException("Movie artwork output path contains a reparse point.");
+                            }
+
                             try
                             {
                                 File.Copy(firstPosterPath, posterPath, overwrite: false);
@@ -4638,6 +5117,65 @@ public partial class StrmSyncService
     }
 
     /// <summary>
+    /// Builds the deterministic one-stream-per-version-label key for a grouped Movie.
+    /// The key uses only provider catalog/TMDB data already available to the normal sync.
+    /// </summary>
+    /// <param name="stream">The provider stream.</param>
+    /// <param name="categoryIds">The stream's category membership.</param>
+    /// <param name="categoryNameById">Provider category names.</param>
+    /// <param name="tmdbOverrides">Manual TMDB folder overrides.</param>
+    /// <param name="vodInfoCache">Catalog detail cache used for provider TMDB ids.</param>
+    /// <param name="customRemoveTerms">Provider title removal terms.</param>
+    /// <param name="languageRules">Version language rules.</param>
+    /// <param name="versionLanguageDefault">Default version language label.</param>
+    /// <param name="onLanguageRuleTimeout">Timeout logging callback.</param>
+    /// <param name="key">The normalized grouping key.</param>
+    /// <returns>True when provider TMDB ownership and a label key can be established.</returns>
+    internal static bool TryGetOneStreamVersionKey(
+        StreamInfo stream,
+        IEnumerable<int> categoryIds,
+        Dictionary<int, string> categoryNameById,
+        Dictionary<string, int> tmdbOverrides,
+        ConcurrentDictionary<int, VodInfoResponse?> vodInfoCache,
+        string? customRemoveTerms,
+        IReadOnlyList<(Regex Pattern, string Label)> languageRules,
+        string? versionLanguageDefault,
+        Action<Regex> onLanguageRuleTimeout,
+        out string key)
+    {
+        key = string.Empty;
+        string name = SanitizeFileName(stream.Name, customRemoveTerms, isMovie: true);
+        int? year = ExtractYear(stream.Name);
+        string baseName = year.HasValue ? $"{name} ({year})" : name;
+
+        int tmdbId;
+        if (tmdbOverrides.TryGetValue(baseName, out int pinnedId))
+        {
+            tmdbId = pinnedId;
+        }
+        else if (!vodInfoCache.TryGetValue(stream.StreamId, out var info)
+            || string.IsNullOrEmpty(info?.Info?.TmdbId)
+            || !int.TryParse(info.Info.TmdbId, out tmdbId)
+            || !IsUsableMetadataId(tmdbId))
+        {
+            return false;
+        }
+
+        string? languageLabel = VersionLanguageLabeler.Resolve(
+            categoryIds.Select(id => categoryNameById.GetValueOrDefault(id, string.Empty)),
+            stream.Name,
+            languageRules,
+            versionLanguageDefault,
+            onLanguageRuleTimeout);
+        string? versionLabel = ExtractVersionLabel(stream.Name, languageLabel);
+        string normalizedLabel = string.IsNullOrWhiteSpace(versionLabel)
+            ? "<unlabeled>"
+            : versionLabel.Trim().ToUpperInvariant();
+        key = $"{tmdbId}\n{normalizedLabel}";
+        return true;
+    }
+
+    /// <summary>
     /// Takes 3D and side-by-side tags out of a title (GitHub #186). "3D" counts only at the start or
     /// in brackets, because at the end it is usually part of the title ("Jackass 3D", "Step Up 3D");
     /// SBS and HSBS count anywhere, since no title uses them as a word. A title that is nothing but
@@ -5105,6 +5643,96 @@ public partial class StrmSyncService
         return new ItemIdentity(folderName, null, null, ItemIdSource.None);
     }
 
+    private static bool WinnerMovieFileExists(
+        string moviesPath,
+        IEnumerable<int> categoryIds,
+        ProviderConfig provider,
+        Dictionary<int, List<string>> folderMappings,
+        Dictionary<string, Dictionary<string, string>> existingMovieFolders,
+        ContentSnapshot? groupingHint,
+        int winnerStreamId,
+        StrmOwnerResolver owners)
+    {
+        if (!IsMovieRouteUnique(Plugin.Instance.Configuration.Providers, provider))
+        {
+            return false;
+        }
+
+        var targetFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var categoryId in categoryIds)
+        {
+            if (folderMappings.TryGetValue(categoryId, out var mappedFolders))
+            {
+                foreach (var folder in mappedFolders)
+                {
+                    targetFolders.Add(folder);
+                }
+            }
+        }
+
+        if (targetFolders.Count == 0)
+        {
+            targetFolders.Add(string.Empty);
+        }
+
+        var connection = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        foreach (var targetFolder in targetFolders)
+        {
+            string movieBasePath = string.IsNullOrEmpty(targetFolder)
+                ? moviesPath
+                : Path.Combine(moviesPath, targetFolder);
+
+            IEnumerable<string> folderNames =
+                groupingHint != null
+                && groupingHint.Movies.TryGetValue(winnerStreamId, out var recordedMovie)
+                && !string.IsNullOrEmpty(recordedMovie.FolderName)
+                    ? [recordedMovie.FolderName]
+                    : Enumerable.Empty<string>();
+
+            foreach (var folderName in folderNames)
+            {
+                string folder = Path.Combine(movieBasePath, folderName);
+                if (FolderHasOwnedWinner(folder, moviesPath, winnerStreamId, owners, connection))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool FolderHasOwnedWinner(
+        string folder,
+        string moviesRoot,
+        int winnerStreamId,
+        StrmOwnerResolver owners,
+        ConnectionInfo connection)
+    {
+        if (!Directory.Exists(folder)
+            || MovieFolderIndex.ContainsReparsePoint(moviesRoot, folder))
+        {
+            return false;
+        }
+
+        foreach (var path in Directory.GetFiles(folder, "*.strm"))
+        {
+            if (MovieFolderIndex.ContainsReparsePoint(moviesRoot, path))
+            {
+                continue;
+            }
+
+            string? url = ReadStrmUrl(path);
+            if (MovieFolderIndex.HasProviderRoute(url, connection.BaseUrl, connection.UserName)
+                && owners.OwnerOf(url) == winnerStreamId)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Marks the STRM files a movie already has on disk as still wanted, for a movie this run
     /// does not write: unchanged in an incremental sync, or listed in a category the provider did
@@ -5203,7 +5831,8 @@ public partial class StrmSyncService
     /// </summary>
     private static bool UsesSnapshot(ProviderConfig provider)
         => provider.EnableIncrementalSync || provider.GroupMoviesByTmdbId || provider.CleanupOrphans
-            || !string.IsNullOrWhiteSpace(provider.VersionLanguageRules) || !string.IsNullOrWhiteSpace(provider.VersionLanguageDefault);
+            || !string.IsNullOrWhiteSpace(provider.VersionLanguageRules) || !string.IsNullOrWhiteSpace(provider.VersionLanguageDefault)
+            || provider.OneStreamPerVersionLabel;
 
     /// <summary>
     /// Decides which categories are unread this run, and for those still within the limit keeps
@@ -5381,6 +6010,132 @@ public partial class StrmSyncService
         }
     }
 
+    private void RemoveSuppressedMovieFilesInFolder(
+        string moviesRoot,
+        string movieFolder,
+        int winnerStreamId,
+        IReadOnlySet<int> loserIds,
+        StrmOwnerResolver owners,
+        ConcurrentDictionary<string, byte> removed,
+        string providerBaseUrl,
+        string providerUsername,
+        bool providerRouteIsUnique)
+    {
+        if (!providerRouteIsUnique
+            || !Directory.Exists(movieFolder)
+            || MovieFolderIndex.ContainsReparsePoint(moviesRoot, movieFolder))
+        {
+            return;
+        }
+
+        foreach (var path in Directory.GetFiles(movieFolder, "*.strm"))
+        {
+            if (MovieFolderIndex.ContainsReparsePoint(moviesRoot, path)
+                || !MovieFolderIndex.HasProviderRoute(ReadStrmUrl(path), providerBaseUrl, providerUsername))
+            {
+                continue;
+            }
+
+            int? owner = owners.OwnerOf(ReadStrmUrl(path));
+            if (owner is not int loserId
+                || loserId == winnerStreamId
+                || !loserIds.Contains(loserId))
+            {
+                continue;
+            }
+
+            try
+            {
+                File.Delete(path);
+                removed.TryAdd(path, 0);
+                _logger.LogInformation(
+                    "Removed {Path}: stream {StreamId} lost its deterministic version-label winner selection",
+                    path,
+                    loserId);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Could not remove duplicate-label Movie STRM {Path}; it is kept until it can be safely removed",
+                    path);
+            }
+        }
+    }
+
+    private void RemoveSuppressedMovieFiles(
+        string moviesRoot,
+        string title,
+        int winnerStreamId,
+        IEnumerable<int> categoryIds,
+        ProviderConfig provider,
+        Dictionary<int, List<string>> folderMappings,
+        Dictionary<string, Dictionary<string, string>> existingMovieFolders,
+        ContentSnapshot? groupingHint,
+        IReadOnlySet<int> loserIds,
+        StrmOwnerResolver owners,
+        ConcurrentDictionary<string, byte> removed,
+        bool providerRouteIsUnique)
+    {
+        string movieName = SanitizeFileName(title, provider.CustomTitleRemoveTerms, isMovie: true);
+        int? year = ExtractYear(title);
+        string baseName = year.HasValue ? $"{movieName} ({year})" : movieName;
+        var targetFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var categoryId in categoryIds)
+        {
+            if (folderMappings.TryGetValue(categoryId, out var mappedFolders))
+            {
+                foreach (var folder in mappedFolders)
+                {
+                    targetFolders.Add(folder);
+                }
+            }
+        }
+
+        if (targetFolders.Count == 0)
+        {
+            targetFolders.Add(string.Empty);
+        }
+
+        var connection = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        foreach (var targetFolder in targetFolders)
+        {
+            string movieBasePath = string.IsNullOrEmpty(targetFolder)
+                ? moviesRoot
+                : Path.Combine(moviesRoot, targetFolder);
+            if (existingMovieFolders.TryGetValue(targetFolder, out var folderCache)
+                && folderCache.TryGetValue(baseName, out var existingFolderName))
+            {
+                RemoveSuppressedMovieFilesInFolder(
+                    moviesRoot,
+                    Path.Combine(movieBasePath, existingFolderName),
+                    winnerStreamId,
+                    loserIds,
+                    owners,
+                    removed,
+                    connection.BaseUrl,
+                    connection.UserName,
+                    providerRouteIsUnique);
+            }
+
+            if (groupingHint != null
+                && groupingHint.Movies.TryGetValue(winnerStreamId, out var recordedMovie)
+                && !string.IsNullOrEmpty(recordedMovie.FolderName))
+            {
+                RemoveSuppressedMovieFilesInFolder(
+                    moviesRoot,
+                    Path.Combine(movieBasePath, recordedMovie.FolderName),
+                    winnerStreamId,
+                    loserIds,
+                    owners,
+                    removed,
+                    connection.BaseUrl,
+                    connection.UserName,
+                    providerRouteIsUnique);
+            }
+        }
+    }
+
     /// <summary>
     /// Removes the other files a stream holds in a folder once its current ones are written: the
     /// plain name after labels were turned on, the old label after a rule change, the labelled
@@ -5388,21 +6143,31 @@ public partial class StrmSyncService
     /// removed when its URL names this stream of this provider, so a Dispatcharr file or another
     /// stream's file is left to orphan cleanup.
     /// </summary>
+    /// <param name="moviesRoot">The Movies root used to reject reparse-point paths.</param>
     /// <param name="movieFolder">The movie's folder.</param>
     /// <param name="streamId">The stream whose superseded files go.</param>
     /// <param name="keep">The stream's files written or confirmed this run.</param>
     /// <param name="claimedPaths">Paths any stream claimed this run; those are never removed.</param>
     /// <param name="owners">Tells whose stream a file's URL names.</param>
     /// <param name="removed">Receives each path that was removed.</param>
+    /// <param name="providerBaseUrl">The configured provider base URL.</param>
+    /// <param name="providerUsername">The configured provider username.</param>
+    /// <param name="providerRouteIsUnique">Whether the provider route identifies only this provider.</param>
     private void RemoveSupersededStrm(
+        string moviesRoot,
         string movieFolder,
         int streamId,
         List<string> keep,
         ConcurrentDictionary<string, byte> claimedPaths,
         StrmOwnerResolver owners,
-        ConcurrentDictionary<string, byte> removed)
+        ConcurrentDictionary<string, byte> removed,
+        string providerBaseUrl,
+        string providerUsername,
+        bool providerRouteIsUnique)
     {
-        if (!Directory.Exists(movieFolder))
+        if (!providerRouteIsUnique ||
+            !Directory.Exists(movieFolder) ||
+            MovieFolderIndex.ContainsReparsePoint(moviesRoot, movieFolder))
         {
             return;
         }
@@ -5411,6 +6176,8 @@ public partial class StrmSyncService
         {
             if (keep.Contains(path, StringComparer.OrdinalIgnoreCase)
                 || claimedPaths.ContainsKey(path)
+                || MovieFolderIndex.ContainsReparsePoint(moviesRoot, path)
+                || !MovieFolderIndex.HasProviderRoute(ReadStrmUrl(path), providerBaseUrl, providerUsername)
                 || owners.OwnerOf(ReadStrmUrl(path)) != streamId)
             {
                 continue;
@@ -5642,6 +6409,20 @@ public partial class StrmSyncService
         return path.Length == 0
             ? new List<ProviderConfig>()
             : providers.Where(p => string.Equals(p.EffectiveLibraryPath, path, StringComparison.OrdinalIgnoreCase)).ToList();
+    }
+
+    private static bool IsMovieRouteUnique(IEnumerable<ProviderConfig> providers, ProviderConfig provider)
+    {
+        var connection = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        string route = $"{connection.BaseUrl.TrimEnd('/')}/movie/{connection.UserName}/";
+        return SharingProviders(providers, provider).Count(candidate =>
+        {
+            var candidateConnection = new ConnectionInfo(candidate.BaseUrl, candidate.Username, candidate.Password);
+            return string.Equals(
+                $"{candidateConnection.BaseUrl.TrimEnd('/')}/movie/{candidateConnection.UserName}/",
+                route,
+                StringComparison.OrdinalIgnoreCase);
+        }) == 1;
     }
 
     /// <summary>
@@ -5971,28 +6752,64 @@ public partial class StrmSyncService
     private static bool StrmContentMatches(string strmPath, string expectedUrl)
         => string.Equals(ReadStrmUrl(strmPath), expectedUrl, StringComparison.Ordinal);
 
-    private static void CollectExistingStrmFiles(string basePath, HashSet<string> files)
+    private static bool CollectExistingStrmFiles(
+        string basePath,
+        HashSet<string> files,
+        ILogger<StrmSyncService> logger)
     {
         if (!Directory.Exists(basePath))
         {
-            return;
+            return true;
         }
 
         try
         {
-            foreach (var file in Directory.EnumerateFiles(basePath, "*.strm", SearchOption.AllDirectories))
+            if (IsReparsePoint(basePath))
             {
-                files.Add(file);
+                logger.LogWarning(
+                    "Skipping existing Movie file inventory for reparse-point root {Path}",
+                    basePath);
+                return false;
             }
+
+            var pendingDirectories = new Stack<string>();
+            pendingDirectories.Push(basePath);
+            while (pendingDirectories.Count > 0)
+            {
+                string currentDirectory = pendingDirectories.Pop();
+                foreach (var file in Directory.EnumerateFiles(currentDirectory, "*.strm"))
+                {
+                    if (!IsReparsePoint(file))
+                    {
+                        files.Add(file);
+                    }
+                }
+
+                foreach (var subdirectory in Directory.GetDirectories(currentDirectory))
+                {
+                    if (!IsReparsePoint(subdirectory))
+                    {
+                        pendingDirectories.Push(subdirectory);
+                    }
+                }
+            }
+
+            return true;
         }
-        catch (DirectoryNotFoundException)
+        catch (DirectoryNotFoundException ex)
         {
-            // Directory was deleted during enumeration
+            logger.LogDebug(ex, "Movie directory disappeared during inventory: {Path}", basePath);
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            // I/O error during enumeration (permissions, corrupted filesystem, etc.)
+            logger.LogWarning(ex, "Could not complete existing Movie file inventory: {Path}", basePath);
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            logger.LogWarning(ex, "Could not access existing Movie file inventory: {Path}", basePath);
+        }
+
+        return false;
     }
 
     private static void CollectExistingSeriesStrmFiles(
@@ -6182,7 +6999,9 @@ public partial class StrmSyncService
     /// Reads the URL from a STRM file, without trailing whitespace. Null when the file cannot be
     /// read or is empty.
     /// </summary>
-    private static string? ReadStrmUrl(string path)
+    /// <param name="path">Path of the STRM file.</param>
+    /// <returns>The trimmed URL, or null when the file cannot be read or is empty.</returns>
+    internal static string? ReadStrmUrl(string path)
     {
         try
         {
@@ -6695,6 +7514,13 @@ public partial class StrmSyncService
                         provider.VersionLanguageDefault),
                     carryForwardFrom,
                     everyMovieRewritten: provider.SyncMovies && !wasIncremental && unread.MovieListingComplete && failedMovieIds.Count == 0 && unread.KeptMovies.IsEmpty),
+                MovieOneStreamPerVersionLabel =
+                    provider.GroupMoviesByTmdbId
+                    && provider.OneStreamPerVersionLabel
+                    && VersionLanguageLabeler.LabelsApply(
+                        provider.GroupMoviesByTmdbId,
+                        VersionLanguageLabeler.ParseRules(provider.VersionLanguageRules),
+                        provider.VersionLanguageDefault),
             };
 
             // Entries carried over below were not written this run. After a login change their

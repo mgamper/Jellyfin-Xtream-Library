@@ -835,6 +835,22 @@
                                 </div>
                             </div>
                             <div id="versionLanguageSettings">
+                                <div class="checkboxContainer checkboxContainer-withDescription">
+                                    <label class="emby-checkbox-label">
+                                        <input is="emby-checkbox"
+                                               type="checkbox"
+                                               id="chkOneStreamPerVersionLabel"
+                                               name="OneStreamPerVersionLabel" />
+                                        <span>Keep only one stream per Movie version label</span>
+                                    </label>
+                                    <div class="fieldDescription checkboxFieldDescription">
+                                        Optional and disabled by default. When enabled, grouped Movies keep one
+                                        deterministic provider stream for each version label (for example, one DE
+                                        stream and one EN stream). Extra plugin-managed duplicate-label STRM files
+                                        may be removed after their replacement is established. Foreign, unknown or
+                                        ambiguous files are preserved.
+                                    </div>
+                                </div>
                                 <div class="inputContainer">
                                     <label class="inputLabel inputLabelUnfocused" for="txtVersionLanguageRules">Language labels for versions (one rule per line, regex=LABEL)</label>
                                     <textarea is="emby-textarea" id="txtVersionLanguageRules" rows="4"

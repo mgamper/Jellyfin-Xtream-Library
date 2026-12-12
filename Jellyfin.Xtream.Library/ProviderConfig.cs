@@ -337,6 +337,12 @@ public class ProviderConfig
     public string VersionLanguageDefault { get; set; } = string.Empty;
 
     /// <summary>
+    /// Gets or sets a value indicating whether only one provider stream is kept for each
+    /// normalized version label in a grouped Movie.
+    /// </summary>
+    public bool OneStreamPerVersionLabel { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether Dispatcharr mode is enabled.
     /// </summary>
     public bool EnableDispatcharrMode { get; set; }

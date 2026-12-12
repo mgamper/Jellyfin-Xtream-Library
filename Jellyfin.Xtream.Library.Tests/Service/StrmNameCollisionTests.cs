@@ -371,6 +371,95 @@ public class StrmNameCollisionTests : IDisposable
         Directory.GetFiles(solo, "*.strm").Select(Path.GetFileName).Should().Equal("Solo Film (2020) - GER.strm");
     }
 
+    [Fact]
+    public async Task ChangingALabel_PreservesTheOldFileWhenItsProviderRouteIsUnknown()
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)")]),
+            (2, "NF - Action", [Movie(300, "EN - The Film (2024)")]),
+        ];
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        string folder = Path.Combine(_libraryPath, "Movies", "The Film (2024) [tmdbid-42]");
+        File.Exists(Path.Combine(folder, "The Film (2024) [tmdbid-42] - DE.strm")).Should().BeTrue();
+        string oldFile = Path.Combine(folder, "legacy.strm");
+        const string oldUrl = "http://old-provider.test/movie/u/p/100.mp4";
+        File.WriteAllText(oldFile, oldUrl);
+
+        _configure = provider => provider.VersionLanguageRules = "^DE\\b=GER";
+        await RunLanguageSyncAsync(categories, incremental: false, cleanupOrphans: false).ConfigureAwait(true);
+
+        File.Exists(oldFile).Should().BeTrue("the superseded-file pass must not remove an unknown endpoint");
+        File.ReadAllText(oldFile).Should().Be(oldUrl);
+        Directory.GetFiles(folder, "*GER.strm").Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task OneStreamPerVersionLabel_DefaultFalse_PreservesSameLabelStreams()
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)"), Movie(300, "DE - The Film (2024)")]),
+        ];
+
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        var files = Directory.GetFiles(
+            Path.Combine(_libraryPath, "Movies", "The Film (2024) [tmdbid-42]"),
+            "*.strm");
+        files.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task OneStreamPerVersionLabel_RetainsLowestStreamPerLabelAndKeepsOtherLabels()
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        VodInfoWithTmdbId(500, "42");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)"), Movie(300, "DE - The Film (2024)")]),
+            (2, "NF - Action", [Movie(500, "EN - The Film (2024)")]),
+        ];
+        _configure = provider => provider.OneStreamPerVersionLabel = true;
+
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        var folder = Path.Combine(_libraryPath, "Movies", "The Film (2024) [tmdbid-42]");
+        var files = Directory.GetFiles(folder, "*.strm");
+        files.Should().HaveCount(2);
+        (await StreamIdOfAsync(files.Single(file => file.EndsWith(" - DE.strm", StringComparison.Ordinal))).ConfigureAwait(true)).Should().Be(100);
+        (await StreamIdOfAsync(files.Single(file => file.EndsWith(" - EN.strm", StringComparison.Ordinal))).ConfigureAwait(true)).Should().Be(500);
+    }
+
+    [Fact]
+    public async Task OneStreamPerVersionLabel_DisablingRestoresSameLabelStreams()
+    {
+        VodInfoWithTmdbId(100, "42");
+        VodInfoWithTmdbId(300, "42");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - The Film (2024)"), Movie(300, "DE - The Film (2024)")]),
+        ];
+        _configure = provider => provider.OneStreamPerVersionLabel = true;
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        string folder = Path.Combine(_libraryPath, "Movies", "The Film (2024) [tmdbid-42]");
+        string winnerFile = Directory.GetFiles(folder, "*.strm").Should().ContainSingle().Subject;
+        (await StreamIdOfAsync(winnerFile).ConfigureAwait(true)).Should().Be(100);
+
+        _configure = provider => provider.OneStreamPerVersionLabel = false;
+        var result = await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        result.Errors.Should().Be(0);
+        Directory.GetFiles(folder, "*.strm").Should().HaveCount(2);
+    }
+
     // Turning labels off is a rename as well: the labelled file goes when the plain one is written.
     [Fact]
     public async Task TurningLabelsOff_ReplacesTheStreamsLabelledFileWithoutCleanup()
@@ -734,6 +823,85 @@ public class StrmNameCollisionTests : IDisposable
     }
 
     private static StreamInfo Movie(int id, string name) => new() { StreamId = id, Name = name, ContainerExtension = "mp4" };
+
+    [Fact]
+    public async Task FullSync_KeepsSameTitleStreamsInTheirProviderOwnedFolders()
+    {
+        VodInfoWithTmdbId(100, "345940");
+        VodInfoWithTmdbId(200, "615656");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+            [(1, "NF - Action", [Movie(100, "EN - The Meg"), Movie(200, "EN - The Meg")])];
+
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        string first = Path.Combine(_libraryPath, "Movies", "The Meg [tmdbid-345940]");
+        string second = Path.Combine(_libraryPath, "Movies", "The Meg [tmdbid-615656]");
+        Directory.GetFiles(first, "*.strm").Should().ContainSingle();
+        Directory.GetFiles(second, "*.strm").Should().ContainSingle();
+        (await StreamIdOfAsync(Directory.GetFiles(first, "*.strm").Single()).ConfigureAwait(true)).Should().Be(100);
+        (await StreamIdOfAsync(Directory.GetFiles(second, "*.strm").Single()).ConfigureAwait(true)).Should().Be(200);
+    }
+
+    [Fact]
+    public async Task FullSync_KeepsGroupedGuestInItsOwnedFolderWhenProviderInfoIsUnavailable()
+    {
+        _metadataLookup = true;
+        _lookup.Setup(lookup => lookup.LookupMovieTmdbIdAsync(
+                It.IsAny<string>(),
+                It.IsAny<int?>(),
+                It.IsAny<int?>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(98);
+        VodInfoWithTmdbId(100, "98");
+        VodInfoWithTmdbId(200, "98");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - Il gladiatore")]),
+            (2, "NF - Action", [Movie(200, "EN - Gladiator (2000)")]),
+        ];
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        _client.Setup(client => client.GetVodInfoAsync(
+                It.IsAny<ConnectionInfo>(),
+                200,
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new VodInfoResponse { Info = null });
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        string group = Path.Combine(_libraryPath, "Movies", "Il gladiatore [tmdbid-98]");
+        Directory.GetDirectories(Path.Combine(_libraryPath, "Movies")).Should().ContainSingle(group);
+        var files = Directory.GetFiles(group, "*.strm");
+        files.Should().HaveCount(2);
+        (await StreamIdOfAsync(files.Single(file => file.Contains("DE", StringComparison.Ordinal))).ConfigureAwait(true)).Should().Be(100);
+        (await StreamIdOfAsync(files.Single(file => file.Contains("EN", StringComparison.Ordinal))).ConfigureAwait(true)).Should().Be(200);
+    }
+
+    [Fact]
+    public async Task FullSync_UsesRecordedFolderWhenAProviderOwnedStreamHasDuplicatePlacements()
+    {
+        VodInfoWithTmdbId(100, "98");
+        VodInfoWithTmdbId(200, "98");
+        (int Id, string Name, StreamInfo[] Streams)[] categories =
+        [
+            (1, "DE - Kino", [Movie(100, "DE - Il gladiatore")]),
+            (2, "NF - Action", [Movie(200, "EN - Gladiator (2000)")]),
+        ];
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        string group = Path.Combine(_libraryPath, "Movies", "Il gladiatore [tmdbid-98]");
+        string stray = Path.Combine(_libraryPath, "Movies", "Gladiator (2000) [tmdbid-98]");
+        Directory.CreateDirectory(stray);
+        string owned = Directory.GetFiles(group, "* - EN.strm").Should().ContainSingle().Subject;
+        File.Copy(owned, Path.Combine(stray, Path.GetFileName(owned)));
+
+        await RunLanguageSyncAsync(categories, incremental: false).ConfigureAwait(true);
+
+        Directory.GetFiles(group, "*.strm").Should().HaveCount(2);
+        File.Exists(Path.Combine(stray, Path.GetFileName(owned))).Should().BeTrue();
+        (await StreamIdOfAsync(owned).ConfigureAwait(true)).Should().Be(200);
+    }
 
     private async Task<SyncResult> RunLanguageSyncAsync((int Id, string Name, StreamInfo[] Streams)[] categories, bool incremental, bool cleanupOrphans = false, bool syncMovies = true, bool groupByTmdbId = true)
     {
@@ -2792,6 +2960,118 @@ public class StrmNameCollisionTests : IDisposable
         File.Exists(stray).Should().BeTrue("unknown Series ownership must be preserved");
         File.ReadAllText(stray).Should().Be("http://old-server.test/series/u/p/9999.mkv");
         result.EpisodesDeleted.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task OneProviderAlone_PreservesMovieOrphansWithUnknownRoute()
+    {
+        _client.Setup(c => c.GetVodCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 1, CategoryName = "Movies" } });
+        _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<StreamInfo> { new() { StreamId = 101, Name = "Alpha Movie (2024)", ContainerExtension = "mp4" } });
+        _configure = p => p.CleanupOrphans = true;
+        await RunSyncAsync(syncMovies: true, syncSeries: false, useShippedDefaults: false, providerCount: 1).ConfigureAwait(true);
+        var stray = Path.Combine(_libraryPath, "Movies", "Alpha Movie (2024)", "legacy.strm");
+        const string oldUrl = "http://old-provider.test/movie/u/p/9999.mp4";
+        File.WriteAllText(stray, oldUrl);
+
+        var result = await RunSyncAsync(syncMovies: true, syncSeries: false, useShippedDefaults: false, providerCount: 1).ConfigureAwait(true);
+
+        File.Exists(stray).Should().BeTrue("the current provider route cannot prove ownership of an old endpoint");
+        File.ReadAllText(stray).Should().Be(oldUrl);
+        result.MoviesDeleted.Should().Be(0);
+        result.MovieOrphansSkipped.Should().BeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task DuplicateProviderRoutes_PreserveMovieOrphansWithAmbiguousOwnership()
+    {
+        _client.Setup(c => c.GetVodCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 1, CategoryName = "Movies" } });
+        _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<StreamInfo>());
+        _configure = provider =>
+        {
+            provider.CleanupOrphans = true;
+            if (provider.Name == "test1")
+            {
+                provider.BaseUrl = "http://provider0.test";
+            }
+        };
+        var stray = Path.Combine(_libraryPath, "Movies", "Legacy Movie (2020)", "Legacy Movie (2020).strm");
+        Directory.CreateDirectory(Path.GetDirectoryName(stray)!);
+        const string url = "http://provider0.test/movie/u/p/9999.mp4";
+        File.WriteAllText(stray, url);
+
+        var result = await RunSyncAsync(syncMovies: true, syncSeries: false, useShippedDefaults: false, providerCount: 2).ConfigureAwait(true);
+
+        File.Exists(stray).Should().BeTrue("the same provider route cannot identify which provider owns a stale file");
+        File.ReadAllText(stray).Should().Be(url);
+        result.MoviesDeleted.Should().Be(0);
+        result.MovieOrphansSkipped.Should().BeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task DuplicateProviderRoutes_DoNotOverwriteExistingMovieStrm()
+    {
+        _client.Setup(c => c.GetVodCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 1, CategoryName = "Movies" } });
+        _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<StreamInfo> { Movie(101, "Alpha Movie (2024)") });
+        _configure = provider =>
+        {
+            if (provider.Name == "test1")
+            {
+                provider.BaseUrl = "http://provider0.test";
+                provider.Password = "different";
+            }
+        };
+        var existing = Path.Combine(_libraryPath, "Movies", "Alpha Movie (2024)", "Alpha Movie (2024).strm");
+        Directory.CreateDirectory(Path.GetDirectoryName(existing)!);
+        const string oldUrl = "http://provider0.test/movie/u/old-pass/101.mp4";
+        File.WriteAllText(existing, oldUrl);
+
+        var result = await RunSyncAsync(syncMovies: true, syncSeries: false, useShippedDefaults: false, providerCount: 2).ConfigureAwait(true);
+
+        File.ReadAllText(existing).Should().Be(oldUrl, "the route cannot distinguish providers sharing the same host and account");
+        result.FailedItems.Should().Contain(item =>
+            item.ItemType == "Movie" &&
+            item.ErrorMessage.Contains("ambiguous", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task MovieOrphanInventory_DoesNotFollowDirectorySymlinks()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        _client.Setup(c => c.GetVodCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<Category> { new() { CategoryId = 1, CategoryName = "Movies" } });
+        _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<StreamInfo> { new() { StreamId = 101, Name = "Alpha Movie (2024)", ContainerExtension = "mp4" } });
+        _configure = p => p.CleanupOrphans = true;
+        await RunSyncAsync(syncMovies: true, syncSeries: false, useShippedDefaults: false, providerCount: 1).ConfigureAwait(true);
+
+        string outsidePath = _libraryPath + "-outside";
+        Directory.CreateDirectory(outsidePath);
+        try
+        {
+            string outsideStrm = Path.Combine(outsidePath, "outside.strm");
+            File.WriteAllText(outsideStrm, "http://provider0.test/movie/u/p/9999.mp4");
+            Directory.CreateSymbolicLink(Path.Combine(_libraryPath, "Movies", "linked"), outsidePath);
+
+            var result = await RunSyncAsync(syncMovies: true, syncSeries: false, useShippedDefaults: false, providerCount: 1).ConfigureAwait(true);
+
+            File.Exists(outsideStrm).Should().BeTrue("Movie cleanup must not enumerate or delete files through a reparse point");
+            File.ReadAllText(outsideStrm).Should().Be("http://provider0.test/movie/u/p/9999.mp4");
+            result.MoviesDeleted.Should().Be(0);
+        }
+        finally
+        {
+            Directory.Delete(outsidePath, recursive: true);
+        }
     }
 
     [Fact]

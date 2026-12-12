@@ -97,7 +97,7 @@ public class LoginChangeTests : IDisposable
     /// to keep any same-named series whose episode count had not grown, still on the old provider.
     /// </summary>
     [Fact]
-    public async Task AnotherProviderAddress_DoesNotRewriteSeriesFilesWithoutOwnershipProof()
+    public async Task AnotherProviderAddress_DoesNotRewriteFilesWithoutOwnershipProof()
     {
         await RunSyncAsync("old-pass", smartSkip: true, baseUrl: "http://old-provider.test").ConfigureAwait(true);
         SeriesStrmUrls().Should().OnlyContain(u => u.StartsWith("http://old-provider.test/", StringComparison.Ordinal)).And.HaveCount(1);
@@ -105,12 +105,16 @@ public class LoginChangeTests : IDisposable
         var result = await RunSyncAsync("new-pass", smartSkip: true, baseUrl: "http://new-provider.test").ConfigureAwait(true);
 
         MovieStrmUrls().Should().OnlyContain(
-            u => u.StartsWith("http://new-provider.test/", StringComparison.Ordinal) &&
-                u.Contains("/u/new-pass/", StringComparison.Ordinal));
+            u => u.StartsWith("http://old-provider.test/", StringComparison.Ordinal) &&
+                u.Contains("/u/old-pass/", StringComparison.Ordinal),
+            "an unknown prior endpoint is not proof of Movie ownership");
         SeriesStrmUrls().Should().OnlyContain(
             u => u.StartsWith("http://old-provider.test/", StringComparison.Ordinal),
             "an unknown prior endpoint is not proof of ownership");
-        result.FailedItems.Should().ContainSingle(item =>
+        result.FailedItems.Should().HaveCount(2).And.Contain(item =>
+            item.ItemType == "Movie" &&
+            item.ErrorMessage.Contains("ownership", StringComparison.OrdinalIgnoreCase));
+        result.FailedItems.Should().Contain(item =>
             item.ItemType == "Series" &&
             item.ErrorMessage.Contains("ownership", StringComparison.OrdinalIgnoreCase));
         _client.Verify(

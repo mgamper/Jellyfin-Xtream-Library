@@ -135,6 +135,16 @@ public class SnapshotService : IDisposable
             // unchanged while cleanup removes their old files, so the first run is a full one.
             "stereo-version-tags-v1");
 
+        if (provider.GroupMoviesByTmdbId
+            && provider.OneStreamPerVersionLabel
+            && VersionLanguageLabeler.LabelsApply(
+                provider.GroupMoviesByTmdbId,
+                VersionLanguageLabeler.ParseRules(provider.VersionLanguageRules),
+                provider.VersionLanguageDefault))
+        {
+            data = string.Join("|", data, "one-stream-per-version-label-v1");
+        }
+
         // Language labels are part of every movie file name, so a changed rule renames files. Only
         // added when set, so turning the plugin up to a version that has them forces no full sync.
         // Labels only apply with grouping on, so toggling grouping with labels set renames files too.
