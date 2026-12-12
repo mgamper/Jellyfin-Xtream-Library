@@ -281,6 +281,108 @@ public sealed class XmltvPassthroughTests : IDisposable
     }
 
     [Fact]
+    public async Task SameProviderDuplicateEpgIdKeepsCurrentSingleOwnerWithoutJsonFallback()
+    {
+        var now = DateTimeOffset.UtcNow;
+        _client
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo>
+            {
+                new() { StreamId = 1, Num = 1, Name = "First", EpgChannelId = "shared" },
+                new() { StreamId = 2, Num = 2, Name = "Second", EpgChannelId = "SHARED" },
+            });
+        _client
+            .Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("<tv>"
+                + $"<programme start=\"{XmltvTime(now.AddMinutes(-10))}\" stop=\"{XmltvTime(now.AddMinutes(20))}\" channel=\"shared\"><title>Shared guide</title></programme>"
+                + "</tv>");
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        var programmes = XDocument.Parse(xml).Descendants("programme").ToList();
+
+        programmes.Should().ContainSingle();
+        new[]
+        {
+            XtreamTunerHost.BuildChannelId(0, 1),
+            XtreamTunerHost.BuildChannelId(0, 2),
+        }.Should().Contain(programmes[0].Attribute("channel")!.Value);
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
+            Times.Never,
+            "a usable aggregate programme suppresses provider-wide fallback and duplicates do not trigger completion");
+    }
+
+    [Fact]
+    public async Task ValidPartialXmltvDoesNotCompleteUnresolvedChannelWithJson()
+    {
+        var now = DateTimeOffset.UtcNow;
+        _client
+            .Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<LiveStreamInfo>
+            {
+                new() { StreamId = 1, Num = 1, Name = "Covered", EpgChannelId = "covered" },
+                new() { StreamId = 2, Num = 2, Name = "Uncovered", EpgChannelId = "uncovered" },
+            });
+        _client
+            .Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("<tv>"
+                + $"<programme start=\"{XmltvTime(now.AddMinutes(-10))}\" stop=\"{XmltvTime(now.AddMinutes(20))}\" channel=\"covered\"><title>Covered guide</title></programme>"
+                + "</tv>");
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        var programmes = XDocument.Parse(xml).Descendants("programme").ToList();
+
+        programmes.Should().ContainSingle();
+        programmes[0].Attribute("channel")!.Value.Should().Be(XtreamTunerHost.BuildChannelId(0, 1));
+        programmes[0].Element("title")!.Value.Should().Be("Covered guide");
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
+            Times.Never,
+            "partial aggregate success does not trigger per-channel JSON completion");
+    }
+
+    [Fact]
+    public async Task ValidXmltvWithNoVisibleProgrammesFallsBackToJsonForProviderChannels()
+    {
+        var now = DateTimeOffset.UtcNow;
+        SetupChannelsForFallback(new LiveStreamInfo
+        {
+            StreamId = 1,
+            Num = 1,
+            Name = "Visible",
+            EpgChannelId = "visible",
+        });
+        _client
+            .Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("<tv>"
+                + $"<programme start=\"{XmltvTime(now.AddMinutes(-10))}\" stop=\"{XmltvTime(now.AddMinutes(20))}\" channel=\"unknown\"><title>Unmapped</title></programme>"
+                + "</tv>");
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new EpgListings
+            {
+                Listings =
+                [
+                    new EpgProgram
+                    {
+                        StartTimestamp = now.AddMinutes(-10).ToUnixTimeSeconds(),
+                        StopTimestamp = now.AddMinutes(20).ToUnixTimeSeconds(),
+                        Title = "RmFsbGJhY2s=",
+                    },
+                ],
+            });
+
+        var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+
+        XDocument.Parse(xml).Descendants("programme").Should().ContainSingle()
+            .Which.Element("title")!.Value.Should().Be("Fallback");
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()),
+            Times.Once,
+            "a valid aggregate document with zero visible programmes keeps the provider-wide fallback");
+    }
+
+    [Fact]
     public async Task AProviderWithABrokenXmltvStillGetsTheJsonFallbackWhileAnotherProvidersGuideIsUnaffected()
     {
         // One provider's aggregate written count must not mask another provider's parse failure:
