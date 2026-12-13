@@ -97,7 +97,10 @@ public class ExternalXmltvSource
 
 /// <summary>
 /// XML-serializable representation of a channel mapping.
-/// Uses stable provider identity (name) + provider-local StreamId to survive provider reordering.
+/// Uses stable provider identity (ProviderId - a GUID) + provider-local StreamId to survive:
+/// - provider list reordering
+/// - provider name changes
+/// - configuration edits.
 /// </summary>
 public class ExternalChannelMapping
 {
@@ -107,10 +110,11 @@ public class ExternalChannelMapping
     public string ExternalChannelId { get; set; } = string.Empty;
 
     /// <summary>
-    /// Gets or sets the stable provider name.
-    /// Used to maintain identity across provider list reordering.
+    /// Gets or sets the stable provider ID (GUID).
+    /// Used to maintain identity across provider list reordering and name changes.
+    /// This corresponds to ProviderConfig.ProviderId.
     /// </summary>
-    public string ProviderName { get; set; } = string.Empty;
+    public string ProviderId { get; set; } = string.Empty;
 
     /// <summary>
     /// Gets or sets the stream ID (provider-local).

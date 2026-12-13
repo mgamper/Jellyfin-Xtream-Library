@@ -38,15 +38,15 @@ public class ExternalXmltvParserTests
     }
 
     /// <summary>
-    /// Helper method to create a default provider names dictionary for testing.
+    /// Helper method to create provider configurations for testing.
     /// </summary>
-    private static Dictionary<int, string> CreateProviderNames()
+    private static List<ProviderConfig> CreateProviderConfigs()
     {
-        return new Dictionary<int, string>
+        return new List<ProviderConfig>
         {
-            { 0, "Provider_0" },
-            { 1, "Provider_1" },
-            { 2, "Provider_2" },
+            new ProviderConfig { ProviderId = "provider-0", Name = "Provider_0", BaseUrl = "http://provider0.com" },
+            new ProviderConfig { ProviderId = "provider-1", Name = "Provider_1", BaseUrl = "http://provider1.com" },
+            new ProviderConfig { ProviderId = "provider-2", Name = "Provider_2", BaseUrl = "http://provider2.com" },
         };
     }
 
@@ -147,11 +147,11 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
         Assert.Single(source.ChannelMappings);
         Assert.Equal("ch1", source.ChannelMappings[0].ExternalChannelId);
-        Assert.Equal("Provider_0", source.ChannelMappings[0].ProviderName);
+        Assert.Equal("provider-0", source.ChannelMappings[0].ProviderId);
         Assert.Equal(100, source.ChannelMappings[0].StreamId);
         Assert.Empty(source.AmbiguousMappings);
         Assert.Empty(source.UnmappedChannelIds);
@@ -178,7 +178,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
         Assert.Single(source.ChannelMappings);
     }
@@ -204,7 +204,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
         Assert.Single(source.ChannelMappings);
     }
@@ -238,7 +238,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
         Assert.Empty(source.ChannelMappings);
         Assert.Single(source.AmbiguousMappings);
@@ -267,7 +267,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
         Assert.Empty(source.ChannelMappings);
         Assert.Empty(source.AmbiguousMappings);
@@ -282,7 +282,7 @@ public class ExternalXmltvParserTests
         source.ChannelMappings.Add(new ExternalChannelMapping
         {
             ExternalChannelId = "ch1",
-            ProviderName = "Provider_0",
+            ProviderId = "provider-0",
             StreamId = 100,
         });
 
@@ -303,7 +303,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
         Assert.Single(source.ChannelMappings);
     }
@@ -336,7 +336,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
         Assert.Empty(source.AmbiguousMappings);
         Assert.Empty(source.UnmappedChannelIds);

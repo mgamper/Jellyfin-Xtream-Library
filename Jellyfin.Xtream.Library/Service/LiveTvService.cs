@@ -1617,6 +1617,7 @@ public class LiveTvService : IDisposable
             var externalSources = await _externalXmltvAggregator.ProcessExternalSourcesAsync(
                 config.ExternalXmltvSources,
                 channels,
+                config.Providers,
                 cancellationToken).ConfigureAwait(false);
 
             if (externalSources.Count == 0)
@@ -1633,7 +1634,7 @@ public class LiveTvService : IDisposable
                     continue;
                 }
 
-                _externalXmltvAggregator.AppendExternalProgrammes(sb, xmlContent, source, channels, window);
+                _externalXmltvAggregator.AppendExternalProgrammes(sb, xmlContent, source, channels, config.Providers, window);
             }
         }
         catch (Exception ex)
