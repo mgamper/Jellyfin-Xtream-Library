@@ -122,10 +122,12 @@ public class ExternalXmltvParser
     /// <param name="xmltvChannels">The XMLTV channels to match.</param>
     /// <param name="xtreamChannels">The Xtream Live TV channels to match against.</param>
     /// <param name="source">The source configuration (mappings are stored here).</param>
+    /// <param name="providerNames">Mapping of ProviderIndex to provider name for stable identity.</param>
     public void MatchChannels(
         List<XmltvChannel> xmltvChannels,
         List<LiveStreamInfo> xtreamChannels,
-        ExternalXmltvSource source)
+        ExternalXmltvSource source,
+        Dictionary<int, string> providerNames)
     {
         source.AmbiguousMappings.Clear();
         source.UnmappedChannelIds.Clear();
@@ -148,21 +150,30 @@ public class ExternalXmltvParser
             if (candidates.Count == 1)
             {
                 var (providerIndex, streamId) = candidates[0];
+                var providerName = providerNames.TryGetValue(providerIndex, out var name) ? name : $"Provider_{providerIndex}";
+
                 source.ChannelMappings.Add(new ExternalChannelMapping
                 {
                     ExternalChannelId = xmltvChannel.ChannelId,
-                    ProviderIndex = providerIndex,
+                    ProviderName = providerName,
                     StreamId = streamId,
+                    MatchMethod = "ConservativeMatch",
+                    Confidence = 50,
+                    LastVerifiedUtc = DateTime.UtcNow,
                 });
-                _logger.LogDebug("Matched XMLTV channel {XmltvChannelId} to Xtream channel (provider={ProviderIndex}, stream={StreamId})", xmltvChannel.ChannelId, providerIndex, streamId);
+                _logger.LogDebug("Matched XMLTV channel {XmltvChannelId} to Xtream channel (provider={ProviderName}, stream={StreamId})", xmltvChannel.ChannelId, providerName, streamId);
             }
             else if (candidates.Count > 1)
             {
-                var mappings = candidates.Select(c => new ExternalChannelMapping
+                var mappings = candidates.Select(c =>
                 {
-                    ExternalChannelId = xmltvChannel.ChannelId,
-                    ProviderIndex = c.ProviderIndex,
-                    StreamId = c.StreamId,
+                    var providerName = providerNames.TryGetValue(c.ProviderIndex, out var name) ? name : $"Provider_{c.ProviderIndex}";
+                    return new ExternalChannelMapping
+                    {
+                        ExternalChannelId = xmltvChannel.ChannelId,
+                        ProviderName = providerName,
+                        StreamId = c.StreamId,
+                    };
                 }).ToList();
 
                 source.AmbiguousMappings.Add(new ExternalAmbiguousMapping

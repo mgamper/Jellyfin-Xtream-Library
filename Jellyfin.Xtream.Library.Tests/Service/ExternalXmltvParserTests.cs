@@ -37,6 +37,19 @@ public class ExternalXmltvParserTests
         _parser = new ExternalXmltvParser(loggerFactory.CreateLogger<ExternalXmltvParser>());
     }
 
+    /// <summary>
+    /// Helper method to create a default provider names dictionary for testing.
+    /// </summary>
+    private static Dictionary<int, string> CreateProviderNames()
+    {
+        return new Dictionary<int, string>
+        {
+            { 0, "Provider_0" },
+            { 1, "Provider_1" },
+            { 2, "Provider_2" },
+        };
+    }
+
     private class MockLoggerFactory
     {
         public ILogger<T> CreateLogger<T>()
@@ -134,11 +147,11 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source);
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
 
         Assert.Single(source.ChannelMappings);
         Assert.Equal("ch1", source.ChannelMappings[0].ExternalChannelId);
-        Assert.Equal(0, source.ChannelMappings[0].ProviderIndex);
+        Assert.Equal("Provider_0", source.ChannelMappings[0].ProviderName);
         Assert.Equal(100, source.ChannelMappings[0].StreamId);
         Assert.Empty(source.AmbiguousMappings);
         Assert.Empty(source.UnmappedChannelIds);
@@ -165,7 +178,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source);
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
 
         Assert.Single(source.ChannelMappings);
     }
@@ -191,7 +204,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source);
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
 
         Assert.Single(source.ChannelMappings);
     }
@@ -225,7 +238,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source);
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
 
         Assert.Empty(source.ChannelMappings);
         Assert.Single(source.AmbiguousMappings);
@@ -254,7 +267,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source);
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
 
         Assert.Empty(source.ChannelMappings);
         Assert.Empty(source.AmbiguousMappings);
@@ -269,7 +282,7 @@ public class ExternalXmltvParserTests
         source.ChannelMappings.Add(new ExternalChannelMapping
         {
             ExternalChannelId = "ch1",
-            ProviderIndex = 0,
+            ProviderName = "Provider_0",
             StreamId = 100,
         });
 
@@ -290,7 +303,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source);
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
 
         Assert.Single(source.ChannelMappings);
     }
@@ -323,7 +336,7 @@ public class ExternalXmltvParserTests
             },
         };
 
-        _parser.MatchChannels(xmltvChannels, xtreamChannels, source);
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderNames());
 
         Assert.Empty(source.AmbiguousMappings);
         Assert.Empty(source.UnmappedChannelIds);

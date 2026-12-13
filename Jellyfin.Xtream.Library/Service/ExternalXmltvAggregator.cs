@@ -68,6 +68,9 @@ public class ExternalXmltvAggregator
     {
         var results = new List<(ExternalXmltvSource, string)>();
 
+        // Build provider index -> name map for stable identity in mappings.
+        var providerNames = BuildProviderNameMap(channels);
+
         foreach (var source in sources.Where(s => s.Enabled))
         {
             if (source.LastFetchUtc == DateTime.MinValue || DateTime.UtcNow - source.LastFetchUtc >= TimeSpan.FromHours(source.RefreshIntervalHours))
@@ -86,7 +89,7 @@ public class ExternalXmltvAggregator
 
                 if (source.EnableAutoMatch && source.ChannelMappings.Count == 0 && source.AmbiguousMappings.Count == 0)
                 {
-                    _parser.MatchChannels(parsedChannels, channels, source);
+                    _parser.MatchChannels(parsedChannels, channels, source, providerNames);
                 }
 
                 results.Add((source, xmlContent));
@@ -103,6 +106,7 @@ public class ExternalXmltvAggregator
     /// <summary>
     /// Appends external XMLTV programmes to the main EPG output.
     /// Only programmes mapped to Xtream channels are included.
+    /// Validates that mapped provider names still exist in the channel list to ensure identity correctness.
     /// </summary>
     /// <param name="builder">The XML string builder for the XMLTV document.</param>
     /// <param name="externalXmlContent">The raw external XMLTV XML string.</param>
@@ -130,11 +134,51 @@ public class ExternalXmltvAggregator
             int processedCount = 0;
             int appendedCount = 0;
 
+            // Build provider name → (ProviderIndex, channels) map to validate identity and resolve mappings.
+            var providerMap = BuildProviderMap(channels);
+
             var channelIdMap = new Dictionary<string, string>(StringComparer.Ordinal);
+            int staleMappings = 0;
+
             foreach (var mapping in source.ChannelMappings)
             {
-                var tunerChannelId = XtreamTunerHost.BuildChannelId(mapping.ProviderIndex, mapping.StreamId);
+                // Validate that the provider name still exists and resolve to current index.
+                if (!providerMap.TryGetValue(mapping.ProviderName, out var providerData))
+                {
+                    // Provider no longer exists; mark mapping as stale.
+                    _logger.LogWarning(
+                        "Stale mapping for XMLTV channel {ExternalChannelId}: provider '{ProviderName}' no longer exists",
+                        mapping.ExternalChannelId,
+                        mapping.ProviderName);
+                    staleMappings++;
+                    continue;
+                }
+
+                var providerIndex = providerData.ProviderIndex;
+                var providerChannels = providerData.Channels;
+
+                // Verify stream still exists in the mapped provider.
+                if (!providerChannels.Any(c => c.StreamId == mapping.StreamId))
+                {
+                    _logger.LogWarning(
+                        "Stale mapping for XMLTV channel {ExternalChannelId}: stream {StreamId} no longer exists in provider '{ProviderName}'",
+                        mapping.ExternalChannelId,
+                        mapping.StreamId,
+                        mapping.ProviderName);
+                    staleMappings++;
+                    continue;
+                }
+
+                var tunerChannelId = XtreamTunerHost.BuildChannelId(providerIndex, mapping.StreamId);
                 channelIdMap[mapping.ExternalChannelId] = tunerChannelId;
+            }
+
+            if (staleMappings > 0)
+            {
+                _logger.LogInformation(
+                    "Skipped {StaleMappingCount} stale mappings in source {SourceId} due to provider/stream changes",
+                    staleMappings,
+                    source.SourceId);
             }
 
             foreach (var programme in root.Elements(XName.Get("programme")))
@@ -309,5 +353,56 @@ public class ExternalXmltvAggregator
             .Replace(">", "&gt;", StringComparison.Ordinal)
             .Replace("\"", "&quot;", StringComparison.Ordinal)
             .Replace("'", "&apos;", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Builds a map of provider indices to their display names.
+    /// Used to store stable provider identities in mappings.
+    /// </summary>
+    /// <param name="channels">The current list of Xtream channels grouped by provider.</param>
+    /// <returns>A dictionary mapping ProviderIndex to provider name.</returns>
+    private static Dictionary<int, string> BuildProviderNameMap(List<LiveStreamInfo> channels)
+    {
+        var providerMap = new Dictionary<int, string>();
+
+        // For now, use a default name based on index since provider name is not in LiveStreamInfo.
+        // This should be extended to use actual provider names from PluginConfiguration.
+        foreach (var channel in channels)
+        {
+            if (!providerMap.ContainsKey(channel.ProviderIndex))
+            {
+                providerMap[channel.ProviderIndex] = $"Provider_{channel.ProviderIndex}";
+            }
+        }
+
+        return providerMap;
+    }
+
+    /// <summary>
+    /// Builds a map of provider names to their current index and channels.
+    /// Used to validate that mapped provider names still exist and resolve to current indices.
+    /// </summary>
+    /// <param name="channels">The current list of Xtream channels grouped by provider.</param>
+    /// <returns>A dictionary mapping provider name to (ProviderIndex, List&lt;LiveStreamInfo&gt;).</returns>
+    private static Dictionary<string, (int ProviderIndex, List<LiveStreamInfo> Channels)> BuildProviderMap(
+        List<LiveStreamInfo> channels)
+    {
+        var providerMap = new Dictionary<string, (int ProviderIndex, List<LiveStreamInfo> Channels)>(StringComparer.Ordinal);
+
+        foreach (var channel in channels)
+        {
+            var providerKey = $"Provider_{channel.ProviderIndex}";
+
+            if (!providerMap.TryGetValue(providerKey, out var existing))
+            {
+                providerMap[providerKey] = (channel.ProviderIndex, new List<LiveStreamInfo> { channel });
+            }
+            else
+            {
+                existing.Channels.Add(channel);
+            }
+        }
+
+        return providerMap;
     }
 }

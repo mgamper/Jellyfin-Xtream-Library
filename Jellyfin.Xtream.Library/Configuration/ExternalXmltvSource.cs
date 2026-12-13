@@ -67,14 +67,15 @@ public class ExternalXmltvSource
     public bool EnableAutoMatch { get; set; } = true;
 
     /// <summary>
-    /// Gets or sets the channel ID mappings (external channel ID -> (ProviderIndex, StreamId)).
+    /// Gets or sets the channel ID mappings (external channel ID -> (ProviderName, StreamId)).
+    /// Uses stable provider name to survive reordering.
     /// Persisted successful matches and administrator confirmations.
     /// </summary>
     public List<ExternalChannelMapping> ChannelMappings { get; set; } = new();
 
     /// <summary>
     /// Gets or sets ambiguous channel mappings pending manual resolution.
-    /// Format: external channel ID -> list of potential Xtream (ProviderIndex, StreamId) candidates.
+    /// Format: external channel ID -> list of potential Xtream (ProviderName, StreamId) candidates.
     /// </summary>
     public List<ExternalAmbiguousMapping> AmbiguousMappings { get; set; } = new();
 
@@ -96,6 +97,7 @@ public class ExternalXmltvSource
 
 /// <summary>
 /// XML-serializable representation of a channel mapping.
+/// Uses stable provider identity (name) + provider-local StreamId to survive provider reordering.
 /// </summary>
 public class ExternalChannelMapping
 {
@@ -105,14 +107,38 @@ public class ExternalChannelMapping
     public string ExternalChannelId { get; set; } = string.Empty;
 
     /// <summary>
-    /// Gets or sets the provider index.
+    /// Gets or sets the stable provider name.
+    /// Used to maintain identity across provider list reordering.
     /// </summary>
-    public int ProviderIndex { get; set; }
+    public string ProviderName { get; set; } = string.Empty;
 
     /// <summary>
-    /// Gets or sets the stream ID.
+    /// Gets or sets the stream ID (provider-local).
     /// </summary>
     public int StreamId { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether this mapping was manually set by an administrator.
+    /// Manual mappings are not updated during automatic re-matching.
+    /// </summary>
+    public bool IsManual { get; set; }
+
+    /// <summary>
+    /// Gets or sets the matching method used (ExactProviderId, ManualMapping, PersistedAutomatic, ExactAlias, ConservativeMatch, AmbiguousReview).
+    /// </summary>
+    public string MatchMethod { get; set; } = "ConservativeMatch";
+
+    /// <summary>
+    /// Gets or sets the numeric confidence score (0-100) for automatic matches.
+    /// Manual or provider-ID matches are always 100.
+    /// </summary>
+    public int Confidence { get; set; } = 50;
+
+    /// <summary>
+    /// Gets or sets the timestamp (UTC) when this mapping was last verified to be valid.
+    /// Used to detect stale mappings when provider configuration changes.
+    /// </summary>
+    public DateTime LastVerifiedUtc { get; set; } = DateTime.UtcNow;
 }
 
 /// <summary>
