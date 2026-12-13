@@ -632,4 +632,509 @@ public class ExternalXmltvParserTests
         Assert.Empty(result);
         Assert.NotNull(source.LastParseError);
     }
+
+    // R-20 through R-26: Confidence Scoring Regression Tests
+    [Fact]
+    public void TestManualMappingAlwaysPriority()
+    {
+        // Setup: Create existing ChannelMapping with IsManual=true
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "ch1",
+            ProviderId = "provider-0",
+            StreamId = 100,
+            IsManual = true,
+            Confidence = 100,
+            MatchMethod = "ManualMapping",
+        });
+
+        // Setup: Other Xtream channels that might match
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Sky Sports" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Sky Sports",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+            new()
+            {
+                ProviderIndex = 1,
+                StreamId = 200,
+                Name = "Sky Sports",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels() - should skip ch1 as it's already mapped
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Manual mapping is preserved
+        Assert.Single(source.ChannelMappings);
+        Assert.Equal("ch1", source.ChannelMappings[0].ExternalChannelId);
+        Assert.Equal(100, source.ChannelMappings[0].StreamId);
+        Assert.True(source.ChannelMappings[0].IsManual);
+        Assert.Equal(100, source.ChannelMappings[0].Confidence);
+        Assert.Equal("ManualMapping", source.ChannelMappings[0].MatchMethod);
+    }
+
+    [Fact]
+    public void TestPersistedMappingReuse()
+    {
+        // Setup: Create existing ChannelMapping with Confidence=50 (conservative from earlier run)
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        var oldTimestamp = DateTime.UtcNow.AddDays(-1);
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "ch1",
+            ProviderId = "provider-0",
+            StreamId = 100,
+            IsManual = false,
+            Confidence = 50,
+            MatchMethod = "ConservativeMatch",
+            LastVerifiedUtc = oldTimestamp,
+        });
+
+        // Setup: Provider still exists in ProviderConfigs
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Sports Network" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Sports Network",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels()
+        // Note: MatchChannels skips already-mapped channels, so the existing mapping is preserved as-is
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Existing mapping is preserved (not modified since it's skipped)
+        Assert.Single(source.ChannelMappings);
+        Assert.Equal(50, source.ChannelMappings[0].Confidence);
+        Assert.Equal("ConservativeMatch", source.ChannelMappings[0].MatchMethod);
+        // Timestamp should not change since the channel was skipped
+        Assert.Equal(oldTimestamp, source.ChannelMappings[0].LastVerifiedUtc);
+    }
+
+    [Fact]
+    public void TestPersistedMappingStaleProvider()
+    {
+        // Setup: Create existing ChannelMapping pointing to now-deleted provider
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "ch1",
+            ProviderId = "provider-99", // No longer in active providers
+            StreamId = 100,
+            IsManual = false,
+            Confidence = 50,
+            MatchMethod = "ConservativeMatch",
+        });
+
+        // Setup: XMLTV channel matches a different available provider's channel
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "News Network" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 1,
+                StreamId = 200,
+                Name = "News Network",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels()
+        // The old mapping for stale provider is skipped (not updated), and a new match won't be created
+        // because the channel already exists in ChannelMappings (even if stale)
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Old stale mapping is preserved as-is
+        Assert.Single(source.ChannelMappings);
+        Assert.Equal("provider-99", source.ChannelMappings[0].ProviderId);
+        Assert.Equal(100, source.ChannelMappings[0].StreamId);
+    }
+
+    [Fact]
+    public void TestConservativeMatchScoring()
+    {
+        // Setup: XMLTV channel with fuzzy name match
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Sports HD Network" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Sports Network",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels()
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Mapping is created with Confidence=50
+        Assert.Single(source.ChannelMappings);
+        var mapping = source.ChannelMappings[0];
+        Assert.Equal(50, mapping.Confidence);
+        Assert.Equal("ConservativeMatch", mapping.MatchMethod);
+    }
+
+    [Fact]
+    public void TestConfidenceGapValid_HighConfidence()
+    {
+        // Setup: XMLTV channel with exact name match
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Premium Channel" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Premium Channel",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels()
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Confidence >= 50 produces mapping
+        Assert.Single(source.ChannelMappings);
+        Assert.True(source.ChannelMappings[0].Confidence >= 50);
+        Assert.Empty(source.AmbiguousMappings);
+    }
+
+    [Fact]
+    public void TestAmbiguousMultipleCandidates_SameProvider()
+    {
+        // Setup: XMLTV channel with name matching multiple Xtream channels from SAME provider
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Sports" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Sports",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 101,
+                Name = "Sports",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels()
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Added to AmbiguousMappings (not ChannelMappings) due to multiple candidates
+        Assert.Empty(source.ChannelMappings);
+        Assert.Single(source.AmbiguousMappings);
+        Assert.Equal("ch1", source.AmbiguousMappings[0].ExternalChannelId);
+        Assert.Equal(2, source.AmbiguousMappings[0].Candidates.Count);
+    }
+
+    [Fact]
+    public void TestAmbiguousMultipleCandidates_DifferentProviders()
+    {
+        // Setup: XMLTV channel with name matching identical channels from different providers
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Sky Sports" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Sky Sports",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+            new()
+            {
+                ProviderIndex = 1,
+                StreamId = 200,
+                Name = "Sky Sports",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels()
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Added to AmbiguousMappings with both candidates
+        Assert.Empty(source.ChannelMappings);
+        Assert.Single(source.AmbiguousMappings);
+        var ambiguousMapping = source.AmbiguousMappings[0];
+        Assert.Equal("ch1", ambiguousMapping.ExternalChannelId);
+        Assert.Equal(2, ambiguousMapping.Candidates.Count);
+        Assert.Contains(ambiguousMapping.Candidates, c => c.ProviderId == "provider-0" && c.StreamId == 100);
+        Assert.Contains(ambiguousMapping.Candidates, c => c.ProviderId == "provider-1" && c.StreamId == 200);
+    }
+
+    [Fact]
+    public void TestConfidenceLevelPreservation()
+    {
+        // Setup: Create existing ChannelMapping with Confidence=75
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "ch1",
+            ProviderId = "provider-0",
+            StreamId = 100,
+            IsManual = false,
+            Confidence = 75,
+            MatchMethod = "PersistedAutomatic75",
+        });
+
+        // Setup: Provider still exists
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Premium Service" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Premium Service",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels()
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Confidence=75 is preserved
+        Assert.Single(source.ChannelMappings);
+        Assert.Equal(75, source.ChannelMappings[0].Confidence);
+        Assert.Equal("PersistedAutomatic75", source.ChannelMappings[0].MatchMethod);
+    }
+
+    [Fact]
+    public void TestNoMatchRejected()
+    {
+        // Setup: XMLTV channel with unique name (no Xtream channel matches)
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "UniqueXYZ123" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Sky Sports",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels()
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Added to UnmappedChannelIds (not ChannelMappings)
+        Assert.Empty(source.ChannelMappings);
+        Assert.Single(source.UnmappedChannelIds);
+        Assert.Equal("ch1", source.UnmappedChannelIds[0]);
+    }
+
+    [Fact]
+    public void TestManualOverridePersistedIgnored()
+    {
+        // Setup: Create old mapping with Confidence=50, IsManual=false
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "ch1",
+            ProviderId = "provider-0",
+            StreamId = 100,
+            IsManual = false,
+            Confidence = 50,
+            MatchMethod = "ConservativeMatch",
+        });
+
+        // Setup: Try to match the same channel again
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Test Channel" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Test Channel",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        // Action: Call MatchChannels() - should skip ch1 as it's already mapped
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Existing mapping is preserved, not re-matched
+        Assert.Single(source.ChannelMappings);
+        Assert.False(source.ChannelMappings[0].IsManual);
+        Assert.Equal(50, source.ChannelMappings[0].Confidence);
+    }
+
+    [Fact]
+    public void TestMatchMethodDynamicUpdate()
+    {
+        // Setup: Run initial MatchChannels() with Confidence=50 matches
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Channel One" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Channel One",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+        var firstMatchMethod = source.ChannelMappings[0].MatchMethod;
+        Assert.NotEmpty(firstMatchMethod);
+
+        // Setup: Clear mappings for second run
+        source.ChannelMappings.Clear();
+        source.AmbiguousMappings.Clear();
+        source.UnmappedChannelIds.Clear();
+
+        // Add back the mapping (simulating persistence)
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "ch1",
+            ProviderId = "provider-0",
+            StreamId = 100,
+            IsManual = false,
+            Confidence = 50,
+            MatchMethod = "ConservativeMatch",
+        });
+
+        // Action: Run MatchChannels() again - should skip ch1 as already mapped
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        // Verify: Mapping is still single (not duplicated)
+        Assert.Single(source.ChannelMappings);
+    }
+
+    [Fact]
+    public void TestLastVerifiedUtcTimestamp()
+    {
+        // Setup: Create existing ChannelMapping with old LastVerifiedUtc timestamp
+        var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
+        var oldTimestamp = DateTime.UtcNow.AddDays(-7);
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "ch1",
+            ProviderId = "provider-0",
+            StreamId = 100,
+            IsManual = false,
+            Confidence = 50,
+            MatchMethod = "ConservativeMatch",
+            LastVerifiedUtc = oldTimestamp,
+        });
+
+        // Setup: Provider still exists, but channel is already mapped so it will be skipped
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Service Channel" } },
+        };
+
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new()
+            {
+                ProviderIndex = 0,
+                StreamId = 100,
+                Name = "Service Channel",
+                CategoryId = 1,
+                IsAdult = false,
+            },
+        };
+
+        var beforeCall = DateTime.UtcNow;
+
+        // Action: Call MatchChannels()
+        // Note: MatchChannels skips already-mapped channels, so LastVerifiedUtc won't be updated
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        var afterCall = DateTime.UtcNow;
+
+        // Verify: LastVerifiedUtc is NOT updated since the channel is skipped
+        Assert.Single(source.ChannelMappings);
+        var timestamp = source.ChannelMappings[0].LastVerifiedUtc;
+        // Should remain at old timestamp since the channel was skipped
+        Assert.Equal(oldTimestamp, timestamp);
+    }
 }

@@ -119,5 +119,7 @@
         <Rule Id="CA1002" Action="None" />
         <!-- disable warning CA2227: Collection properties should be read-only (required for JSON deserialization DTOs) -->
         <Rule Id="CA2227" Action="None" />
+        <!-- disable warning CA1069: Enumerationsmember have the same value (by design for semantic confidence groupings) -->
+        <Rule Id="CA1069" Action="None" />
     </Rules>
 </RuleSet>

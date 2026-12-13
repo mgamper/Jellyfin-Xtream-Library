@@ -134,7 +134,264 @@ public class ExternalXmltvParser
     }
 
     /// <summary>
-    /// Matches external XMLTV channels to Xtream Live TV channels using fuzzy name matching.
+    /// Scores and returns the best match for an XMLTV channel using a cascade of matching strategies.
+    /// Tries each method in order until one succeeds, returning the first match found.
+    /// </summary>
+    /// <param name="xmltvChannel">The XMLTV channel to match.</param>
+    /// <param name="xtreamChannels">The Xtream Live TV channels to match against.</param>
+    /// <param name="source">The source configuration containing cached mappings.</param>
+    /// <param name="providerConfigs">List of active ProviderConfigs, indexed by ProviderIndex.</param>
+    /// <returns>A MatchResult if a match is found, or null if no match succeeds.</returns>
+    private MatchResult? ScoreMatch(
+        XmltvChannel xmltvChannel,
+        List<LiveStreamInfo> xtreamChannels,
+        ExternalXmltvSource source,
+        List<ProviderConfig> providerConfigs)
+    {
+        // Try matching methods in priority order, return first success
+        var result = TryManualMapping(xmltvChannel, source);
+        if (result != null)
+        {
+            return result;
+        }
+
+        result = TryPersistedAutomatic(xmltvChannel, source, xtreamChannels, providerConfigs);
+        if (result != null)
+        {
+            return result;
+        }
+
+        result = TryExactProviderId(xmltvChannel, xtreamChannels, source, providerConfigs);
+        if (result != null)
+        {
+            return result;
+        }
+
+        result = TryExactAlias(xmltvChannel);
+        if (result != null)
+        {
+            return result;
+        }
+
+        result = TryConservativeMatch(xmltvChannel, xtreamChannels);
+        if (result != null)
+        {
+            return result;
+        }
+
+        // If no confident match found, check for ambiguous candidates
+        var candidates = FindCandidateMatches(xmltvChannel, xtreamChannels);
+        if (IdentifyAmbiguous(candidates))
+        {
+            return new MatchResult
+            {
+                Confidence = 0,
+                Method = nameof(MatchConfidence.AmbiguousReview),
+                StreamId = 0,
+                ProviderIndex = 0,
+                Rationale = $"Ambiguous: {candidates.Count} equal candidates require manual review"
+            };
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Checks if the XMLTV channel has a manually-set mapping in the cache.
+    /// Manual mappings have highest priority and are never updated automatically.
+    /// </summary>
+    /// <param name="xmltvChannel">The XMLTV channel to check.</param>
+    /// <param name="source">The source configuration containing cached mappings.</param>
+    /// <returns>A MatchResult if a manual mapping is found, or null otherwise.</returns>
+    private MatchResult? TryManualMapping(
+        XmltvChannel xmltvChannel,
+        ExternalXmltvSource source)
+    {
+        var existingMapping = source.ChannelMappings.FirstOrDefault(
+            m => m.ExternalChannelId == xmltvChannel.ChannelId && m.IsManual);
+
+        if (existingMapping != null)
+        {
+            return new MatchResult
+            {
+                Confidence = (int)MatchConfidence.ManualMapping,
+                Method = nameof(MatchConfidence.ManualMapping),
+                StreamId = existingMapping.StreamId,
+                ProviderIndex = 0, // Will be resolved from ProviderId in Part 2
+                Rationale = "User-set manual mapping from cache"
+            };
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Checks if the XMLTV channel has an exact provider ID match.
+    /// This is a placeholder for a future feature where XMLTV metadata contains provider identifiers.
+    /// </summary>
+    /// <param name="xmltvChannel">The XMLTV channel to check.</param>
+    /// <param name="xtreamChannels">The Xtream Live TV channels to match against.</param>
+    /// <param name="source">The source configuration.</param>
+    /// <param name="providerConfigs">List of active ProviderConfigs.</param>
+    /// <returns>Always returns null (not yet implemented).</returns>
+    private MatchResult? TryExactProviderId(
+        XmltvChannel xmltvChannel,
+        List<LiveStreamInfo> xtreamChannels,
+        ExternalXmltvSource source,
+        List<ProviderConfig> providerConfigs)
+    {
+        // Not yet implemented - future feature for XMLTV metadata with provider ID info
+        return null;
+    }
+
+    /// <summary>
+    /// Checks if a previous automatic match exists for this XMLTV channel in the cache.
+    /// Reuses existing mappings if the provider still exists.
+    /// </summary>
+    /// <param name="xmltvChannel">The XMLTV channel to check.</param>
+    /// <param name="source">The source configuration containing cached mappings.</param>
+    /// <param name="xtreamChannels">The Xtream Live TV channels (used only for validation).</param>
+    /// <param name="providerConfigs">List of active ProviderConfigs, indexed by ProviderIndex.</param>
+    /// <returns>A MatchResult if a persisted automatic mapping is found and valid, or null otherwise.</returns>
+    private MatchResult? TryPersistedAutomatic(
+        XmltvChannel xmltvChannel,
+        ExternalXmltvSource source,
+        List<LiveStreamInfo> xtreamChannels,
+        List<ProviderConfig> providerConfigs)
+    {
+        var existingMapping = source.ChannelMappings.FirstOrDefault(
+            m => m.ExternalChannelId == xmltvChannel.ChannelId && !m.IsManual);
+
+        if (existingMapping != null)
+        {
+            // Verify that the provider still exists
+            var providerExists = providerConfigs.Any(pc => pc.ProviderId == existingMapping.ProviderId);
+
+            if (!providerExists)
+            {
+                return null; // Provider deleted, force re-match
+            }
+
+            // Find the provider index
+            var providerIndex = providerConfigs.FindIndex(pc => pc.ProviderId == existingMapping.ProviderId);
+            if (providerIndex < 0)
+            {
+                return null; // Should not happen, but safety check
+            }
+
+            // Update verification timestamp
+            existingMapping.LastVerifiedUtc = DateTime.UtcNow;
+
+            // Return with existing confidence (which could be 50 or 75)
+            var confidenceLevel = existingMapping.Confidence == 75 ? "PersistedAutomatic75" : "PersistedAutomatic50";
+
+            return new MatchResult
+            {
+                Confidence = existingMapping.Confidence,
+                Method = confidenceLevel,
+                StreamId = existingMapping.StreamId,
+                ProviderIndex = providerIndex,
+                Rationale = "Reused from previous automatic match"
+            };
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Checks if an exact alias match exists for this XMLTV channel.
+    /// This is a placeholder for a future feature with an alias registry.
+    /// </summary>
+    /// <param name="xmltvChannel">The XMLTV channel to check.</param>
+    /// <returns>Always returns null (not yet implemented).</returns>
+    private MatchResult? TryExactAlias(XmltvChannel xmltvChannel)
+    {
+        // TODO Phase 4D: Implement exact alias matching from registry
+        return null;
+    }
+
+    /// <summary>
+    /// Attempts to find a conservative fuzzy match for the XMLTV channel.
+    /// Uses FindCandidateMatches() to get potential matches and validates confidence gap.
+    /// </summary>
+    /// <param name="xmltvChannel">The XMLTV channel to match.</param>
+    /// <param name="xtreamChannels">The Xtream Live TV channels to match against.</param>
+    /// <returns>A MatchResult with confidence=50 if single candidate found, or null if ambiguous or no match.</returns>
+    private MatchResult? TryConservativeMatch(
+        XmltvChannel xmltvChannel,
+        List<LiveStreamInfo> xtreamChannels)
+    {
+        var candidates = FindCandidateMatches(xmltvChannel, xtreamChannels);
+
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        if (candidates.Count == 1)
+        {
+            var (providerIndex, streamId) = candidates[0];
+            return new MatchResult
+            {
+                Confidence = (int)MatchConfidence.ConservativeMatch,
+                Method = nameof(MatchConfidence.ConservativeMatch),
+                StreamId = streamId,
+                ProviderIndex = providerIndex,
+                Rationale = "Single fuzzy name match candidate"
+            };
+        }
+
+        // Multiple candidates - validate confidence gap
+        if (ValidateConfidenceGap(candidates))
+        {
+            var (providerIndex, streamId) = candidates[0];
+            return new MatchResult
+            {
+                Confidence = (int)MatchConfidence.ConservativeMatch,
+                Method = nameof(MatchConfidence.ConservativeMatch),
+                StreamId = streamId,
+                ProviderIndex = providerIndex,
+                Rationale = "Top fuzzy match with sufficient confidence gap"
+            };
+        }
+
+        // Gap too small, candidates are ambiguous
+        return null;
+    }
+
+    /// <summary>
+    /// Validates that candidates have sufficient confidence gap to avoid ambiguity.
+    /// For fuzzy matches where all candidates have equal confidence, this checks for ambiguity.
+    /// </summary>
+    /// <param name="candidates">List of candidate (ProviderIndex, StreamId) tuples.</param>
+    /// <returns>True if candidates have sufficient gap (>= 25 points) or single candidate, false if ambiguous.</returns>
+    private bool ValidateConfidenceGap(List<(int ProviderIndex, int StreamId)> candidates)
+    {
+        if (candidates.Count <= 1)
+        {
+            return true;
+        }
+
+        // For now, all fuzzy matches have the same confidence (50), so multiple candidates are ambiguous
+        // Log warning when ambiguity is detected
+        _logger.LogWarning("Confidence gap too small ({Count} equal candidates), marking as ambiguous for review", candidates.Count);
+
+        return false;
+    }
+
+    /// <summary>
+    /// Checks if multiple candidate matches exist that require manual disambiguation.
+    /// </summary>
+    /// <param name="candidates">List of candidate (ProviderIndex, StreamId) tuples.</param>
+    /// <returns>True if multiple candidates exist (ambiguous), false otherwise.</returns>
+    private bool IdentifyAmbiguous(List<(int ProviderIndex, int StreamId)> candidates)
+    {
+        return candidates.Count > 1;
+    }
+
+    /// <summary>
+    /// Matches external XMLTV channels to Xtream Live TV channels using unified scoring-driven matching.
+    /// Replaces three separate code paths with ScoreMatch() as the single point of scoring.
     /// Updates the source's mapping lists with results.
     /// </summary>
     /// <param name="xmltvChannels">The XMLTV channels to match.</param>
@@ -163,43 +420,49 @@ public class ExternalXmltvParser
                 continue;
             }
 
-            var candidates = FindCandidateMatches(xmltvChannel, xtreamChannels);
+            var scoreResult = ScoreMatch(xmltvChannel, xtreamChannels, source, providerConfigs);
 
-            if (candidates.Count == 1)
+            if (scoreResult != null)
             {
-                var (providerIndex, streamId) = candidates[0];
-                var providerId = providerIndex < providerConfigs.Count ? providerConfigs[providerIndex].ProviderId : string.Empty;
+                if (scoreResult.Confidence > 0)
+                {
+                    var providerId = scoreResult.ProviderIndex < providerConfigs.Count
+                        ? providerConfigs[scoreResult.ProviderIndex].ProviderId
+                        : string.Empty;
 
-                source.ChannelMappings.Add(new ExternalChannelMapping
-                {
-                    ExternalChannelId = xmltvChannel.ChannelId,
-                    ProviderId = providerId,
-                    StreamId = streamId,
-                    MatchMethod = "ConservativeMatch",
-                    Confidence = 50,
-                    LastVerifiedUtc = DateTime.UtcNow,
-                });
-                _logger.LogDebug("Matched XMLTV channel {XmltvChannelId} to Xtream channel (providerId={ProviderId}, stream={StreamId})", xmltvChannel.ChannelId, providerId, streamId);
-            }
-            else if (candidates.Count > 1)
-            {
-                var mappings = candidates.Select(c =>
-                {
-                    var providerId = c.ProviderIndex < providerConfigs.Count ? providerConfigs[c.ProviderIndex].ProviderId : string.Empty;
-                    return new ExternalChannelMapping
+                    source.ChannelMappings.Add(new ExternalChannelMapping
                     {
                         ExternalChannelId = xmltvChannel.ChannelId,
                         ProviderId = providerId,
-                        StreamId = c.StreamId,
-                    };
-                }).ToList();
-
-                source.AmbiguousMappings.Add(new ExternalAmbiguousMapping
+                        StreamId = scoreResult.StreamId,
+                        IsManual = scoreResult.Method == nameof(MatchConfidence.ManualMapping),
+                        MatchMethod = scoreResult.Method,
+                        Confidence = scoreResult.Confidence,
+                        LastVerifiedUtc = DateTime.UtcNow,
+                    });
+                    _logger.LogDebug("Matched XMLTV channel {XmltvChannelId} to Xtream channel (method={Method}, confidence={Confidence}, providerId={ProviderId}, stream={StreamId})", xmltvChannel.ChannelId, scoreResult.Method, scoreResult.Confidence, providerId, scoreResult.StreamId);
+                }
+                else if (scoreResult.Confidence == 0 && scoreResult.Method == nameof(MatchConfidence.AmbiguousReview))
                 {
-                    ExternalChannelId = xmltvChannel.ChannelId,
-                    Candidates = mappings,
-                });
-                _logger.LogDebug("Ambiguous match for XMLTV channel {XmltvChannelId}: {CandidateCount} candidates", xmltvChannel.ChannelId, candidates.Count);
+                    var candidates = FindCandidateMatches(xmltvChannel, xtreamChannels);
+                    var mappings = candidates.Select(c =>
+                    {
+                        var providerId = c.ProviderIndex < providerConfigs.Count ? providerConfigs[c.ProviderIndex].ProviderId : string.Empty;
+                        return new ExternalChannelMapping
+                        {
+                            ExternalChannelId = xmltvChannel.ChannelId,
+                            ProviderId = providerId,
+                            StreamId = c.StreamId,
+                        };
+                    }).ToList();
+
+                    source.AmbiguousMappings.Add(new ExternalAmbiguousMapping
+                    {
+                        ExternalChannelId = xmltvChannel.ChannelId,
+                        Candidates = mappings,
+                    });
+                    _logger.LogDebug("Ambiguous match for XMLTV channel {XmltvChannelId}: {CandidateCount} candidates", xmltvChannel.ChannelId, candidates.Count);
+                }
             }
             else
             {
