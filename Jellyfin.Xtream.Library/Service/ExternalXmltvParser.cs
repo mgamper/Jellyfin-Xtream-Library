@@ -18,6 +18,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Xml;
 using System.Xml.Linq;
 using Jellyfin.Xtream.Library.Client.Models;
 using Jellyfin.Xtream.Library.Configuration;
@@ -53,8 +54,19 @@ public class ExternalXmltvParser
 
         try
         {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = 100 * 1024 * 1024,
+                IgnoreWhitespace = true,
+                IgnoreComments = true,
+                ConformanceLevel = ConformanceLevel.Document
+            };
+
             using var reader = new StringReader(xmlContent);
-            var doc = XDocument.Load(reader, LoadOptions.None);
+            using var xmlReader = XmlReader.Create(reader, settings);
+            var doc = XDocument.Load(xmlReader);
             var root = doc.Root;
 
             if (root == null || root.Name.LocalName != "tv")
@@ -105,6 +117,12 @@ public class ExternalXmltvParser
             source.LastParseError = null;
             _logger.LogInformation("Parsed {ChannelCount} channels from XMLTV source {SourceId}", channels.Count, source.SourceId);
 
+            return channels;
+        }
+        catch (XmlException ex) when (ex.Message.Contains("DOCTYPE", StringComparison.OrdinalIgnoreCase))
+        {
+            source.LastParseError = "DTD attack detected: DOCTYPE not allowed";
+            _logger.LogWarning(ex, "DTD attack detected in XMLTV content for source {SourceId}", source.SourceId);
             return channels;
         }
         catch (Exception ex)

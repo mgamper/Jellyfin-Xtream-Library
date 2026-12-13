@@ -123,7 +123,19 @@ public class ExternalXmltvAggregator
     {
         try
         {
-            var doc = XDocument.Parse(externalXmlContent, LoadOptions.None);
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = 100 * 1024 * 1024,
+                IgnoreWhitespace = true,
+                IgnoreComments = true,
+                ConformanceLevel = ConformanceLevel.Document
+            };
+
+            using var reader = new System.IO.StringReader(externalXmlContent);
+            using var xmlReader = XmlReader.Create(reader, settings);
+            var doc = XDocument.Load(xmlReader);
             var root = doc.Root;
 
             if (root == null || root.Name.LocalName != "tv")
@@ -247,6 +259,10 @@ public class ExternalXmltvAggregator
             }
 
             _logger.LogInformation("Aggregated {AppendedCount} programmes from external source {SourceId} ({ProcessedCount} total read)", appendedCount, source.SourceId, processedCount);
+        }
+        catch (XmlException ex) when (ex.Message.Contains("DOCTYPE", StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning(ex, "DTD attack detected in external XMLTV content from source {SourceId}", source.SourceId);
         }
         catch (Exception ex)
         {

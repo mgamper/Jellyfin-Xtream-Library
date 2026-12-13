@@ -32,6 +32,21 @@ namespace Jellyfin.Xtream.Library.Service;
 /// </summary>
 public class ExternalXmltvFetcher
 {
+    /// <summary>
+    /// Maximum allowed size of compressed XMLTV content (50 MB).
+    /// </summary>
+    private const long MaxCompressedXmltvBytes = 50 * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum allowed size of decompressed XMLTV content (100 MB).
+    /// </summary>
+    private const long MaxDecompressedXmltvBytes = 100 * 1024 * 1024;
+
+    /// <summary>
+    /// Maximum allowed compression ratio (100:1) to detect decompression bombs.
+    /// </summary>
+    private const double MaxCompressionRatio = 100.0;
+
     private readonly HttpClient _httpClient;
     private readonly ILogger<ExternalXmltvFetcher> _logger;
 
@@ -78,8 +93,21 @@ public class ExternalXmltvFetcher
                 return null;
             }
 
+            // Validate Content-Length header to prevent large transfers
+            long compressedBytes = 0;
+            if (response.Content.Headers.ContentLength.HasValue)
+            {
+                compressedBytes = response.Content.Headers.ContentLength.Value;
+                if (compressedBytes > MaxCompressedXmltvBytes)
+                {
+                    source.LastFetchError = $"Content size {compressedBytes} exceeds maximum allowed {MaxCompressedXmltvBytes} bytes";
+                    _logger.LogWarning("XMLTV source {SourceUrl} exceeds max compressed size: {CompressedBytes} bytes", source.SourceUrl, compressedBytes);
+                    return null;
+                }
+            }
+
             using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            var xml = await DecompressIfNeededAsync(contentStream, response.Content.Headers.ContentType?.MediaType, cancellationToken).ConfigureAwait(false);
+            var xml = await DecompressIfNeededAsync(contentStream, response.Content.Headers.ContentType?.MediaType, compressedBytes, cancellationToken).ConfigureAwait(false);
 
             source.LastFetchUtc = DateTime.UtcNow;
             source.LastFetchError = null;
@@ -110,12 +138,18 @@ public class ExternalXmltvFetcher
     /// <summary>
     /// Determines if content is gzip-compressed by checking magic bytes and/or Content-Type.
     /// Decompresses gzip or returns uncompressed content as UTF-8 string.
+    /// Enforces size limits and detects decompression bombs.
     /// </summary>
     /// <param name="stream">The input stream (may be gzip-compressed).</param>
     /// <param name="contentType">The Content-Type header value, if available (e.g., "application/gzip").</param>
+    /// <param name="compressedBytes">Size of compressed content in bytes, or 0 if unknown.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The decompressed or uncompressed content as UTF-8 string.</returns>
-    private async Task<string?> DecompressIfNeededAsync(Stream stream, string? contentType, CancellationToken cancellationToken)
+    private async Task<string?> DecompressIfNeededAsync(
+        Stream stream,
+        string? contentType,
+        long compressedBytes,
+        CancellationToken cancellationToken)
     {
         const int gzipHeaderSize = 2;
         const byte gzipByte1 = 0x1f;
@@ -124,7 +158,13 @@ public class ExternalXmltvFetcher
         var buffer = new byte[gzipHeaderSize];
         int bytesRead = await stream.ReadAsync(new Memory<byte>(buffer), cancellationToken).ConfigureAwait(false);
 
+        // Validate GZIP header if present
         bool isGzip = bytesRead == gzipHeaderSize && buffer[0] == gzipByte1 && buffer[1] == gzipByte2;
+
+        if (!isGzip && bytesRead > 0 && bytesRead < gzipHeaderSize && !string.IsNullOrEmpty(contentType) && contentType.Contains("gzip", StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning("Truncated GZIP header detected: only {BytesRead} bytes read instead of {HeaderSize}", bytesRead, gzipHeaderSize);
+        }
 
         if (!isGzip && !string.IsNullOrEmpty(contentType) && contentType.Contains("gzip", StringComparison.OrdinalIgnoreCase))
         {
@@ -141,21 +181,74 @@ public class ExternalXmltvFetcher
                 await stream.CopyToAsync(memoryStream, 81920, cancellationToken).ConfigureAwait(false);
                 memoryStream.Seek(0, SeekOrigin.Begin);
 
+                // Check actual size of compressed data
+                long actualCompressedSize = memoryStream.Length;
+                if (actualCompressedSize > MaxCompressedXmltvBytes)
+                {
+                    throw new InvalidOperationException($"Compressed content size {actualCompressedSize} exceeds maximum allowed {MaxCompressedXmltvBytes} bytes");
+                }
+
                 using var gzipStream = new GZipStream(memoryStream, CompressionMode.Decompress);
                 using var decompressedStream = new MemoryStream();
-                await gzipStream.CopyToAsync(decompressedStream, 81920, cancellationToken).ConfigureAwait(false);
+
+                // Monitor decompressed size to detect decompression bombs
+                long decompressedBytes = 0;
+                byte[] copyBuffer = new byte[81920];
+                int bytesToRead;
+                while ((bytesToRead = await gzipStream.ReadAsync(copyBuffer, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    decompressedBytes += bytesToRead;
+
+                    // Check decompressed size limit
+                    if (decompressedBytes > MaxDecompressedXmltvBytes)
+                    {
+                        throw new InvalidOperationException($"Decompressed content size {decompressedBytes} exceeds maximum allowed {MaxDecompressedXmltvBytes} bytes");
+                    }
+
+                    // Check compression ratio to detect decompression bombs
+                    if (compressedBytes > 0 && decompressedBytes > 0)
+                    {
+                        double ratio = (double)decompressedBytes / compressedBytes;
+                        if (ratio > MaxCompressionRatio)
+                        {
+                            throw new InvalidOperationException($"Compression ratio {ratio:F2}:1 exceeds maximum allowed {MaxCompressionRatio}:1 (potential decompression bomb)");
+                        }
+                    }
+
+                    await decompressedStream.WriteAsync(new ReadOnlyMemory<byte>(copyBuffer, 0, bytesToRead), cancellationToken).ConfigureAwait(false);
+                }
+
+                double compressionRatio = compressedBytes > 0 ? (double)decompressedBytes / compressedBytes : 0.0;
+                _logger.LogDebug(
+                    "Successfully decompressed XMLTV content: {CompressedBytes} bytes -> {DecompressedBytes} bytes (ratio: {Ratio:F2}:1)",
+                    actualCompressedSize,
+                    decompressedBytes,
+                    compressionRatio);
+
                 return Encoding.UTF8.GetString(decompressedStream.ToArray());
             }
             else
             {
                 await memoryStream.WriteAsync(new ReadOnlyMemory<byte>(buffer, 0, bytesRead), cancellationToken).ConfigureAwait(false);
                 await stream.CopyToAsync(memoryStream, 81920, cancellationToken).ConfigureAwait(false);
+
+                long uncompressedSize = memoryStream.Length;
+                if (uncompressedSize > MaxDecompressedXmltvBytes)
+                {
+                    throw new InvalidOperationException($"Uncompressed content size {uncompressedSize} exceeds maximum allowed {MaxDecompressedXmltvBytes} bytes");
+                }
+
                 return Encoding.UTF8.GetString(memoryStream.ToArray());
             }
         }
         catch (IOException ex)
         {
-            _logger.LogError(ex, "Failed to decompress XMLTV content");
+            _logger.LogError(ex, "Failed to decompress XMLTV content: {Error}", ex.Message);
+            return null;
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogError(ex, "Security validation failed during XMLTV decompression: {Error}", ex.Message);
             return null;
         }
     }
