@@ -246,6 +246,21 @@ public class PluginConfiguration : BasePluginConfiguration
     public int EpgDaysToFetch { get; set; } = 2;
 
     /// <summary>
+    /// Gets or sets external XMLTV source configurations for EPG aggregation.
+    /// </summary>
+    public List<ExternalXmltvSource> ExternalXmltvSources { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets the external EPG source refresh interval in hours.
+    /// </summary>
+    public int ExternalEpgRefreshIntervalHours { get; set; } = 24;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether external XMLTV sources are enabled.
+    /// </summary>
+    public bool EnableExternalXmltvSources { get; set; }
+
+    /// <summary>
     /// Gets or sets the Live TV output format (m3u8 or ts).
     /// </summary>
     public string LiveTvOutputFormat { get; set; } = "ts";
@@ -638,6 +653,7 @@ public class PluginConfiguration : BasePluginConfiguration
         M3UCacheMinutes = Math.Max(M3UCacheMinutes, 1);
         EpgCacheMinutes = Math.Max(EpgCacheMinutes, 1);
         EpgDaysToFetch = Math.Clamp(EpgDaysToFetch, 1, 14);
+        ExternalEpgRefreshIntervalHours = Math.Max(ExternalEpgRefreshIntervalHours, 1);
         CatchupDays = Math.Clamp(CatchupDays, 1, 30);
         CatchupTimeShiftMinutes = Math.Clamp(CatchupTimeShiftMinutes, -720, 720);
         CatchupBlockMinutes = CatchupBlockMinutes <= 0 ? 0 : Math.Clamp(CatchupBlockMinutes, 5, 240);

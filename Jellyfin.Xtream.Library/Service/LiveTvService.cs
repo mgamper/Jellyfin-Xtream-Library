@@ -49,6 +49,7 @@ public class LiveTvService : IDisposable
     private readonly IServerApplicationHost _appHost;
     private readonly ILogger<LiveTvService> _logger;
     private readonly ILiveChannelCatalogStore _liveChannelCatalogStore;
+    private readonly ExternalXmltvAggregator _externalXmltvAggregator;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _catalogRefreshLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, LiveChannelCatalogSnapshot> _catalogCache = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _m3uLock = new(1, 1);
@@ -78,13 +79,15 @@ public class LiveTvService : IDisposable
     /// <param name="appHost">The Jellyfin application host (used to resolve the server base URL for channel-logo proxy links).</param>
     /// <param name="logger">The logger instance.</param>
     /// <param name="liveChannelCatalogStore">The persistent provider-wide Live TV catalog store.</param>
+    /// <param name="externalXmltvAggregator">The external XMLTV aggregator service.</param>
     public LiveTvService(
         IXtreamClient client,
         IDispatcharrClient dispatcharrClient,
         IServerApplicationPaths appPaths,
         IServerApplicationHost appHost,
         ILogger<LiveTvService> logger,
-        ILiveChannelCatalogStore? liveChannelCatalogStore = null)
+        ILiveChannelCatalogStore? liveChannelCatalogStore = null,
+        ExternalXmltvAggregator? externalXmltvAggregator = null)
     {
         _client = client;
         _dispatcharrClient = dispatcharrClient;
@@ -93,6 +96,10 @@ public class LiveTvService : IDisposable
         _logger = logger;
         _liveChannelCatalogStore = liveChannelCatalogStore
             ?? new LiveChannelCatalogStore(appPaths, NullLogger<LiveChannelCatalogStore>.Instance);
+        _externalXmltvAggregator = externalXmltvAggregator ?? new ExternalXmltvAggregator(
+            new ExternalXmltvFetcher(NullLogger<ExternalXmltvFetcher>.Instance),
+            new ExternalXmltvParser(NullLogger<ExternalXmltvParser>.Instance),
+            NullLogger<ExternalXmltvAggregator>.Instance);
     }
 
     /// <summary>
@@ -1583,10 +1590,56 @@ public class LiveTvService : IDisposable
             }
 
             await RecordCatchupHistoryAsync(history, cancellationToken).ConfigureAwait(false);
+
+            if (config.EnableExternalXmltvSources && config.ExternalXmltvSources.Count > 0)
+            {
+                await AppendExternalXmltvProgrammesAsync(sb, channels, config, window, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         sb.AppendLine("</tv>");
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Fetches and aggregates external XMLTV sources into the EPG output.
+    /// Only called if external sources are enabled and configured.
+    /// </summary>
+    private async Task AppendExternalXmltvProgrammesAsync(
+        StringBuilder sb,
+        List<LiveStreamInfo> channels,
+        PluginConfiguration config,
+        (long Start, long End) window,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var externalSources = await _externalXmltvAggregator.ProcessExternalSourcesAsync(
+                config.ExternalXmltvSources,
+                channels,
+                cancellationToken).ConfigureAwait(false);
+
+            if (externalSources.Count == 0)
+            {
+                _logger.LogDebug("No external XMLTV sources were processed");
+                return;
+            }
+
+            foreach (var (source, xmlContent) in externalSources)
+            {
+                if (source.ChannelMappings.Count == 0)
+                {
+                    _logger.LogDebug("Skipping external XMLTV source {SourceId}: no channel mappings", source.SourceId);
+                    continue;
+                }
+
+                _externalXmltvAggregator.AppendExternalProgrammes(sb, xmlContent, source, channels, window);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error aggregating external XMLTV sources into EPG");
+        }
     }
 
     /// <summary>

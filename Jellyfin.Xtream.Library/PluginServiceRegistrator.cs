@@ -36,6 +36,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     {
         serviceCollection.AddHttpClient<IXtreamClient, XtreamClient>();
         serviceCollection.AddHttpClient<IDispatcharrClient, DispatcharrClient>();
+        serviceCollection.AddHttpClient<ExternalXmltvFetcher>();
         serviceCollection.AddSingleton<MetadataCache>();
         serviceCollection.AddSingleton<IMetadataLookupService, MetadataLookupService>();
         serviceCollection.AddSingleton<SnapshotService>();
@@ -46,6 +47,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<ILiveChannelCatalogStore>(
             serviceProvider => serviceProvider.GetRequiredService<LiveChannelCatalogStore>());
         serviceCollection.AddSingleton<StrmSyncService>();
+        serviceCollection.AddSingleton<ExternalXmltvParser>();
+        serviceCollection.AddSingleton<ExternalXmltvAggregator>();
         serviceCollection.AddSingleton<LiveTvService>();
         serviceCollection.AddSingleton<ITunerHost, XtreamTunerHost>();
         serviceCollection.AddSingleton<CatchupEpgCache>();
