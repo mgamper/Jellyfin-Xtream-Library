@@ -15,6 +15,7 @@
 
 using System;
 using System.Collections.Generic;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Xtream.Library.Configuration;
 
@@ -23,6 +24,15 @@ namespace Jellyfin.Xtream.Library.Configuration;
 /// </summary>
 public class ExternalXmltvSource
 {
+    /// <summary>Minimum supported source refresh interval in hours.</summary>
+    public const int MinRefreshIntervalHours = 1;
+
+    /// <summary>Maximum supported source refresh interval in hours (one year).</summary>
+    public const int MaxRefreshIntervalHours = 8760;
+
+    /// <summary>Default source refresh interval in hours.</summary>
+    public const int DefaultRefreshIntervalHours = 24;
+
     /// <summary>
     /// Gets or sets a unique identifier for this source (URL hash or UUID).
     /// Used to track mappings and cache validity.
@@ -48,7 +58,7 @@ public class ExternalXmltvSource
     /// Gets or sets the refresh interval in hours (default 24).
     /// How often the source is re-downloaded and re-parsed.
     /// </summary>
-    public int RefreshIntervalHours { get; set; } = 24;
+    public int RefreshIntervalHours { get; set; } = DefaultRefreshIntervalHours;
 
     /// <summary>
     /// Gets or sets the timestamp (UTC) of the last successful fetch.
@@ -93,6 +103,27 @@ public class ExternalXmltvSource
     /// Gets or sets the parse error message, if the last parse failed.
     /// </summary>
     public string? LastParseError { get; set; }
+
+    /// <summary>Clamps an interval to the supported range.</summary>
+    /// <param name="hours">The configured interval in hours.</param>
+    /// <returns>The supported interval in hours.</returns>
+    public static int NormalizeRefreshIntervalHours(int hours)
+        => Math.Clamp(hours, MinRefreshIntervalHours, MaxRefreshIntervalHours);
+
+    internal TimeSpan GetRefreshInterval(ILogger logger)
+    {
+        var configured = RefreshIntervalHours;
+        var normalized = NormalizeRefreshIntervalHours(configured);
+        if (configured != normalized)
+        {
+            logger.LogWarning(
+                "External XMLTV refresh interval {ConfiguredHours} hours is outside the supported range; using {EffectiveHours} hours",
+                configured,
+                normalized);
+        }
+
+        return TimeSpan.FromHours(normalized);
+    }
 }
 
 /// <summary>

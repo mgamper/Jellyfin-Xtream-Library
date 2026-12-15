@@ -185,7 +185,7 @@ public class ExternalXmltvParserTests
     }
 
     [Fact]
-    public void MatchChannels_WithPrefixMatch_CreatesMapping()
+    public void MatchChannels_WithPrefixMatch_DoesNotGuessDifferentChannel()
     {
         var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
         var xmltvChannels = new List<XmltvChannel>
@@ -207,7 +207,696 @@ public class ExternalXmltvParserTests
 
         _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
-        Assert.Single(source.ChannelMappings);
+        Assert.Empty(source.ChannelMappings);
+        Assert.Equal("ch1", Assert.Single(source.UnmappedChannelIds));
+    }
+
+    [Theory]
+    [InlineData("DAZN 1", "DAZN 2")]
+    [InlineData("DAZN", "DAZN 1")]
+    [InlineData("DAZN 1", "DAZN 10")]
+    [InlineData("DAZN 1 DE", "DAZN 1 AT")]
+    [InlineData("DAZN SD", "DAZN")]
+    [InlineData("DAZN 1 4K", "DAZN 1")]
+    [InlineData("Channel +1", "Channel 1")]
+    [InlineData("Sky Sports F1+1", "Sky Sports F11")]
+    [InlineData("BBC One London", "BBC One Scotland")]
+    [InlineData("BBC One", "BBC One London")]
+    [InlineData("Sky Sports F1", "Sky Sports F2")]
+    [InlineData("Sky Sports F1", "Sky Sports Formula 1")]
+    [InlineData("Sky Sports F1", "Sky Sports")]
+    [InlineData("Sports Network East", "Sports Network West")]
+    public void MatchChannels_DistinctNamesWithOneCandidate_AreNotGuessed(string xmlName, string streamName)
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel> { new() { ChannelId = "ch1", DisplayNames = new List<string> { xmlName } } };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = streamName } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Empty(source.AmbiguousMappings);
+        Assert.Equal("ch1", Assert.Single(source.UnmappedChannelIds));
+    }
+
+    [Theory]
+    [InlineData("DAZN 1", "DAZN 1 HD")]
+    [InlineData("BBC One London HD", "BBC One London")]
+    [InlineData("Sky Sports F1 HD", "Sky Sports F1")]
+    [InlineData("Sky Sports Formula 1 HD", "Sky Sports Formula 1")]
+    public void MatchChannels_ExplicitSameNameAndQualityVariant_Maps(string xmlName, string streamName)
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel> { new() { ChannelId = "ch1", DisplayNames = new List<string> { xmlName } } };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 1, StreamId = 100, Name = streamName } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        var mapping = Assert.Single(source.ChannelMappings);
+        Assert.Equal("provider-1", mapping.ProviderId);
+        Assert.Equal(100, mapping.StreamId);
+    }
+
+    [Fact]
+    public void MatchChannels_NumberedCandidates_OnlyMatchesSameNumber()
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel> { new() { ChannelId = "ch1", DisplayNames = new List<string> { "DAZN 1" } } };
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 0, StreamId = 100, Name = "DAZN 1" },
+            new() { ProviderIndex = 0, StreamId = 101, Name = "DAZN 2" },
+        };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Equal(100, Assert.Single(source.ChannelMappings).StreamId);
+        Assert.Empty(source.AmbiguousMappings);
+    }
+
+    [Fact]
+    public void MatchChannels_SkyFormula1_UsesExplicitXmltvDisplayName()
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "Sky Sports F1", "Sky Sports Formula 1" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "Sky Sports Formula 1 HD" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Equal(100, Assert.Single(source.ChannelMappings).StreamId);
+    }
+
+    [Theory]
+    [InlineData("DAZN1.ca", "CA - DAZN 1", "CA: DAZN 1 PPV", "CA: DAZN 10 PPV")]
+    [InlineData("DAZN2.ca", "CA - DAZN 2", "CA: DAZN 2 PPV", "CA: DAZN 20 PPV")]
+    public void MatchChannels_ConflictingNumberedAliases_SingleCandidateRequiresReview(
+        string id,
+        string firstName,
+        string secondName,
+        string conflictingName)
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = id, DisplayNames = new List<string> { firstName, secondName, conflictingName } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 1, StreamId = 100, Name = conflictingName },
+        };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Empty(source.UnmappedChannelIds);
+        var ambiguous = Assert.Single(source.AmbiguousMappings);
+        Assert.Equal(id, ambiguous.ExternalChannelId);
+        var candidate = Assert.Single(ambiguous.Candidates);
+        Assert.Equal("provider-1", candidate.ProviderId);
+        Assert.Equal(100, candidate.StreamId);
+    }
+
+    [Fact]
+    public void MatchChannels_ConflictingSkyArtsAlias_RequiresReviewWithAllProviderCandidates()
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "sky-f1", DisplayNames = new List<string> { "UK: Sky Sports F1", "UK: Sky Arts HD" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 1, StreamId = 100, Name = "UK: Sky Arts HD" },
+            new() { ProviderIndex = 0, StreamId = 100, Name = "UK: Sky Arts" },
+        };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        var candidates = Assert.Single(source.AmbiguousMappings).Candidates;
+        Assert.Collection(
+            candidates,
+            c =>
+            {
+                Assert.Equal("provider-1", c.ProviderId);
+                Assert.Equal(100, c.StreamId);
+            },
+            c =>
+            {
+                Assert.Equal("provider-0", c.ProviderId);
+                Assert.Equal(100, c.StreamId);
+            });
+    }
+
+    [Fact]
+    public void MatchChannels_ConflictingSkyArtsAlias_SingleCandidateRequiresReview()
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "sky-f1", DisplayNames = new List<string> { "Sky Sports F1", "Sky Arts" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "Sky Arts" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Equal(100, Assert.Single(Assert.Single(source.AmbiguousMappings).Candidates).StreamId);
+    }
+
+    [Fact]
+    public void MatchChannels_ConflictingAliasesWithoutCandidates_StillRequireReview()
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "DAZN 1", "DAZN 10" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "Unrelated" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Empty(source.UnmappedChannelIds);
+        Assert.Empty(Assert.Single(source.AmbiguousMappings).Candidates);
+    }
+
+    [Theory]
+    [InlineData("CA - DAZN 1 HD", "CA: DAZN 1")]
+    [InlineData("Sky Sports F1", "Sky Sports Formula 1 HD")]
+    public void MatchChannels_ConsistentAliases_StillMatch(string firstName, string secondName)
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { firstName, secondName } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = secondName } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Equal(100, Assert.Single(source.ChannelMappings).StreamId);
+        Assert.Empty(source.AmbiguousMappings);
+    }
+
+    [Theory]
+    [InlineData("CA: DAZN 1", "US: DAZN 1")]
+    [InlineData("CA: DAZN 1", "CA: DAZN 1 PPV")]
+    [InlineData("Sky Sports F1", "Sky Sports F11")]
+    public void MatchChannels_RegionPpvAndNumberDifferences_RequireReview(string firstName, string secondName)
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { firstName, secondName } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = firstName } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Single(Assert.Single(source.AmbiguousMappings).Candidates);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MatchChannels_ConflictingAliases_OnlyPreservesManualMapping(bool isManual)
+    {
+        var timestamp = DateTime.UtcNow.AddDays(-1);
+        var source = new ExternalXmltvSource();
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "DAZN1.ca",
+            ProviderId = "provider-1",
+            StreamId = 100,
+            IsManual = isManual,
+            LastVerifiedUtc = timestamp,
+        });
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "DAZN1.ca", DisplayNames = new List<string> { "DAZN 1", "DAZN 10" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 200, Name = "DAZN 10" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        if (isManual)
+        {
+            var mapping = Assert.Single(source.ChannelMappings);
+            Assert.True(mapping.IsManual);
+            Assert.Equal("provider-1", mapping.ProviderId);
+            Assert.Equal(100, mapping.StreamId);
+            Assert.Equal(timestamp, mapping.LastVerifiedUtc);
+            Assert.Empty(source.AmbiguousMappings);
+        }
+        else
+        {
+            Assert.Empty(source.ChannelMappings);
+            var candidate = Assert.Single(Assert.Single(source.AmbiguousMappings).Candidates);
+            Assert.Equal("provider-0", candidate.ProviderId);
+            Assert.Equal(200, candidate.StreamId);
+        }
+    }
+
+    [Fact]
+    public void MatchChannels_DuplicateExternalIds_ReviewConflictingAliasesTogether()
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "DAZN1.ca", DisplayNames = new List<string> { "DAZN 1" } },
+            new() { ChannelId = "DAZN1.ca", DisplayNames = new List<string> { "DAZN 10" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "DAZN 1" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Single(Assert.Single(source.AmbiguousMappings).Candidates);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MatchChannels_CompetingExternalIds_RequireReviewRegardlessOfOrder(bool reverse)
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "first", DisplayNames = new List<string> { "News" } },
+            new() { ChannelId = "second", DisplayNames = new List<string> { "News HD" } },
+        };
+        if (reverse)
+        {
+            xmltvChannels.Reverse();
+        }
+
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "News" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Equal(2, source.AmbiguousMappings.Count);
+        Assert.Equal(xmltvChannels.Select(c => c.ChannelId), source.AmbiguousMappings.Select(a => a.ExternalChannelId));
+        Assert.All(source.AmbiguousMappings, review =>
+        {
+            var candidate = Assert.Single(review.Candidates);
+            Assert.Equal("provider-0", candidate.ProviderId);
+            Assert.Equal(100, candidate.StreamId);
+        });
+    }
+
+    [Fact]
+    public void MatchChannels_SameStreamIdWithDifferentProviders_DoesNotCollide()
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "news", DisplayNames = new List<string> { "News" } },
+            new() { ChannelId = "sport", DisplayNames = new List<string> { "Sport" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 0, StreamId = 100, Name = "News" },
+            new() { ProviderIndex = 1, StreamId = 100, Name = "Sport" },
+        };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Equal(2, source.ChannelMappings.Count);
+        Assert.Contains(source.ChannelMappings, m => m.ExternalChannelId == "news" && m.ProviderId == "provider-0");
+        Assert.Contains(source.ChannelMappings, m => m.ExternalChannelId == "sport" && m.ProviderId == "provider-1");
+        Assert.Empty(source.AmbiguousMappings);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MatchChannels_ManualTarget_BlocksCompetingAutomaticMapping(bool enableAutoMatch)
+    {
+        var source = new ExternalXmltvSource { EnableAutoMatch = enableAutoMatch };
+        var manual = new ExternalChannelMapping { ExternalChannelId = "manual", ProviderId = "provider-0", StreamId = 100, IsManual = true };
+        source.ChannelMappings.Add(manual);
+        source.ChannelMappings.Add(new ExternalChannelMapping { ExternalChannelId = "auto", ProviderId = "provider-0", StreamId = 100 });
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "manual", DisplayNames = new List<string> { "News" } },
+            new() { ChannelId = "auto", DisplayNames = new List<string> { "News" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "News" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Same(manual, Assert.Single(source.ChannelMappings));
+        var review = Assert.Single(source.AmbiguousMappings);
+        Assert.Equal("auto", review.ExternalChannelId);
+        Assert.Equal(100, Assert.Single(review.Candidates).StreamId);
+    }
+
+    [Fact]
+    public void MatchChannels_AutoMatchDisabled_CompetingLegacyMappingsRequireReview()
+    {
+        var source = new ExternalXmltvSource { EnableAutoMatch = false };
+        source.ChannelMappings.Add(new ExternalChannelMapping { ExternalChannelId = "first", ProviderId = "provider-0", StreamId = 100 });
+        source.ChannelMappings.Add(new ExternalChannelMapping { ExternalChannelId = "second", ProviderId = "provider-0", StreamId = 100 });
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "first", DisplayNames = new List<string> { "News" } },
+            new() { ChannelId = "second", DisplayNames = new List<string> { "News" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "News" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Equal(2, source.AmbiguousMappings.Count);
+        Assert.All(source.AmbiguousMappings, review => Assert.Single(review.Candidates));
+    }
+
+    [Fact]
+    public void MatchChannels_UnrelatedSavedTarget_BlocksCompetingAutomaticMapping()
+    {
+        var source = new ExternalXmltvSource();
+        var existing = new ExternalChannelMapping { ExternalChannelId = "absent", ProviderId = "provider-0", StreamId = 100 };
+        source.ChannelMappings.Add(existing);
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "present", DisplayNames = new List<string> { "News" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "News" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Same(existing, Assert.Single(source.ChannelMappings));
+        Assert.Equal("present", Assert.Single(source.AmbiguousMappings).ExternalChannelId);
+    }
+
+    [Theory]
+    [InlineData(8, false)]
+    [InlineData(9, true)]
+    public void MatchChannels_DisplayNameLimit_RequiresReviewWhenAliasesAreTruncated(int nameCount, bool truncated)
+    {
+        var source = new ExternalXmltvSource();
+        var names = string.Concat(Enumerable.Repeat("<display-name>DAZN 1</display-name>", 8));
+        if (nameCount > 8)
+        {
+            names += "<display-name>DAZN 10</display-name>";
+        }
+
+        var channels = _parser.ParseXmltvChannels($"<tv><channel id=\"ch1\">{names}</channel></tv>", source);
+        var channel = Assert.Single(channels);
+        Assert.Equal(truncated, channel.HasTruncatedDisplayNames);
+        Assert.Equal(8, channel.DisplayNames.Count);
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "DAZN 1" } };
+
+        _parser.MatchChannels(channels, xtreamChannels, source, CreateProviderConfigs());
+
+        if (truncated)
+        {
+            Assert.Empty(source.ChannelMappings);
+            Assert.Single(Assert.Single(source.AmbiguousMappings).Candidates);
+        }
+        else
+        {
+            Assert.Single(source.ChannelMappings);
+            Assert.Empty(source.AmbiguousMappings);
+        }
+    }
+
+    [Fact]
+    public void MatchChannels_TruncatedAliasOnDuplicateId_RevalidatesLegacyAutomaticMapping()
+    {
+        var source = new ExternalXmltvSource { EnableAutoMatch = false };
+        source.ChannelMappings.Add(new ExternalChannelMapping { ExternalChannelId = "ch1", ProviderId = "provider-0", StreamId = 100 });
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "News" } },
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "News" }, HasTruncatedDisplayNames = true },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "News" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Single(Assert.Single(source.AmbiguousMappings).Candidates);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MatchChannels_TruncatedAliases_PreserveManualButReviewLegacyAutomatic(bool isManual)
+    {
+        var source = new ExternalXmltvSource();
+        var mapping = new ExternalChannelMapping { ExternalChannelId = "ch1", ProviderId = "provider-0", StreamId = 100, IsManual = isManual };
+        source.ChannelMappings.Add(mapping);
+        var names = string.Concat(Enumerable.Repeat("<display-name>News</display-name>", 8));
+        var xml = $"<tv><channel id=\"ch1\">{names}<display-name>Sport</display-name></channel></tv>";
+        var xmltvChannels = _parser.ParseXmltvChannels(xml, source);
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "News" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        if (isManual)
+        {
+            Assert.Same(mapping, Assert.Single(source.ChannelMappings));
+            Assert.Empty(source.AmbiguousMappings);
+        }
+        else
+        {
+            Assert.Empty(source.ChannelMappings);
+            Assert.Single(Assert.Single(source.AmbiguousMappings).Candidates);
+        }
+    }
+
+    [Fact]
+    public void MatchChannels_AutoMatchDisabled_RevalidatesExistingWithoutCreatingNewMappings()
+    {
+        var source = new ExternalXmltvSource { EnableAutoMatch = false };
+        var valid = new ExternalChannelMapping { ExternalChannelId = "valid", ProviderId = "provider-0", StreamId = 100 };
+        var absent = new ExternalChannelMapping { ExternalChannelId = "absent", ProviderId = "provider-1", StreamId = 500 };
+        source.ChannelMappings.Add(valid);
+        source.ChannelMappings.Add(absent);
+        source.ChannelMappings.Add(new ExternalChannelMapping { ExternalChannelId = "unsafe", ProviderId = "provider-1", StreamId = 200 });
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "valid", DisplayNames = new List<string> { "News" } },
+            new() { ChannelId = "unsafe", DisplayNames = new List<string> { "DAZN 1", "DAZN 10" } },
+            new() { ChannelId = "new", DisplayNames = new List<string> { "Sport" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 0, StreamId = 100, Name = "News" },
+            new() { ProviderIndex = 1, StreamId = 200, Name = "DAZN 10" },
+            new() { ProviderIndex = 0, StreamId = 300, Name = "Sport" },
+        };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Equal(2, source.ChannelMappings.Count);
+        Assert.Contains(valid, source.ChannelMappings);
+        Assert.Contains(absent, source.ChannelMappings);
+        var review = Assert.Single(source.AmbiguousMappings);
+        Assert.Equal("unsafe", review.ExternalChannelId);
+        Assert.Equal(200, Assert.Single(review.Candidates).StreamId);
+    }
+
+    [Fact]
+    public void MatchChannels_AutoMatchDisabled_ChangedTargetRequiresReview()
+    {
+        var source = new ExternalXmltvSource { EnableAutoMatch = false };
+        source.ChannelMappings.Add(new ExternalChannelMapping { ExternalChannelId = "ch1", ProviderId = "provider-1", StreamId = 100 });
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "News" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "News" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        var candidate = Assert.Single(Assert.Single(source.AmbiguousMappings).Candidates);
+        Assert.Equal("provider-0", candidate.ProviderId);
+        Assert.Equal(100, candidate.StreamId);
+    }
+
+    [Fact]
+    public void MatchChannels_RevalidatingCurrentIds_LeavesManualAndUnrelatedMappingsUntouched()
+    {
+        var source = new ExternalXmltvSource();
+        var manual = new ExternalChannelMapping { ExternalChannelId = "ch1", ProviderId = "provider-1", StreamId = 100, IsManual = true };
+        var unrelated = new ExternalChannelMapping { ExternalChannelId = "other", ProviderId = "provider-0", StreamId = 200 };
+        source.ChannelMappings.Add(manual);
+        source.ChannelMappings.Add(unrelated);
+        source.ChannelMappings.Add(new ExternalChannelMapping { ExternalChannelId = "ch1", ProviderId = "provider-0", StreamId = 300 });
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "DAZN 1", "DAZN 10" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 300, Name = "DAZN 10" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Equal(2, source.ChannelMappings.Count);
+        Assert.Contains(manual, source.ChannelMappings);
+        Assert.Contains(unrelated, source.ChannelMappings);
+        Assert.Empty(source.AmbiguousMappings);
+    }
+
+    [Fact]
+    public void MatchChannels_NoXtreamChannels_PreservesExistingMappingsAndReview()
+    {
+        var source = new ExternalXmltvSource();
+        var mapping = new ExternalChannelMapping { ExternalChannelId = "ch1", ProviderId = "provider-0", StreamId = 100 };
+        source.ChannelMappings.Add(mapping);
+        source.AmbiguousMappings.Add(new ExternalAmbiguousMapping { ExternalChannelId = "other" });
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "ch1", DisplayNames = new List<string> { "DAZN 1", "DAZN 10" } },
+        };
+
+        _parser.MatchChannels(xmltvChannels, new List<LiveStreamInfo>(), source, CreateProviderConfigs());
+
+        Assert.Same(mapping, Assert.Single(source.ChannelMappings));
+        Assert.Equal("other", Assert.Single(source.AmbiguousMappings).ExternalChannelId);
+    }
+
+    [Fact]
+    public void MatchChannels_SameStreamIdAcrossProviders_RemainsAmbiguous()
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel> { new() { ChannelId = "ch1", DisplayNames = new List<string> { "DAZN 1" } } };
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 0, StreamId = 100, Name = "DAZN 1 HD" },
+            new() { ProviderIndex = 1, StreamId = 100, Name = "DAZN 1" },
+        };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        var candidates = Assert.Single(source.AmbiguousMappings).Candidates;
+        Assert.Equal(2, candidates.Count);
+        Assert.Contains(candidates, c => c.ProviderId == "provider-0" && c.StreamId == 100);
+        Assert.Contains(candidates, c => c.ProviderId == "provider-1" && c.StreamId == 100);
+    }
+
+    [Fact]
+    public void MatchChannels_IndexedNames_PreserveInputOrderAndExistingMappings()
+    {
+        var source = new ExternalXmltvSource();
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "existing",
+            ProviderId = "provider-0",
+            StreamId = 999,
+            IsManual = true,
+        });
+        var xmltvChannels = new List<XmltvChannel>
+        {
+            new() { ChannelId = "existing", DisplayNames = new List<string> { "DAZN 2" } },
+            new() { ChannelId = "dazn", DisplayNames = new List<string> { "DAZN 1" } },
+            new() { ChannelId = "dazn", DisplayNames = new List<string> { "DAZN 1 HD" } },
+            new() { ChannelId = "bbc", DisplayNames = new List<string> { "BBC One HD", "BBC One" } },
+        };
+        var xtreamChannels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 1, StreamId = 100, Name = "BBC One" },
+            new() { ProviderIndex = 0, StreamId = 201, Name = "DAZN 2" },
+            new() { ProviderIndex = 1, StreamId = 200, Name = "DAZN 1 HD" },
+            new() { ProviderIndex = 0, StreamId = 100, Name = "BBC One HD" },
+            new() { ProviderIndex = 1, StreamId = 200, Name = "DAZN 1" },
+        };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Equal(2, source.ChannelMappings.Count);
+        Assert.True(source.ChannelMappings[0].IsManual);
+        Assert.Equal(999, source.ChannelMappings[0].StreamId);
+        Assert.Equal("dazn", source.ChannelMappings[1].ExternalChannelId);
+        Assert.Equal("provider-1", source.ChannelMappings[1].ProviderId);
+        Assert.Equal(200, source.ChannelMappings[1].StreamId);
+        var candidates = Assert.Single(source.AmbiguousMappings).Candidates;
+        Assert.Collection(
+            candidates,
+            c =>
+            {
+                Assert.Equal("provider-1", c.ProviderId);
+                Assert.Equal(100, c.StreamId);
+            },
+            c =>
+            {
+                Assert.Equal("provider-0", c.ProviderId);
+                Assert.Equal(100, c.StreamId);
+            });
+        Assert.Empty(source.UnmappedChannelIds);
+    }
+
+    [Theory]
+    [InlineData("dummy-123")]
+    [InlineData("DUMMY-123")]
+    public void MatchChannels_DummyId_IsNotAutomaticallyMapped(string id)
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel> { new() { ChannelId = id, DisplayNames = new List<string> { "DAZN 1" } } };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "DAZN 1" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        Assert.Empty(source.ChannelMappings);
+        Assert.Empty(source.AmbiguousMappings);
+        Assert.Equal(id, Assert.Single(source.UnmappedChannelIds));
+    }
+
+    [Fact]
+    public void MatchChannels_DummyId_PreservesManualMapping()
+    {
+        var source = new ExternalXmltvSource();
+        source.ChannelMappings.Add(new ExternalChannelMapping
+        {
+            ExternalChannelId = "dummy-123",
+            ProviderId = "provider-1",
+            StreamId = 100,
+            IsManual = true,
+        });
+        var xmltvChannels = new List<XmltvChannel> { new() { ChannelId = "dummy-123", DisplayNames = new List<string> { "DAZN 1" } } };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "DAZN 1" } };
+
+        _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
+
+        var mapping = Assert.Single(source.ChannelMappings);
+        Assert.True(mapping.IsManual);
+        Assert.Equal("provider-1", mapping.ProviderId);
+        Assert.Empty(source.UnmappedChannelIds);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(3)]
+    public void MatchChannels_InvalidProviderIndex_ThrowsInsteadOfCreatingUnqualifiedMapping(int providerIndex)
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel> { new() { ChannelId = "ch1", DisplayNames = new List<string> { "DAZN 1" } } };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = providerIndex, StreamId = 100, Name = "DAZN 1" } };
+
+        Assert.Throws<ArgumentException>(() => _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs()));
+        Assert.Empty(source.ChannelMappings);
+    }
+
+    [Fact]
+    public void MatchChannels_MissingProviderId_ThrowsInsteadOfCreatingUnqualifiedMapping()
+    {
+        var source = new ExternalXmltvSource();
+        var xmltvChannels = new List<XmltvChannel> { new() { ChannelId = "ch1", DisplayNames = new List<string> { "DAZN 1" } } };
+        var xtreamChannels = new List<LiveStreamInfo> { new() { ProviderIndex = 0, StreamId = 100, Name = "DAZN 1" } };
+        var providers = CreateProviderConfigs();
+        providers[0].ProviderId = string.Empty;
+
+        Assert.Throws<ArgumentException>(() => _parser.MatchChannels(xmltvChannels, xtreamChannels, source, providers));
+        Assert.Empty(source.ChannelMappings);
     }
 
     [Fact]
@@ -688,7 +1377,7 @@ public class ExternalXmltvParserTests
     }
 
     [Fact]
-    public void TestPersistedMappingReuse()
+    public void TestPersistedMappingRevalidated()
     {
         // Setup: Create existing ChannelMapping with Confidence=50 (conservative from earlier run)
         var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
@@ -722,16 +1411,12 @@ public class ExternalXmltvParserTests
             },
         };
 
-        // Action: Call MatchChannels()
-        // Note: MatchChannels skips already-mapped channels, so the existing mapping is preserved as-is
         _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
-        // Verify: Existing mapping is preserved (not modified since it's skipped)
         Assert.Single(source.ChannelMappings);
         Assert.Equal(50, source.ChannelMappings[0].Confidence);
         Assert.Equal("ConservativeMatch", source.ChannelMappings[0].MatchMethod);
-        // Timestamp should not change since the channel was skipped
-        Assert.Equal(oldTimestamp, source.ChannelMappings[0].LastVerifiedUtc);
+        Assert.True(source.ChannelMappings[0].LastVerifiedUtc > oldTimestamp);
     }
 
     [Fact]
@@ -767,15 +1452,11 @@ public class ExternalXmltvParserTests
             },
         };
 
-        // Action: Call MatchChannels()
-        // The old mapping for stale provider is skipped (not updated), and a new match won't be created
-        // because the channel already exists in ChannelMappings (even if stale)
         _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
-        // Verify: Old stale mapping is preserved as-is
         Assert.Single(source.ChannelMappings);
-        Assert.Equal("provider-99", source.ChannelMappings[0].ProviderId);
-        Assert.Equal(100, source.ChannelMappings[0].StreamId);
+        Assert.Equal("provider-1", source.ChannelMappings[0].ProviderId);
+        Assert.Equal(200, source.ChannelMappings[0].StreamId);
     }
 
     [Fact]
@@ -925,7 +1606,7 @@ public class ExternalXmltvParserTests
     }
 
     [Fact]
-    public void TestConfidenceLevelPreservation()
+    public void TestRevalidatedAutomaticUsesCurrentConfidence()
     {
         // Setup: Create existing ChannelMapping with Confidence=75
         var source = new ExternalXmltvSource { SourceId = "test", SourceUrl = "http://test.com" };
@@ -960,10 +1641,9 @@ public class ExternalXmltvParserTests
         // Action: Call MatchChannels()
         _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
-        // Verify: Confidence=75 is preserved
         Assert.Single(source.ChannelMappings);
-        Assert.Equal(75, source.ChannelMappings[0].Confidence);
-        Assert.Equal("PersistedAutomatic75", source.ChannelMappings[0].MatchMethod);
+        Assert.Equal(50, source.ChannelMappings[0].Confidence);
+        Assert.Equal("ConservativeMatch", source.ChannelMappings[0].MatchMethod);
     }
 
     [Fact]
@@ -1030,10 +1710,8 @@ public class ExternalXmltvParserTests
             },
         };
 
-        // Action: Call MatchChannels() - should skip ch1 as it's already mapped
         _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
-        // Verify: Existing mapping is preserved, not re-matched
         Assert.Single(source.ChannelMappings);
         Assert.False(source.ChannelMappings[0].IsManual);
         Assert.Equal(50, source.ChannelMappings[0].Confidence);
@@ -1081,7 +1759,6 @@ public class ExternalXmltvParserTests
             MatchMethod = "ConservativeMatch",
         });
 
-        // Action: Run MatchChannels() again - should skip ch1 as already mapped
         _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
         // Verify: Mapping is still single (not duplicated)
@@ -1105,7 +1782,7 @@ public class ExternalXmltvParserTests
             LastVerifiedUtc = oldTimestamp,
         });
 
-        // Setup: Provider still exists, but channel is already mapped so it will be skipped
+        // Setup: Provider still exists and the channel name still matches.
         var xmltvChannels = new List<XmltvChannel>
         {
             new() { ChannelId = "ch1", DisplayNames = new List<string> { "Service Channel" } },
@@ -1125,16 +1802,12 @@ public class ExternalXmltvParserTests
 
         var beforeCall = DateTime.UtcNow;
 
-        // Action: Call MatchChannels()
-        // Note: MatchChannels skips already-mapped channels, so LastVerifiedUtc won't be updated
         _parser.MatchChannels(xmltvChannels, xtreamChannels, source, CreateProviderConfigs());
 
         var afterCall = DateTime.UtcNow;
 
-        // Verify: LastVerifiedUtc is NOT updated since the channel is skipped
         Assert.Single(source.ChannelMappings);
         var timestamp = source.ChannelMappings[0].LastVerifiedUtc;
-        // Should remain at old timestamp since the channel was skipped
-        Assert.Equal(oldTimestamp, timestamp);
+        Assert.InRange(timestamp, beforeCall, afterCall);
     }
 }

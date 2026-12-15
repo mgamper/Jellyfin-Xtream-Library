@@ -18,8 +18,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Xml;
-using System.Xml.Linq;
 using Jellyfin.Xtream.Library.Client.Models;
 using Jellyfin.Xtream.Library.Configuration;
 using Microsoft.Extensions.Logging;
@@ -31,6 +31,18 @@ namespace Jellyfin.Xtream.Library.Service;
 /// </summary>
 public class ExternalXmltvParser
 {
+    /// <summary>
+    /// Maximum number of XML characters accepted while parsing an XMLTV document.
+    /// </summary>
+    public const long MaxXmltvCharacters = 256L * 1024 * 1024;
+    internal const int MaxXmltvDepth = 64;
+    private const int MaxChannelCount = 100_000;
+    private const int MaxChannelMetadataCharacters = 32 * 1024 * 1024;
+    private const int MaxChannelIdCharacters = 1024;
+    private const int MaxDisplayNamesPerChannel = 8;
+    private const int MaxDisplayNameCharacters = 512;
+    private const int MaxIconUrlCharacters = 4096;
+
     private readonly ILogger<ExternalXmltvParser> _logger;
 
     /// <summary>
@@ -50,66 +62,62 @@ public class ExternalXmltvParser
     /// <returns>A list of extracted channels, or empty if parse fails.</returns>
     public List<XmltvChannel> ParseXmltvChannels(string xmlContent, ExternalXmltvSource source)
     {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(xmlContent));
+        return ParseXmltvChannels(stream, source, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Streams an XMLTV document and extracts bounded channel metadata while validating the full document.
+    /// </summary>
+    /// <param name="stream">The XMLTV document stream. The stream remains open.</param>
+    /// <param name="source">The source configuration to store parse errors in.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>Extracted channel metadata, or an empty list if parsing fails.</returns>
+    public List<XmltvChannel> ParseXmltvChannels(
+        Stream stream,
+        ExternalXmltvSource source,
+        CancellationToken cancellationToken)
+    {
         var channels = new List<XmltvChannel>();
 
         try
         {
-            var settings = new XmlReaderSettings
-            {
-                DtdProcessing = DtdProcessing.Prohibit,
-                XmlResolver = null,
-                MaxCharactersInDocument = 100 * 1024 * 1024,
-                IgnoreWhitespace = true,
-                IgnoreComments = true,
-                ConformanceLevel = ConformanceLevel.Document
-            };
-
-            using var reader = new StringReader(xmlContent);
-            using var xmlReader = XmlReader.Create(reader, settings);
-            var doc = XDocument.Load(xmlReader);
-            var root = doc.Root;
-
-            if (root == null || root.Name.LocalName != "tv")
+            using var xmlReader = XmlReader.Create(stream, CreateSettings());
+            var root = xmlReader.MoveToContent();
+            if (root != XmlNodeType.Element || xmlReader.LocalName != "tv" || xmlReader.NamespaceURI.Length != 0)
             {
                 source.LastParseError = "Root element is not <tv>";
                 _logger.LogWarning("Invalid XMLTV root element for source {SourceId}", source.SourceId);
                 return channels;
             }
 
-            foreach (var channelElement in root.Elements(XName.Get("channel")))
+            int rootDepth = xmlReader.Depth;
+            int metadataCharacters = 0;
+            while (xmlReader.Read())
             {
-                try
+                cancellationToken.ThrowIfCancellationRequested();
+                if (xmlReader.Depth > MaxXmltvDepth)
                 {
-                    var channelId = channelElement.Attribute("id")?.Value;
-                    if (string.IsNullOrWhiteSpace(channelId))
-                    {
-                        continue;
-                    }
-
-                    var channel = new XmltvChannel { ChannelId = channelId };
-
-                    var displayNames = channelElement
-                        .Elements(XName.Get("display-name"))
-                        .Select(e => e.Value)
-                        .Where(v => !string.IsNullOrWhiteSpace(v))
-                        .ToList();
-
-                    channel.DisplayNames.AddRange(displayNames);
-
-                    var icon = channelElement.Element(XName.Get("icon"));
-                    if (icon != null)
-                    {
-                        channel.IconUrl = icon.Attribute("src")?.Value;
-                    }
-
-                    if (channel.DisplayNames.Count > 0 || !string.IsNullOrWhiteSpace(channel.IconUrl))
-                    {
-                        channels.Add(channel);
-                    }
+                    throw new XmlException("XMLTV nesting depth exceeds the configured limit.");
                 }
-                catch (Exception ex)
+
+                if (xmlReader.NodeType != XmlNodeType.Element
+                    || xmlReader.Depth != rootDepth + 1
+                    || xmlReader.NamespaceURI.Length != 0
+                    || xmlReader.LocalName != "channel")
                 {
-                    _logger.LogWarning(ex, "Failed to parse XMLTV channel element for source {SourceId}", source.SourceId);
+                    continue;
+                }
+
+                var channel = ReadChannel(xmlReader, ref metadataCharacters, cancellationToken);
+                if (channel != null)
+                {
+                    if (channels.Count >= MaxChannelCount)
+                    {
+                        throw new XmlException("XMLTV channel count exceeds the configured limit.");
+                    }
+
+                    channels.Add(channel);
                 }
             }
 
@@ -119,18 +127,176 @@ public class ExternalXmltvParser
 
             return channels;
         }
-        catch (XmlException ex) when (ex.Message.Contains("DOCTYPE", StringComparison.OrdinalIgnoreCase))
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (XmlException ex) when (
+            ex.Message.Contains("DTD", StringComparison.OrdinalIgnoreCase)
+            || ex.Message.Contains("DOCTYPE", StringComparison.OrdinalIgnoreCase))
         {
             source.LastParseError = "DTD attack detected: DOCTYPE not allowed";
-            _logger.LogWarning(ex, "DTD attack detected in XMLTV content for source {SourceId}", source.SourceId);
+            _logger.LogWarning("DTD attack detected in XMLTV content for source {SourceId}", source.SourceId);
             return channels;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            source.LastParseError = $"Parse error: {ex.Message}";
-            _logger.LogError(ex, "Failed to parse XMLTV content for source {SourceId}", source.SourceId);
+            source.LastParseError = "Invalid or oversized XMLTV content";
+            _logger.LogError("Failed to parse XMLTV content for source {SourceId}", source.SourceId);
             return channels;
         }
+    }
+
+    internal static XmlReaderSettings CreateSettings()
+    {
+        return new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = MaxXmltvCharacters,
+            MaxCharactersFromEntities = 0,
+            IgnoreWhitespace = true,
+            IgnoreComments = true,
+            ConformanceLevel = ConformanceLevel.Document,
+            CloseInput = false
+        };
+    }
+
+    private static XmltvChannel? ReadChannel(
+        XmlReader reader,
+        ref int metadataCharacters,
+        CancellationToken cancellationToken)
+    {
+        var channelId = ReadBoundedAttribute(reader, "id", MaxChannelIdCharacters);
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            return null;
+        }
+
+        metadataCharacters = checked(metadataCharacters + channelId.Length);
+        if (metadataCharacters > MaxChannelMetadataCharacters)
+        {
+            throw new XmlException("XMLTV channel metadata exceeds the configured limit.");
+        }
+
+        var channel = new XmltvChannel { ChannelId = channelId };
+        using var channelReader = reader.ReadSubtree();
+        while (channelReader.Read())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (channelReader.Depth > MaxXmltvDepth)
+            {
+                throw new XmlException("XMLTV nesting depth exceeds the configured limit.");
+            }
+
+            if (channelReader.NodeType != XmlNodeType.Element || channelReader.NamespaceURI.Length != 0)
+            {
+                continue;
+            }
+
+            if (channelReader.LocalName == "display-name")
+            {
+                var name = ReadBoundedElementText(channelReader, MaxDisplayNameCharacters);
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    metadataCharacters = checked(metadataCharacters + name.Length);
+                    if (channel.DisplayNames.Count < MaxDisplayNamesPerChannel)
+                    {
+                        channel.DisplayNames.Add(name);
+                    }
+                    else
+                    {
+                        channel.HasTruncatedDisplayNames = true;
+                    }
+                }
+            }
+            else if (channelReader.LocalName == "icon" && string.IsNullOrEmpty(channel.IconUrl))
+            {
+                var iconUrl = ReadBoundedAttribute(channelReader, "src", MaxIconUrlCharacters);
+                if (!string.IsNullOrWhiteSpace(iconUrl))
+                {
+                    metadataCharacters = checked(metadataCharacters + iconUrl.Length);
+                    channel.IconUrl = iconUrl;
+                }
+            }
+
+            if (metadataCharacters > MaxChannelMetadataCharacters)
+            {
+                throw new XmlException("XMLTV channel metadata exceeds the configured limit.");
+            }
+        }
+
+        return channel.DisplayNames.Count > 0 || !string.IsNullOrWhiteSpace(channel.IconUrl) ? channel : null;
+    }
+
+    internal static string? ReadBoundedAttribute(XmlReader reader, string attributeName, int maximumCharacters)
+    {
+        if (!reader.MoveToAttribute(attributeName))
+        {
+            return null;
+        }
+
+        try
+        {
+            var value = new StringBuilder(Math.Min(maximumCharacters, 256));
+            var buffer = new char[256];
+            int read;
+            while ((read = reader.ReadValueChunk(buffer, 0, buffer.Length)) > 0)
+            {
+                if (value.Length > maximumCharacters - read)
+                {
+                    throw new XmlException("XMLTV attribute exceeds the configured limit.");
+                }
+
+                value.Append(buffer, 0, read);
+            }
+
+            return value.ToString();
+        }
+        finally
+        {
+            reader.MoveToElement();
+        }
+    }
+
+    internal static string ReadBoundedElementText(XmlReader reader, int maximumCharacters)
+    {
+        if (reader.IsEmptyElement)
+        {
+            return string.Empty;
+        }
+
+        int elementDepth = reader.Depth;
+        var value = new StringBuilder(Math.Min(maximumCharacters, 256));
+        var buffer = new char[256];
+        while (reader.Read())
+        {
+            if (reader.Depth > MaxXmltvDepth)
+            {
+                throw new XmlException("XMLTV nesting depth exceeds the configured limit.");
+            }
+
+            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == elementDepth)
+            {
+                break;
+            }
+
+            if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.SignificantWhitespace or XmlNodeType.Whitespace)
+            {
+                int read;
+                while ((read = reader.ReadValueChunk(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (value.Length > maximumCharacters - read)
+                    {
+                        throw new XmlException("XMLTV text exceeds the configured limit.");
+                    }
+
+                    value.Append(buffer, 0, read);
+                }
+            }
+        }
+
+        return value.ToString();
     }
 
     /// <summary>
@@ -141,27 +307,32 @@ public class ExternalXmltvParser
     /// <param name="xtreamChannels">The Xtream Live TV channels to match against.</param>
     /// <param name="source">The source configuration containing cached mappings.</param>
     /// <param name="providerConfigs">List of active ProviderConfigs, indexed by ProviderIndex.</param>
+    /// <param name="nameIndex">Normalized names indexed to Xtream channel positions.</param>
+    /// <param name="candidates">Name candidates, retained for ambiguity reporting.</param>
     /// <returns>A MatchResult if a match is found, or null if no match succeeds.</returns>
     private MatchResult? ScoreMatch(
         XmltvChannel xmltvChannel,
         List<LiveStreamInfo> xtreamChannels,
         ExternalXmltvSource source,
-        List<ProviderConfig> providerConfigs)
+        List<ProviderConfig> providerConfigs,
+        Dictionary<string, List<int>> nameIndex,
+        out List<(int ProviderIndex, int StreamId)> candidates)
     {
-        // Try matching methods in priority order, return first success
-        var result = TryManualMapping(xmltvChannel, source);
-        if (result != null)
+        candidates = new List<(int, int)>();
+        if (xmltvChannel.HasTruncatedDisplayNames || HasConflictingAliases(xmltvChannel.DisplayNames))
         {
-            return result;
+            candidates = FindCandidateMatches(xmltvChannel, xtreamChannels, nameIndex);
+            return new MatchResult
+            {
+                Confidence = 0,
+                Method = nameof(MatchConfidence.AmbiguousReview),
+                StreamId = 0,
+                ProviderIndex = 0,
+                Rationale = "Incomplete or conflicting XMLTV display names require manual review"
+            };
         }
 
-        result = TryPersistedAutomatic(xmltvChannel, source, xtreamChannels, providerConfigs);
-        if (result != null)
-        {
-            return result;
-        }
-
-        result = TryExactProviderId(xmltvChannel, xtreamChannels, source, providerConfigs);
+        var result = TryExactProviderId(xmltvChannel, xtreamChannels, source, providerConfigs);
         if (result != null)
         {
             return result;
@@ -173,14 +344,14 @@ public class ExternalXmltvParser
             return result;
         }
 
-        result = TryConservativeMatch(xmltvChannel, xtreamChannels);
+        candidates = FindCandidateMatches(xmltvChannel, xtreamChannels, nameIndex);
+        result = TryConservativeMatch(candidates);
         if (result != null)
         {
             return result;
         }
 
         // If no confident match found, check for ambiguous candidates
-        var candidates = FindCandidateMatches(xmltvChannel, xtreamChannels);
         if (IdentifyAmbiguous(candidates))
         {
             return new MatchResult
@@ -190,35 +361,6 @@ public class ExternalXmltvParser
                 StreamId = 0,
                 ProviderIndex = 0,
                 Rationale = $"Ambiguous: {candidates.Count} equal candidates require manual review"
-            };
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// Checks if the XMLTV channel has a manually-set mapping in the cache.
-    /// Manual mappings have highest priority and are never updated automatically.
-    /// </summary>
-    /// <param name="xmltvChannel">The XMLTV channel to check.</param>
-    /// <param name="source">The source configuration containing cached mappings.</param>
-    /// <returns>A MatchResult if a manual mapping is found, or null otherwise.</returns>
-    private MatchResult? TryManualMapping(
-        XmltvChannel xmltvChannel,
-        ExternalXmltvSource source)
-    {
-        var existingMapping = source.ChannelMappings.FirstOrDefault(
-            m => m.ExternalChannelId == xmltvChannel.ChannelId && m.IsManual);
-
-        if (existingMapping != null)
-        {
-            return new MatchResult
-            {
-                Confidence = (int)MatchConfidence.ManualMapping,
-                Method = nameof(MatchConfidence.ManualMapping),
-                StreamId = existingMapping.StreamId,
-                ProviderIndex = 0, // Will be resolved from ProviderId in Part 2
-                Rationale = "User-set manual mapping from cache"
             };
         }
 
@@ -245,60 +387,6 @@ public class ExternalXmltvParser
     }
 
     /// <summary>
-    /// Checks if a previous automatic match exists for this XMLTV channel in the cache.
-    /// Reuses existing mappings if the provider still exists.
-    /// </summary>
-    /// <param name="xmltvChannel">The XMLTV channel to check.</param>
-    /// <param name="source">The source configuration containing cached mappings.</param>
-    /// <param name="xtreamChannels">The Xtream Live TV channels (used only for validation).</param>
-    /// <param name="providerConfigs">List of active ProviderConfigs, indexed by ProviderIndex.</param>
-    /// <returns>A MatchResult if a persisted automatic mapping is found and valid, or null otherwise.</returns>
-    private MatchResult? TryPersistedAutomatic(
-        XmltvChannel xmltvChannel,
-        ExternalXmltvSource source,
-        List<LiveStreamInfo> xtreamChannels,
-        List<ProviderConfig> providerConfigs)
-    {
-        var existingMapping = source.ChannelMappings.FirstOrDefault(
-            m => m.ExternalChannelId == xmltvChannel.ChannelId && !m.IsManual);
-
-        if (existingMapping != null)
-        {
-            // Verify that the provider still exists
-            var providerExists = providerConfigs.Any(pc => pc.ProviderId == existingMapping.ProviderId);
-
-            if (!providerExists)
-            {
-                return null; // Provider deleted, force re-match
-            }
-
-            // Find the provider index
-            var providerIndex = providerConfigs.FindIndex(pc => pc.ProviderId == existingMapping.ProviderId);
-            if (providerIndex < 0)
-            {
-                return null; // Should not happen, but safety check
-            }
-
-            // Update verification timestamp
-            existingMapping.LastVerifiedUtc = DateTime.UtcNow;
-
-            // Return with existing confidence (which could be 50 or 75)
-            var confidenceLevel = existingMapping.Confidence == 75 ? "PersistedAutomatic75" : "PersistedAutomatic50";
-
-            return new MatchResult
-            {
-                Confidence = existingMapping.Confidence,
-                Method = confidenceLevel,
-                StreamId = existingMapping.StreamId,
-                ProviderIndex = providerIndex,
-                Rationale = "Reused from previous automatic match"
-            };
-        }
-
-        return null;
-    }
-
-    /// <summary>
     /// Checks if an exact alias match exists for this XMLTV channel.
     /// This is a placeholder for a future feature with an alias registry.
     /// </summary>
@@ -312,17 +400,12 @@ public class ExternalXmltvParser
 
     /// <summary>
     /// Attempts to find a conservative fuzzy match for the XMLTV channel.
-    /// Uses FindCandidateMatches() to get potential matches and validates confidence gap.
+    /// Validates the confidence gap between name candidates.
     /// </summary>
-    /// <param name="xmltvChannel">The XMLTV channel to match.</param>
-    /// <param name="xtreamChannels">The Xtream Live TV channels to match against.</param>
+    /// <param name="candidates">Provider-qualified name candidates.</param>
     /// <returns>A MatchResult with confidence=50 if single candidate found, or null if ambiguous or no match.</returns>
-    private MatchResult? TryConservativeMatch(
-        XmltvChannel xmltvChannel,
-        List<LiveStreamInfo> xtreamChannels)
+    private MatchResult? TryConservativeMatch(List<(int ProviderIndex, int StreamId)> candidates)
     {
-        var candidates = FindCandidateMatches(xmltvChannel, xtreamChannels);
-
         if (candidates.Count == 0)
         {
             return null;
@@ -404,8 +487,15 @@ public class ExternalXmltvParser
         ExternalXmltvSource source,
         List<ProviderConfig> providerConfigs)
     {
-        source.AmbiguousMappings.Clear();
-        source.UnmappedChannelIds.Clear();
+        foreach (var channel in xtreamChannels)
+        {
+            if (channel.ProviderIndex < 0
+                || channel.ProviderIndex >= providerConfigs.Count
+                || string.IsNullOrWhiteSpace(providerConfigs[channel.ProviderIndex].ProviderId))
+            {
+                throw new ArgumentException("Each Xtream channel must have a valid provider identity.", nameof(xtreamChannels));
+            }
+        }
 
         if (xmltvChannels.Count == 0 || xtreamChannels.Count == 0)
         {
@@ -413,24 +503,101 @@ public class ExternalXmltvParser
             return;
         }
 
-        foreach (var xmltvChannel in xmltvChannels)
+        var channelGroups = xmltvChannels.GroupBy(c => c.ChannelId, StringComparer.Ordinal).ToList();
+        var currentIds = new HashSet<string>(channelGroups.Select(g => g.Key), StringComparer.Ordinal);
+        var previousAutomatic = source.ChannelMappings
+            .Where(m => !m.IsManual && currentIds.Contains(m.ExternalChannelId))
+            .GroupBy(m => m.ExternalChannelId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        source.ChannelMappings.RemoveAll(m => !m.IsManual && currentIds.Contains(m.ExternalChannelId));
+
+        if (source.EnableAutoMatch)
         {
-            if (source.ChannelMappings.Any(m => m.ExternalChannelId == xmltvChannel.ChannelId))
+            source.AmbiguousMappings.Clear();
+            source.UnmappedChannelIds.Clear();
+        }
+        else
+        {
+            source.AmbiguousMappings.RemoveAll(m => previousAutomatic.ContainsKey(m.ExternalChannelId));
+            source.UnmappedChannelIds.RemoveAll(id => previousAutomatic.ContainsKey(id));
+        }
+
+        var nameIndex = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        for (var i = 0; i < xtreamChannels.Count; i++)
+        {
+            foreach (var name in GetNameVariants([xtreamChannels[i].Name]))
+            {
+                if (!nameIndex.TryGetValue(name, out var positions))
+                {
+                    positions = new List<int>();
+                    nameIndex.Add(name, positions);
+                }
+
+                positions.Add(i);
+            }
+        }
+
+        var mappedIds = new HashSet<string>(source.ChannelMappings.Select(m => m.ExternalChannelId), StringComparer.Ordinal);
+        var proposedAutomatic = new List<ExternalChannelMapping>();
+
+        foreach (var group in channelGroups)
+        {
+            if (!source.EnableAutoMatch && !previousAutomatic.ContainsKey(group.Key))
             {
                 continue;
             }
 
-            var scoreResult = ScoreMatch(xmltvChannel, xtreamChannels, source, providerConfigs);
+            var xmltvChannel = new XmltvChannel
+            {
+                ChannelId = group.Key,
+                DisplayNames = group.SelectMany(c => c.DisplayNames).ToList(),
+                HasTruncatedDisplayNames = group.Any(c => c.HasTruncatedDisplayNames),
+            };
+
+            if (mappedIds.Contains(xmltvChannel.ChannelId))
+            {
+                continue;
+            }
+
+            if (xmltvChannel.ChannelId.TrimStart().StartsWith("dummy-", StringComparison.OrdinalIgnoreCase))
+            {
+                source.UnmappedChannelIds.Add(xmltvChannel.ChannelId);
+                continue;
+            }
+
+            var scoreResult = ScoreMatch(xmltvChannel, xtreamChannels, source, providerConfigs, nameIndex, out var candidates);
 
             if (scoreResult != null)
             {
                 if (scoreResult.Confidence > 0)
                 {
-                    var providerId = scoreResult.ProviderIndex < providerConfigs.Count
-                        ? providerConfigs[scoreResult.ProviderIndex].ProviderId
-                        : string.Empty;
+                    var providerId = providerConfigs[scoreResult.ProviderIndex].ProviderId;
 
-                    source.ChannelMappings.Add(new ExternalChannelMapping
+                    if (!source.EnableAutoMatch)
+                    {
+                        var previous = previousAutomatic[group.Key].FirstOrDefault(m =>
+                            m.ProviderId == providerId && m.StreamId == scoreResult.StreamId);
+                        if (previous != null)
+                        {
+                            proposedAutomatic.Add(previous);
+                            mappedIds.Add(group.Key);
+                            continue;
+                        }
+
+                        source.AmbiguousMappings.Add(new ExternalAmbiguousMapping
+                        {
+                            ExternalChannelId = group.Key,
+                            Candidates = candidates.Select(c => new ExternalChannelMapping
+                            {
+                                ExternalChannelId = group.Key,
+                                ProviderId = providerConfigs[c.ProviderIndex].ProviderId,
+                                StreamId = c.StreamId,
+                            }).ToList(),
+                        });
+                        continue;
+                    }
+
+                    proposedAutomatic.Add(new ExternalChannelMapping
                     {
                         ExternalChannelId = xmltvChannel.ChannelId,
                         ProviderId = providerId,
@@ -440,14 +607,13 @@ public class ExternalXmltvParser
                         Confidence = scoreResult.Confidence,
                         LastVerifiedUtc = DateTime.UtcNow,
                     });
-                    _logger.LogDebug("Matched XMLTV channel {XmltvChannelId} to Xtream channel (method={Method}, confidence={Confidence}, providerId={ProviderId}, stream={StreamId})", xmltvChannel.ChannelId, scoreResult.Method, scoreResult.Confidence, providerId, scoreResult.StreamId);
+                    mappedIds.Add(xmltvChannel.ChannelId);
                 }
                 else if (scoreResult.Confidence == 0 && scoreResult.Method == nameof(MatchConfidence.AmbiguousReview))
                 {
-                    var candidates = FindCandidateMatches(xmltvChannel, xtreamChannels);
                     var mappings = candidates.Select(c =>
                     {
-                        var providerId = c.ProviderIndex < providerConfigs.Count ? providerConfigs[c.ProviderIndex].ProviderId : string.Empty;
+                        var providerId = providerConfigs[c.ProviderIndex].ProviderId;
                         return new ExternalChannelMapping
                         {
                             ExternalChannelId = xmltvChannel.ChannelId,
@@ -471,6 +637,38 @@ public class ExternalXmltvParser
             }
         }
 
+        var occupiedTargets = source.ChannelMappings
+            .Select(m => (m.ProviderId, m.StreamId))
+            .ToHashSet();
+        var proposedTargetCounts = proposedAutomatic
+            .GroupBy(m => (m.ProviderId, m.StreamId))
+            .ToDictionary(g => g.Key, g => g.Count());
+        foreach (var mapping in proposedAutomatic)
+        {
+            var target = (mapping.ProviderId, mapping.StreamId);
+            if (occupiedTargets.Contains(target) || proposedTargetCounts[target] > 1)
+            {
+                source.AmbiguousMappings.Add(new ExternalAmbiguousMapping
+                {
+                    ExternalChannelId = mapping.ExternalChannelId,
+                    Candidates = new List<ExternalChannelMapping>
+                    {
+                        new()
+                        {
+                            ExternalChannelId = mapping.ExternalChannelId,
+                            ProviderId = mapping.ProviderId,
+                            StreamId = mapping.StreamId,
+                        },
+                    },
+                });
+            }
+            else
+            {
+                source.ChannelMappings.Add(mapping);
+                _logger.LogDebug("Matched XMLTV channel {XmltvChannelId} to Xtream channel (method={Method}, confidence={Confidence}, providerId={ProviderId}, stream={StreamId})", mapping.ExternalChannelId, mapping.MatchMethod, mapping.Confidence, mapping.ProviderId, mapping.StreamId);
+            }
+        }
+
         _logger.LogInformation(
             "Channel matching complete for source {SourceId}: {MappedCount} mapped, {AmbiguousCount} ambiguous, {UnmappedCount} unmapped",
             source.SourceId,
@@ -481,40 +679,93 @@ public class ExternalXmltvParser
 
     /// <summary>
     /// Finds candidate Xtream channels that might match an XMLTV channel.
-    /// Uses fuzzy name matching on display names.
+    /// Uses conservative name matching on display names.
     /// </summary>
     /// <param name="xmltvChannel">The XMLTV channel to match.</param>
-    /// <param name="xtreamChannels">The Xtream channels to search.</param>
+    /// <param name="xtreamChannels">Xtream channels in input order.</param>
+    /// <param name="nameIndex">Normalized names indexed to Xtream channel positions.</param>
     /// <returns>A list of (ProviderIndex, StreamId) candidates.</returns>
     private static List<(int ProviderIndex, int StreamId)> FindCandidateMatches(
         XmltvChannel xmltvChannel,
-        List<LiveStreamInfo> xtreamChannels)
+        List<LiveStreamInfo> xtreamChannels,
+        Dictionary<string, List<int>> nameIndex)
     {
         var candidates = new List<(int, int)>();
-        var nameVariants = GetNameVariants(xmltvChannel.DisplayNames);
+        var positions = new SortedSet<int>();
 
-        foreach (var xtreamChannel in xtreamChannels)
+        foreach (var xmlName in GetNameVariants(xmltvChannel.DisplayNames))
         {
-            var xtreamNameVariants = GetNameVariants([xtreamChannel.Name]);
-
-            foreach (var xmlName in nameVariants)
+            if (nameIndex.TryGetValue(xmlName, out var matches))
             {
-                foreach (var xtreamName in xtreamNameVariants)
+                positions.UnionWith(matches);
+            }
+        }
+
+        var seen = new HashSet<(int ProviderIndex, int StreamId)>();
+        foreach (var position in positions)
+        {
+            var channel = xtreamChannels[position];
+            var candidate = (channel.ProviderIndex, channel.StreamId);
+            if (seen.Add(candidate))
+            {
+                candidates.Add(candidate);
+            }
+        }
+
+        return candidates;
+    }
+
+    private static bool HasConflictingAliases(List<string> displayNames)
+    {
+        string? identity = null;
+        foreach (var name in displayNames)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            var normalized = NormalizeName(name);
+            var withoutQuality = RemoveQualityLabels(normalized);
+            var key = withoutQuality.Length > 0 ? withoutQuality : normalized;
+            var prefix = string.Empty;
+
+            if (key.Length > 2
+                && key[0] is >= 'a' and <= 'z'
+                && key[1] is >= 'a' and <= 'z')
+            {
+                var separator = 2;
+                while (separator < key.Length && key[separator] == ' ')
                 {
-                    if (IsNameMatch(xmlName, xtreamName))
+                    separator++;
+                }
+
+                if (separator < key.Length && key[separator] is ':' or '-')
+                {
+                    var remainder = key[(separator + 1)..].TrimStart();
+                    if (remainder.Length > 0)
                     {
-                        candidates.Add((xtreamChannel.ProviderIndex, xtreamChannel.StreamId));
-                        goto NextXtreamChannel;
+                        prefix = key[..2] + ":";
+                        key = remainder;
                     }
                 }
             }
 
-            NextXtreamChannel:
+            if (string.Equals(key, "sky sports formula 1", StringComparison.Ordinal))
             {
+                key = "sky sports f1";
             }
+
+            key = prefix + key;
+            if (identity != null && !string.Equals(identity, key, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            identity = key;
         }
 
-        return candidates.Distinct().ToList();
+        return false;
     }
 
     /// <summary>
@@ -535,6 +786,11 @@ public class ExternalXmltvParser
             if (!string.IsNullOrEmpty(normalized))
             {
                 variants.Add(normalized);
+                var withoutQuality = RemoveQualityLabels(normalized);
+                if (!string.IsNullOrEmpty(withoutQuality))
+                {
+                    variants.Add(withoutQuality);
+                }
             }
         }
 
@@ -545,8 +801,7 @@ public class ExternalXmltvParser
     /// Normalizes a channel name for comparison:
     /// - Converts to lowercase
     /// - Removes leading/trailing whitespace
-    /// - Collapses internal whitespace
-    /// - Removes special unicode characters used as decoration (ᴿᴬᵂ, etc.)
+    /// - Collapses internal whitespace.
     /// </summary>
     private static string NormalizeName(string name)
     {
@@ -562,7 +817,7 @@ public class ExternalXmltvParser
                     sb.Append(' ');
                 }
             }
-            else if (!char.IsSymbol(c) || char.IsLetterOrDigit(c) || c == '-' || c == '&')
+            else
             {
                 sb.Append(c);
             }
@@ -572,46 +827,11 @@ public class ExternalXmltvParser
     }
 
     /// <summary>
-    /// Determines if two normalized names match.
-    /// Uses exact match, starts-with, or fuzzy similarity heuristics.
+    /// Removes standalone quality labels, without discarding channel numbers or regions.
     /// </summary>
-    private static bool IsNameMatch(string name1, string name2)
+    private static string RemoveQualityLabels(string name)
     {
-        if (string.Equals(name1, name2, StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        if (name1.StartsWith(name2, StringComparison.Ordinal) || name2.StartsWith(name1, StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        var commonTokens = GetCommonTokens(name1, name2);
-        if (commonTokens >= Math.Min(CountTokens(name1), CountTokens(name2)) * 0.75)
-        {
-            return true;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Counts matching tokens between two space-separated strings.
-    /// </summary>
-    private static int GetCommonTokens(string name1, string name2)
-    {
-        var tokens1 = new HashSet<string>(name1.Split(' ', StringSplitOptions.RemoveEmptyEntries));
-        var tokens2 = name2.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
-        return tokens2.Count(t => tokens1.Contains(t));
-    }
-
-    /// <summary>
-    /// Counts space-separated tokens in a string.
-    /// </summary>
-    private static int CountTokens(string name)
-    {
-        return name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        return string.Join(' ', name.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(token => token is not ("hd" or "fhd" or "uhd")));
     }
 }

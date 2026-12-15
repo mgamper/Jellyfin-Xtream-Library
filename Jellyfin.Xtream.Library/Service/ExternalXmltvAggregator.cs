@@ -16,11 +16,12 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml;
-using System.Xml.Linq;
 using Jellyfin.Xtream.Library.Client.Models;
 using Jellyfin.Xtream.Library.Configuration;
 using Microsoft.Extensions.Logging;
@@ -30,333 +31,735 @@ namespace Jellyfin.Xtream.Library.Service;
 /// <summary>
 /// Aggregates external XMLTV sources and injects programmes into the main EPG generation.
 /// </summary>
-public class ExternalXmltvAggregator
+public sealed class ExternalXmltvAggregator : IDisposable
 {
+    /// <summary>
+    /// Maximum amount of programme XML characters appended from external sources per EPG build.
+    /// </summary>
+    public const int MaxAggregatedProgrammeCharacters = 64 * 1024 * 1024;
+    private const int MaxProgrammeTextCharacters = 64 * 1024;
+    private const int MaxProgrammeAttributeCharacters = 4096;
+
     private readonly ExternalXmltvFetcher _fetcher;
     private readonly ExternalXmltvParser _parser;
+    private readonly ExternalXmltvCacheStore _cacheStore;
     private readonly ILogger<ExternalXmltvAggregator> _logger;
+    private readonly SemaphoreSlim _processLock = new(1, 1);
+    private int _disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ExternalXmltvAggregator"/> class.
     /// </summary>
     /// <param name="fetcher">The XMLTV fetcher service.</param>
     /// <param name="parser">The XMLTV parser service.</param>
+    /// <param name="cacheStore">The persistent XMLTV cache store.</param>
     /// <param name="logger">The logger instance.</param>
     public ExternalXmltvAggregator(
         ExternalXmltvFetcher fetcher,
         ExternalXmltvParser parser,
+        ExternalXmltvCacheStore cacheStore,
         ILogger<ExternalXmltvAggregator> logger)
     {
         _fetcher = fetcher;
         _parser = parser;
+        _cacheStore = cacheStore;
         _logger = logger;
     }
 
     /// <summary>
-    /// Fetches and parses external XMLTV sources as needed.
-    /// Automatically matches channels if enable and no prior mappings exist.
-    /// Returns both the source configuration and the fetched XML content.
+    /// Fetches, validates, and returns file-backed external XMLTV sources.
     /// </summary>
     /// <param name="sources">The external XMLTV sources to process.</param>
     /// <param name="channels">The Xtream Live TV channels for matching.</param>
-    /// <param name="providerConfigs">List of active provider configurations, indexed by ProviderIndex.</param>
+    /// <param name="providerConfigs">Active provider configurations, indexed by ProviderIndex.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A list of (source, xmlContent) tuples for sources that were successfully fetched and parsed.</returns>
-    public async Task<List<(ExternalXmltvSource Source, string XmlContent)>> ProcessExternalSourcesAsync(
+    /// <returns>Validated file-backed sources.</returns>
+    public async Task<List<ExternalXmltvSourceDocument>> ProcessExternalSourcesAsync(
         List<ExternalXmltvSource> sources,
         List<LiveStreamInfo> channels,
         List<ProviderConfig> providerConfigs,
         CancellationToken cancellationToken)
     {
-        var results = new List<(ExternalXmltvSource, string)>();
-
-        foreach (var source in sources.Where(s => s.Enabled))
+        var results = new List<ExternalXmltvSourceDocument>();
+        bool ownershipTransferred = false;
+        await _processLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (source.LastFetchUtc == DateTime.MinValue || DateTime.UtcNow - source.LastFetchUtc >= TimeSpan.FromHours(source.RefreshIntervalHours))
+            var enabledSources = sources.Where(source => source.Enabled).ToList();
+            await _cacheStore.PruneAsync(enabledSources, cancellationToken).ConfigureAwait(false);
+
+            foreach (var source in enabledSources)
             {
-                var xmlContent = await _fetcher.FetchXmltvAsync(source, cancellationToken).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(xmlContent))
+                cancellationToken.ThrowIfCancellationRequested();
+                ExternalXmltvCacheEntry? cachedEntry = null;
+                List<XmltvChannel>? cachedChannels = null;
+
+                try
                 {
+                    cachedEntry = await _cacheStore.FindAsync(source, cancellationToken).ConfigureAwait(false);
+                    if (cachedEntry != null)
+                    {
+                        cachedChannels = ParseFile(cachedEntry.Path, source, cancellationToken);
+                        if (cachedChannels.Count == 0 || !string.IsNullOrEmpty(source.LastParseError))
+                        {
+                            _logger.LogWarning("Rejected invalid cached XMLTV data for source {SourceId}", source.SourceId);
+                            _cacheStore.DeleteOwnedEntry(cachedEntry.Path);
+                            cachedEntry = null;
+                            cachedChannels = null;
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception)
+                {
+                    _logger.LogWarning("Could not read persistent XMLTV cache for source {SourceId}", source.SourceId);
+                    cachedEntry = null;
+                    cachedChannels = null;
+                }
+
+                bool refreshDue = cachedEntry == null
+                    || DateTime.UtcNow - cachedEntry.ValidatedUtc >= source.GetRefreshInterval(_logger);
+                if (!refreshDue && cachedEntry != null && cachedChannels != null)
+                {
+                    _logger.LogDebug("Skipping external XMLTV source {SourceId}: validated disk cache is fresh", source.SourceId);
+                    TryMatchChannels(source, cachedChannels, channels, providerConfigs);
+                    results.Add(new ExternalXmltvSourceDocument(source, cachedEntry, cachedChannels));
                     continue;
                 }
 
-                var parsedChannels = _parser.ParseXmltvChannels(xmlContent, source);
-                if (parsedChannels.Count == 0)
+                string? stagingPath = null;
+                ExternalXmltvStagingLease? stagingLease = null;
+                bool retainStagingFile = false;
+                try
                 {
-                    continue;
-                }
+                    stagingLease = await _cacheStore.CreateStagingFileAsync(cancellationToken).ConfigureAwait(false);
+                    stagingPath = stagingLease.Path;
+                    bool fetched;
+                    var stagingStream = new FileStream(
+                        stagingPath,
+                        FileMode.Open,
+                        FileAccess.Write,
+                        FileShare.None,
+                        81920,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    await using (stagingStream.ConfigureAwait(false))
+                    {
+                        fetched = await _fetcher.FetchXmltvToStreamAsync(source, stagingStream, cancellationToken).ConfigureAwait(false);
+                        if (fetched)
+                        {
+                            await stagingStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                    }
 
-                if (source.EnableAutoMatch && source.ChannelMappings.Count == 0 && source.AmbiguousMappings.Count == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!fetched)
+                    {
+                        _logger.LogWarning("Failed to fetch external XMLTV source {SourceId}", source.SourceId);
+                        AddCachedDocumentOrWarn(results, source, cachedEntry, cachedChannels, channels, providerConfigs, "fetch failed");
+                        continue;
+                    }
+
+                    source.LastParseError = null;
+                    List<XmltvChannel> parsedChannels;
+                    var validationStream = new FileStream(
+                        stagingPath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.Read,
+                        81920,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    await using (validationStream.ConfigureAwait(false))
+                    {
+                        parsedChannels = _parser.ParseXmltvChannels(validationStream, source, cancellationToken);
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (parsedChannels.Count == 0 || !string.IsNullOrEmpty(source.LastParseError))
+                    {
+                        _logger.LogWarning("Rejected invalid or empty XMLTV data from source {SourceId}", source.SourceId);
+                        AddCachedDocumentOrWarn(results, source, cachedEntry, cachedChannels, channels, providerConfigs, "new data was invalid");
+                        continue;
+                    }
+
+                    TryMatchChannels(source, parsedChannels, channels, providerConfigs);
+                    long stagingLength = new FileInfo(stagingPath).Length;
+                    ExternalXmltvCacheEntry promoted;
+                    try
+                    {
+                        promoted = await _cacheStore.PromoteAsync(source, stagingPath, cancellationToken).ConfigureAwait(false);
+                        stagingPath = null;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        _logger.LogWarning(
+                            "Could not persist validated XMLTV data for source {SourceId}; using it for this EPG build only",
+                            source.SourceId);
+                        promoted = new ExternalXmltvCacheEntry(
+                            stagingPath ?? throw new InvalidOperationException("The staging path is unavailable."),
+                            stagingLength,
+                            DateTime.UtcNow,
+                            StagingLease: stagingLease ?? throw new InvalidOperationException("The staging lease is unavailable."));
+                        retainStagingFile = true;
+                    }
+
+                    results.Add(new ExternalXmltvSourceDocument(source, promoted, parsedChannels));
+                }
+                catch (OperationCanceledException)
                 {
-                    _parser.MatchChannels(parsedChannels, channels, source, providerConfigs);
+                    throw;
                 }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning("Could not stage external XMLTV data for source {SourceId}", source.SourceId);
+                    AddCachedDocumentOrWarn(results, source, cachedEntry, cachedChannels, channels, providerConfigs, "staging or cache I/O failed");
+                }
+                finally
+                {
+                    if (!retainStagingFile && stagingLease != null)
+                    {
+                        if (stagingPath != null)
+                        {
+                            _cacheStore.DeleteStagingFile(stagingLease);
+                        }
+                        else
+                        {
+                            _cacheStore.ReleaseStagingLease(stagingLease);
+                        }
+                    }
+                }
+            }
 
-                results.Add((source, xmlContent));
-            }
-            else
-            {
-                _logger.LogDebug("Skipping external XMLTV source {SourceId}: cache still valid", source.SourceId);
-            }
+            ownershipTransferred = true;
+            return results;
         }
+        finally
+        {
+            if (!ownershipTransferred)
+            {
+                CleanupTemporaryDocuments(results);
+            }
 
-        return results;
+            _processLock.Release();
+        }
     }
 
     /// <summary>
-    /// Appends external XMLTV programmes to the main EPG output.
-    /// Only programmes mapped to Xtream channels are included.
-    /// Validates that mapped provider IDs still exist in the channel list to ensure identity correctness.
+    /// Removes temporary staging files after a file-backed source has been consumed.
     /// </summary>
-    /// <param name="builder">The XML string builder for the XMLTV document.</param>
-    /// <param name="externalXmlContent">The raw external XMLTV XML string.</param>
-    /// <param name="source">The source configuration containing channel mappings.</param>
-    /// <param name="channels">The Xtream channels for ID resolution.</param>
-    /// <param name="providerConfigs">List of active provider configurations, indexed by ProviderIndex.</param>
-    /// <param name="window">The EPG time window (Unix seconds).</param>
+    /// <param name="documents">The processed sources.</param>
+    public void CleanupTemporaryDocuments(IEnumerable<ExternalXmltvSourceDocument> documents)
+    {
+        foreach (var document in documents)
+        {
+            if (document.CacheEntry.IsTemporary)
+            {
+                _cacheStore.DeleteStagingFile(document.CacheEntry.StagingLease!);
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    private void Dispose(bool disposing)
+    {
+        if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _processLock.Dispose();
+        }
+    }
+
+    private void AddCachedDocumentOrWarn(
+        List<ExternalXmltvSourceDocument> results,
+        ExternalXmltvSource source,
+        ExternalXmltvCacheEntry? cachedEntry,
+        List<XmltvChannel>? cachedChannels,
+        List<LiveStreamInfo> channels,
+        List<ProviderConfig> providerConfigs,
+        string failureReason)
+    {
+        if (cachedEntry == null || cachedChannels == null)
+        {
+            _logger.LogWarning(
+                "Skipping external XMLTV source {SourceId}: {FailureReason} and no validated cache is available",
+                source.SourceId,
+                failureReason);
+            return;
+        }
+
+        _logger.LogWarning(
+            "Using last validated XMLTV data for source {SourceId}: refresh {FailureReason}",
+            source.SourceId,
+            failureReason);
+        TryMatchChannels(source, cachedChannels, channels, providerConfigs);
+        results.Add(new ExternalXmltvSourceDocument(source, cachedEntry, cachedChannels));
+    }
+
+    private void TryMatchChannels(
+        ExternalXmltvSource source,
+        List<XmltvChannel> xmltvChannels,
+        List<LiveStreamInfo> channels,
+        List<ProviderConfig> providerConfigs)
+    {
+        Plugin.WithExternalXmltvConfigurationLock(() => TryMatchChannelsLocked(source, xmltvChannels, channels, providerConfigs));
+    }
+
+    private void TryMatchChannelsLocked(
+        ExternalXmltvSource source,
+        List<XmltvChannel> xmltvChannels,
+        List<LiveStreamInfo> channels,
+        List<ProviderConfig> providerConfigs)
+    {
+        if (!source.EnableAutoMatch && !source.ChannelMappings.Any(mapping => !mapping.IsManual))
+        {
+            return;
+        }
+
+        var duplicateProviderIds = providerConfigs
+            .Where(provider => !string.IsNullOrWhiteSpace(provider.ProviderId))
+            .GroupBy(provider => provider.ProviderId, StringComparer.Ordinal)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        if (duplicateProviderIds.Count > 0)
+        {
+            _logger.LogWarning(
+                "Excluded {DuplicateProviderCount} duplicate provider identities from XMLTV auto-matching for source {SourceId}",
+                duplicateProviderIds.Count,
+                source.SourceId);
+        }
+
+        var validChannels = new List<LiveStreamInfo>(channels.Count);
+        int invalidProviderIndexes = 0;
+        foreach (var channel in channels)
+        {
+            if ((uint)channel.ProviderIndex >= (uint)providerConfigs.Count)
+            {
+                invalidProviderIndexes++;
+                continue;
+            }
+
+            var providerId = providerConfigs[channel.ProviderIndex].ProviderId;
+            if (!string.IsNullOrWhiteSpace(providerId) && !duplicateProviderIds.Contains(providerId))
+            {
+                validChannels.Add(channel);
+            }
+        }
+
+        if (invalidProviderIndexes > 0)
+        {
+            _logger.LogWarning(
+                "Excluded {InvalidChannelCount} channels with invalid provider indices from XMLTV auto-matching for source {SourceId}",
+                invalidProviderIndexes,
+                source.SourceId);
+        }
+
+        if (validChannels.Count == 0)
+        {
+            _logger.LogWarning("XMLTV auto-matching has no channels with unique provider identities for source {SourceId}", source.SourceId);
+            return;
+        }
+
+        _parser.MatchChannels(xmltvChannels, validChannels, source, providerConfigs);
+    }
+
+    private List<XmltvChannel> ParseFile(string path, ExternalXmltvSource source, CancellationToken cancellationToken)
+    {
+        source.LastParseError = null;
+        using var stream = _cacheStore.OpenRead(new ExternalXmltvCacheEntry(path, new FileInfo(path).Length, DateTime.UtcNow));
+        return _parser.ParseXmltvChannels(stream, source, cancellationToken);
+    }
+
+    /// <summary>
+    /// Appends external XMLTV programmes from a validated cache file.
+    /// </summary>
+    /// <param name="builder">The main XMLTV document builder.</param>
+    /// <param name="cacheEntry">The validated source file.</param>
+    /// <param name="source">The source settings and channel mappings.</param>
+    /// <param name="channels">Current provider-qualified channels.</param>
+    /// <param name="providerConfigs">Current provider configurations.</param>
+    /// <param name="window">The EPG time window in Unix seconds.</param>
+    /// <param name="maxOutputCharacters">Remaining external output budget.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The number of characters appended.</returns>
+    public int AppendExternalProgrammesFromFile(
+        StringBuilder builder,
+        ExternalXmltvCacheEntry cacheEntry,
+        ExternalXmltvSource source,
+        List<LiveStreamInfo> channels,
+        List<ProviderConfig> providerConfigs,
+        (long Start, long End) window,
+        int maxOutputCharacters,
+        CancellationToken cancellationToken)
+    {
+        using var stream = _cacheStore.OpenRead(cacheEntry);
+        return AppendExternalProgrammesFromStream(
+            builder,
+            stream,
+            source,
+            channels,
+            providerConfigs,
+            window,
+            maxOutputCharacters,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Appends external XMLTV programmes from a streaming document.
+    /// </summary>
+    /// <param name="builder">The main XMLTV document builder.</param>
+    /// <param name="xmlStream">The XMLTV document stream. The stream remains open.</param>
+    /// <param name="source">The source settings and channel mappings.</param>
+    /// <param name="channels">Current provider-qualified channels.</param>
+    /// <param name="providerConfigs">Current provider configurations.</param>
+    /// <param name="window">The EPG time window in Unix seconds.</param>
+    /// <param name="maxOutputCharacters">Remaining external output budget.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The number of characters appended.</returns>
+    public int AppendExternalProgrammesFromStream(
+        StringBuilder builder,
+        Stream xmlStream,
+        ExternalXmltvSource source,
+        List<LiveStreamInfo> channels,
+        List<ProviderConfig> providerConfigs,
+        (long Start, long End) window,
+        int maxOutputCharacters,
+        CancellationToken cancellationToken)
+    {
+        var providerIdMap = BuildProviderIdMap(channels, providerConfigs, source.SourceId);
+        var channelIdMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        int staleMappings = 0;
+        foreach (var mapping in source.ChannelMappings)
+        {
+            if (!providerIdMap.TryGetValue(mapping.ProviderId, out var providerData))
+            {
+                _logger.LogWarning(
+                    "Stale XMLTV mapping for source {SourceId}, external channel {ExternalChannelId}: provider identity is missing or ambiguous",
+                    source.SourceId,
+                    mapping.ExternalChannelId);
+                staleMappings++;
+                continue;
+            }
+
+            if (!providerData.Channels.Any(channel => channel.StreamId == mapping.StreamId))
+            {
+                _logger.LogWarning(
+                    "Stale XMLTV mapping for source {SourceId}, external channel {ExternalChannelId}: provider stream is missing",
+                    source.SourceId,
+                    mapping.ExternalChannelId);
+                staleMappings++;
+                continue;
+            }
+
+            channelIdMap[mapping.ExternalChannelId] =
+                XtreamTunerHost.BuildChannelId(providerData.ProviderIndex, mapping.StreamId);
+        }
+
+        if (staleMappings > 0)
+        {
+            _logger.LogInformation(
+                "Skipped {StaleMappingCount} stale mappings in external XMLTV source {SourceId}",
+                staleMappings,
+                source.SourceId);
+        }
+
+        var fragment = new StringBuilder();
+        int processedCount = 0;
+        int appendedCount = 0;
+        bool outputLimitReached = false;
+        try
+        {
+            using var reader = XmlReader.Create(xmlStream, ExternalXmltvParser.CreateSettings());
+            if (reader.MoveToContent() != XmlNodeType.Element
+                || reader.LocalName != "tv"
+                || reader.NamespaceURI.Length != 0)
+            {
+                _logger.LogWarning("Invalid XMLTV root for aggregation from source {SourceId}", source.SourceId);
+                return 0;
+            }
+
+            while (reader.Read())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (reader.Depth > ExternalXmltvParser.MaxXmltvDepth)
+                {
+                    throw new XmlException("XMLTV nesting depth exceeds the configured limit.");
+                }
+
+                if (reader.NodeType != XmlNodeType.Element
+                    || reader.LocalName != "programme"
+                    || reader.NamespaceURI.Length != 0)
+                {
+                    continue;
+                }
+
+                processedCount++;
+                var channelAttr = ExternalXmltvParser.ReadBoundedAttribute(reader, "channel", MaxProgrammeAttributeCharacters);
+                var startAttr = ExternalXmltvParser.ReadBoundedAttribute(reader, "start", MaxProgrammeAttributeCharacters);
+                var stopAttr = ExternalXmltvParser.ReadBoundedAttribute(reader, "stop", MaxProgrammeAttributeCharacters);
+                if (string.IsNullOrEmpty(channelAttr)
+                    || !channelIdMap.TryGetValue(channelAttr, out var tunerChannelId)
+                    || !TryParseXmltvTimestamp(startAttr, out var startUtc)
+                    || !TryParseXmltvTimestamp(stopAttr, out var stopUtc)
+                    || stopUtc <= startUtc)
+                {
+                    ConsumeSubtree(reader, cancellationToken);
+                    continue;
+                }
+
+                var startUnix = startUtc.ToUnixTimeSeconds();
+                var stopUnix = stopUtc.ToUnixTimeSeconds();
+                if (stopUnix <= window.Start || startUnix >= window.End)
+                {
+                    ConsumeSubtree(reader, cancellationToken);
+                    continue;
+                }
+
+                var programme = ReadProgramme(reader, cancellationToken);
+                var programmeXml = FormatProgramme(tunerChannelId, startUtc, stopUtc, programme);
+                if (programmeXml.Length > maxOutputCharacters - fragment.Length)
+                {
+                    outputLimitReached = true;
+                    break;
+                }
+
+                fragment.Append(programmeXml);
+                appendedCount++;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (XmlException)
+        {
+            _logger.LogWarning("Invalid XMLTV programme data for source {SourceId}; source output was discarded", source.SourceId);
+            return 0;
+        }
+        catch (IOException)
+        {
+            _logger.LogWarning("Could not read XMLTV data for source {SourceId}; source output was discarded", source.SourceId);
+            return 0;
+        }
+        catch (Exception)
+        {
+            _logger.LogError("Failed to aggregate XMLTV programmes for source {SourceId}", source.SourceId);
+            return 0;
+        }
+
+        if (outputLimitReached)
+        {
+            _logger.LogWarning(
+                "External XMLTV output budget reached for source {SourceId}; additional programmes were omitted",
+                source.SourceId);
+        }
+
+        builder.Append(fragment);
+        _logger.LogInformation(
+            "Aggregated {AppendedCount} programmes from external source {SourceId} ({ProcessedCount} programmes read)",
+            appendedCount,
+            source.SourceId,
+            processedCount);
+        return fragment.Length;
+    }
+
+    /// <summary>
+    /// Compatibility overload for callers that already have XML in memory.
+    /// Production aggregation uses the file-backed overload.
+    /// </summary>
+    /// <param name="builder">The main XMLTV document builder.</param>
+    /// <param name="externalXmlContent">The external XMLTV document.</param>
+    /// <param name="source">The source settings and channel mappings.</param>
+    /// <param name="channels">Current provider-qualified channels.</param>
+    /// <param name="providerConfigs">Current provider configurations.</param>
+    /// <param name="window">The EPG time window in Unix seconds.</param>
     public void AppendExternalProgrammes(
-        System.Text.StringBuilder builder,
+        StringBuilder builder,
         string externalXmlContent,
         ExternalXmltvSource source,
         List<LiveStreamInfo> channels,
         List<ProviderConfig> providerConfigs,
         (long Start, long End) window)
     {
-        try
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(externalXmlContent));
+        _ = AppendExternalProgrammesFromStream(
+            builder,
+            stream,
+            source,
+            channels,
+            providerConfigs,
+            window,
+            MaxAggregatedProgrammeCharacters,
+            CancellationToken.None);
+    }
+
+    private static void ConsumeSubtree(XmlReader reader, CancellationToken cancellationToken)
+    {
+        using var subtree = reader.ReadSubtree();
+        while (subtree.Read())
         {
-            var settings = new XmlReaderSettings
-            {
-                DtdProcessing = DtdProcessing.Prohibit,
-                XmlResolver = null,
-                MaxCharactersInDocument = 100 * 1024 * 1024,
-                IgnoreWhitespace = true,
-                IgnoreComments = true,
-                ConformanceLevel = ConformanceLevel.Document
-            };
-
-            using var reader = new System.IO.StringReader(externalXmlContent);
-            using var xmlReader = XmlReader.Create(reader, settings);
-            var doc = XDocument.Load(xmlReader);
-            var root = doc.Root;
-
-            if (root == null || root.Name.LocalName != "tv")
-            {
-                _logger.LogWarning("Invalid XMLTV root for aggregation from source {SourceId}", source.SourceId);
-                return;
-            }
-
-            int processedCount = 0;
-            int appendedCount = 0;
-
-            // Build provider ID → (ProviderIndex, channels) map to validate identity and resolve mappings.
-            var providerIdMap = BuildProviderIdMap(channels, providerConfigs);
-
-            var channelIdMap = new Dictionary<string, string>(StringComparer.Ordinal);
-            int staleMappings = 0;
-
-            foreach (var mapping in source.ChannelMappings)
-            {
-                // Validate that the provider ID still exists and resolve to current index.
-                if (!providerIdMap.TryGetValue(mapping.ProviderId, out var providerData))
-                {
-                    // Provider no longer exists; mark mapping as stale.
-                    _logger.LogWarning(
-                        "Stale mapping for XMLTV channel {ExternalChannelId}: provider '{ProviderId}' no longer exists",
-                        mapping.ExternalChannelId,
-                        mapping.ProviderId);
-                    staleMappings++;
-                    continue;
-                }
-
-                var providerIndex = providerData.ProviderIndex;
-                var providerChannels = providerData.Channels;
-
-                // Verify stream still exists in the mapped provider.
-                if (!providerChannels.Any(c => c.StreamId == mapping.StreamId))
-                {
-                    _logger.LogWarning(
-                        "Stale mapping for XMLTV channel {ExternalChannelId}: stream {StreamId} no longer exists in provider '{ProviderId}'",
-                        mapping.ExternalChannelId,
-                        mapping.StreamId,
-                        mapping.ProviderId);
-                    staleMappings++;
-                    continue;
-                }
-
-                var tunerChannelId = XtreamTunerHost.BuildChannelId(providerIndex, mapping.StreamId);
-                channelIdMap[mapping.ExternalChannelId] = tunerChannelId;
-            }
-
-            if (staleMappings > 0)
-            {
-                _logger.LogInformation(
-                    "Skipped {StaleMappingCount} stale mappings in source {SourceId} due to provider/stream changes",
-                    staleMappings,
-                    source.SourceId);
-            }
-
-            foreach (var programme in root.Elements(XName.Get("programme")))
-            {
-                try
-                {
-                    processedCount++;
-
-                    var channelAttr = programme.Attribute("channel")?.Value;
-                    if (string.IsNullOrEmpty(channelAttr) || !channelIdMap.TryGetValue(channelAttr, out var tunerChannelId))
-                    {
-                        continue;
-                    }
-
-                    var startAttr = programme.Attribute("start")?.Value;
-                    var stopAttr = programme.Attribute("stop")?.Value;
-
-                    if (!TryParseXmltvTimestamp(startAttr, out var startUtc) || !TryParseXmltvTimestamp(stopAttr, out var stopUtc))
-                    {
-                        continue;
-                    }
-
-                    var startUnix = (long)startUtc.ToUnixTimeSeconds();
-                    var stopUnix = (long)stopUtc.ToUnixTimeSeconds();
-
-                    if (stopUnix <= window.Start || startUnix >= window.End)
-                    {
-                        continue;
-                    }
-
-                    var title = programme.Element(XName.Get("title"))?.Value ?? "Untitled";
-                    var desc = programme.Element(XName.Get("desc"))?.Value;
-
-                    builder.Append(CultureInfo.InvariantCulture, $"  <programme start=\"{FormatXmltvTimestamp(startUtc)}\" stop=\"{FormatXmltvTimestamp(stopUtc)}\" channel=\"{EscapeXml(tunerChannelId)}\">\n");
-                    builder.Append(CultureInfo.InvariantCulture, $"    <title>{EscapeXml(title)}</title>\n");
-
-                    if (!string.IsNullOrEmpty(desc))
-                    {
-                        builder.Append(CultureInfo.InvariantCulture, $"    <desc>{EscapeXml(desc)}</desc>\n");
-                    }
-
-                    var category = programme.Element(XName.Get("category"))?.Value;
-                    if (!string.IsNullOrEmpty(category))
-                    {
-                        builder.Append(CultureInfo.InvariantCulture, $"    <category>{EscapeXml(category)}</category>\n");
-                    }
-
-                    var rating = programme.Element(XName.Get("rating"));
-                    if (rating != null)
-                    {
-                        var ratingValue = rating.Element(XName.Get("value"))?.Value;
-                        if (!string.IsNullOrEmpty(ratingValue))
-                        {
-                            builder.Append(CultureInfo.InvariantCulture, $"    <rating><value>{EscapeXml(ratingValue)}</value></rating>\n");
-                        }
-                    }
-
-                    builder.AppendLine("  </programme>");
-                    appendedCount++;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to process XMLTV programme from source {SourceId}", source.SourceId);
-                }
-            }
-
-            _logger.LogInformation("Aggregated {AppendedCount} programmes from external source {SourceId} ({ProcessedCount} total read)", appendedCount, source.SourceId, processedCount);
-        }
-        catch (XmlException ex) when (ex.Message.Contains("DOCTYPE", StringComparison.OrdinalIgnoreCase))
-        {
-            _logger.LogWarning(ex, "DTD attack detected in external XMLTV content from source {SourceId}", source.SourceId);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to append external programmes from source {SourceId}", source.SourceId);
+            cancellationToken.ThrowIfCancellationRequested();
         }
     }
 
-    /// <summary>
-    /// Parses XMLTV timestamp format (e.g., "20261213101606 +0100") to DateTimeOffset.
-    /// </summary>
+    private static ProgrammeFields ReadProgramme(XmlReader reader, CancellationToken cancellationToken)
+    {
+        string? title = null;
+        string? description = null;
+        string? category = null;
+        string? ratingValue = null;
+        using var subtree = reader.ReadSubtree();
+        while (subtree.Read())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (subtree.Depth != 1
+                || subtree.NodeType != XmlNodeType.Element
+                || subtree.NamespaceURI.Length != 0)
+            {
+                continue;
+            }
+
+            switch (subtree.LocalName)
+            {
+                case "title" when title == null:
+                    title = ExternalXmltvParser.ReadBoundedElementText(subtree, MaxProgrammeTextCharacters);
+                    break;
+                case "desc" when description == null:
+                    description = ExternalXmltvParser.ReadBoundedElementText(subtree, MaxProgrammeTextCharacters);
+                    break;
+                case "category" when category == null:
+                    category = ExternalXmltvParser.ReadBoundedElementText(subtree, MaxProgrammeTextCharacters);
+                    break;
+                case "rating" when ratingValue == null:
+                    ratingValue = ReadRatingValue(subtree, cancellationToken);
+                    break;
+            }
+        }
+
+        return new ProgrammeFields(title ?? "Untitled", description, category, ratingValue);
+    }
+
+    private static string? ReadRatingValue(XmlReader reader, CancellationToken cancellationToken)
+    {
+        using var subtree = reader.ReadSubtree();
+        while (subtree.Read())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (subtree.NodeType == XmlNodeType.Element
+                && subtree.LocalName == "value"
+                && subtree.NamespaceURI.Length == 0)
+            {
+                return ExternalXmltvParser.ReadBoundedElementText(subtree, MaxProgrammeTextCharacters);
+            }
+        }
+
+        return null;
+    }
+
+    private static string FormatProgramme(
+        string channelId,
+        DateTimeOffset startUtc,
+        DateTimeOffset stopUtc,
+        ProgrammeFields fields)
+    {
+        var programme = new StringBuilder();
+        programme.Append(CultureInfo.InvariantCulture, $"  <programme start=\"{FormatXmltvTimestamp(startUtc)}\" stop=\"{FormatXmltvTimestamp(stopUtc)}\" channel=\"{EscapeXml(channelId)}\">\n");
+        programme.Append(CultureInfo.InvariantCulture, $"    <title>{EscapeXml(fields.Title)}</title>\n");
+        if (!string.IsNullOrEmpty(fields.Description))
+        {
+            programme.Append(CultureInfo.InvariantCulture, $"    <desc>{EscapeXml(fields.Description)}</desc>\n");
+        }
+
+        if (!string.IsNullOrEmpty(fields.Category))
+        {
+            programme.Append(CultureInfo.InvariantCulture, $"    <category>{EscapeXml(fields.Category)}</category>\n");
+        }
+
+        if (!string.IsNullOrEmpty(fields.Rating))
+        {
+            programme.Append(CultureInfo.InvariantCulture, $"    <rating><value>{EscapeXml(fields.Rating)}</value></rating>\n");
+        }
+
+        programme.AppendLine("  </programme>");
+        return programme.ToString();
+    }
+
     private static bool TryParseXmltvTimestamp(string? timestamp, out DateTimeOffset result)
     {
         result = DateTimeOffset.MinValue;
-
         if (string.IsNullOrWhiteSpace(timestamp))
         {
             return false;
         }
 
         timestamp = timestamp.Trim();
-
         try
         {
-            const int expectedLength = 13;
-            if (timestamp.Length < expectedLength)
+            const int dateTimeLength = 14;
+            if (timestamp.Length < dateTimeLength)
             {
                 return false;
             }
 
-            var dateTimePart = timestamp.Substring(0, expectedLength);
-            if (!long.TryParse(dateTimePart, out var dateTimeLong))
+            var dateTimePart = timestamp.Substring(0, dateTimeLength);
+            if (!DateTime.TryParseExact(
+                    dateTimePart,
+                    "yyyyMMddHHmmss",
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.None,
+                    out var dateTime))
             {
                 return false;
             }
 
-            var year = (int)(dateTimeLong / 10000000000);
-            var month = (int)((dateTimeLong / 100000000) % 100);
-            var day = (int)((dateTimeLong / 1000000) % 100);
-            var hour = (int)((dateTimeLong / 10000) % 100);
-            var minute = (int)((dateTimeLong / 100) % 100);
-            var second = (int)(dateTimeLong % 100);
-
-            try
+            var offsetPart = timestamp.Substring(dateTimeLength).Trim();
+            TimeSpan offset = TimeSpan.Zero;
+            if (!string.IsNullOrEmpty(offsetPart))
             {
-                var dt = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Unspecified);
-
-                var tzPart = timestamp.Substring(expectedLength).Trim();
-                TimeSpan offset = TimeSpan.Zero;
-
-                if (!string.IsNullOrEmpty(tzPart))
+                if (offsetPart.Length != 5
+                    || (offsetPart[0] != '+' && offsetPart[0] != '-')
+                    || !int.TryParse(offsetPart.AsSpan(1, 2), NumberStyles.None, CultureInfo.InvariantCulture, out var hours)
+                    || !int.TryParse(offsetPart.AsSpan(3, 2), NumberStyles.None, CultureInfo.InvariantCulture, out var minutes)
+                    || hours > 14
+                    || minutes > 59
+                    || (hours == 14 && minutes != 0))
                 {
-                    tzPart = tzPart.Replace(" ", string.Empty, StringComparison.Ordinal);
-                    if (tzPart.Length == 5 && (tzPart[0] == '+' || tzPart[0] == '-'))
-                    {
-                        if (int.TryParse(tzPart.AsSpan(1, 2), out var tzHours) && int.TryParse(tzPart.AsSpan(3, 2), out var tzMinutes))
-                        {
-                            offset = new TimeSpan(tzHours, tzMinutes, 0);
-                            if (tzPart[0] == '-')
-                            {
-                                offset = offset.Negate();
-                            }
-                        }
-                    }
+                    return false;
                 }
 
-                result = new DateTimeOffset(dt, offset);
-                return true;
+                offset = new TimeSpan(hours, minutes, 0);
+                if (offsetPart[0] == '-')
+                {
+                    offset = offset.Negate();
+                }
             }
-            catch (ArgumentOutOfRangeException)
-            {
-                return false;
-            }
+
+            result = new DateTimeOffset(dateTime, offset);
+            return true;
         }
-        catch
+        catch (ArgumentOutOfRangeException)
         {
             return false;
         }
     }
 
-    /// <summary>
-    /// Formats a DateTimeOffset to XMLTV timestamp format (e.g., "20261213101606 +0100").
-    /// </summary>
-    private static string FormatXmltvTimestamp(DateTimeOffset dt)
+    private static string FormatXmltvTimestamp(DateTimeOffset value)
     {
-        var utcDt = dt.UtcDateTime;
-        var dateTimeStr = utcDt.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
-        var offset = dt.Offset;
-        var offsetStr = $"{(offset < TimeSpan.Zero ? "-" : "+")}{Math.Abs(offset.Hours):D2}{Math.Abs(offset.Minutes):D2}";
-        return $"{dateTimeStr} {offsetStr}";
+        var dateTime = value.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+        var offsetMinutes = (int)value.Offset.TotalMinutes;
+        var offset = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{(offsetMinutes < 0 ? "-" : "+")}{Math.Abs(offsetMinutes) / 60:D2}{Math.Abs(offsetMinutes) % 60:D2}");
+        return $"{dateTime} {offset}";
     }
 
-    /// <summary>
-    /// Escapes XML special characters.
-    /// </summary>
     private static string EscapeXml(string text)
     {
         if (string.IsNullOrEmpty(text))
@@ -372,39 +775,61 @@ public class ExternalXmltvAggregator
             .Replace("'", "&apos;", StringComparison.Ordinal);
     }
 
-    /// <summary>
-    /// Builds a map of provider IDs to their current index and channels.
-    /// Used to validate that mapped provider IDs still exist and resolve to current indices.
-    /// </summary>
-    /// <param name="channels">The current list of Xtream channels grouped by provider.</param>
-    /// <param name="providerConfigs">List of active provider configurations, indexed by ProviderIndex.</param>
-    /// <returns>A dictionary mapping provider ID to (ProviderIndex, List&lt;LiveStreamInfo&gt;).</returns>
-    private static Dictionary<string, (int ProviderIndex, List<LiveStreamInfo> Channels)> BuildProviderIdMap(
+    private Dictionary<string, (int ProviderIndex, List<LiveStreamInfo> Channels)> BuildProviderIdMap(
         List<LiveStreamInfo> channels,
-        List<ProviderConfig> providerConfigs)
+        List<ProviderConfig> providerConfigs,
+        string sourceId)
     {
-        var providerMap = new Dictionary<string, (int ProviderIndex, List<LiveStreamInfo> Channels)>(StringComparer.Ordinal);
+        var duplicateProviderIds = providerConfigs
+            .Where(provider => !string.IsNullOrWhiteSpace(provider.ProviderId))
+            .GroupBy(provider => provider.ProviderId, StringComparer.Ordinal)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        if (duplicateProviderIds.Count > 0)
+        {
+            _logger.LogWarning(
+                "Ignoring {DuplicateProviderCount} duplicate provider identities while aggregating XMLTV source {SourceId}",
+                duplicateProviderIds.Count,
+                sourceId);
+        }
 
+        var providerMap = new Dictionary<string, (int ProviderIndex, List<LiveStreamInfo> Channels)>(StringComparer.Ordinal);
+        int invalidProviderIndexes = 0;
         foreach (var channel in channels)
         {
-            if (channel.ProviderIndex >= providerConfigs.Count)
+            if ((uint)channel.ProviderIndex >= (uint)providerConfigs.Count)
             {
-                continue; // Provider no longer exists (edge case during reorder/deletion)
+                invalidProviderIndexes++;
+                continue;
             }
 
-            var providerConfig = providerConfigs[channel.ProviderIndex];
-            var providerId = providerConfig.ProviderId;
+            var providerId = providerConfigs[channel.ProviderIndex].ProviderId;
+            if (string.IsNullOrWhiteSpace(providerId) || duplicateProviderIds.Contains(providerId))
+            {
+                continue;
+            }
 
             if (!providerMap.TryGetValue(providerId, out var existing))
             {
                 providerMap[providerId] = (channel.ProviderIndex, new List<LiveStreamInfo> { channel });
             }
-            else
+            else if (existing.ProviderIndex == channel.ProviderIndex)
             {
                 existing.Channels.Add(channel);
             }
         }
 
+        if (invalidProviderIndexes > 0)
+        {
+            _logger.LogWarning(
+                "Ignored {InvalidChannelCount} channels with negative or out-of-range provider indices for source {SourceId}",
+                invalidProviderIndexes,
+                sourceId);
+        }
+
         return providerMap;
     }
+
+    private sealed record ProgrammeFields(string Title, string? Description, string? Category, string? Rating);
 }

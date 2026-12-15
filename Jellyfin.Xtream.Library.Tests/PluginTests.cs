@@ -17,6 +17,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using FluentAssertions;
 using Jellyfin.Xtream.Library.Tests.Helpers;
 using MediaBrowser.Common.Configuration;
@@ -335,6 +336,113 @@ public class PluginTests : IDisposable
         var serializer = new Mock<IXmlSerializer>();
         serializer.Setup(s => s.DeserializeFromFile(It.IsAny<Type>(), It.IsAny<string>())).Returns(config);
         return (new Plugin(_appPaths.Object, serializer.Object), serializer);
+    }
+
+    [Fact]
+    public void ProviderIdentity_UpgradePersistsGeneratedIdsAndPreservesThemOnRestart()
+    {
+        const string legacy = "<PluginConfiguration><Providers><ProviderConfig><Name>First</Name></ProviderConfig><ProviderConfig><Name>Second</Name><ProviderId /></ProviderConfig></Providers><LiveTvPlaylistSwitchInitialized>true</LiveTvPlaylistSwitchInitialized></PluginConfiguration>";
+        var xmlSerializer = new System.Xml.Serialization.XmlSerializer(typeof(PluginConfiguration));
+        using var reader = new StringReader(legacy);
+        var config = (PluginConfiguration)xmlSerializer.Deserialize(reader)!;
+        var generated = config.Providers[0].ProviderId;
+        var (plugin, serializer) = StartWith(config);
+
+        plugin.Configuration.ProviderIdsInitialized.Should().BeTrue();
+        plugin.Configuration.Providers[0].ProviderId.Should().Be(generated);
+        plugin.Configuration.Providers[1].ProviderId.Should().NotBeNullOrWhiteSpace().And.NotBe(generated);
+        serializer.Verify(s => s.SerializeToFile(It.IsAny<object>(), It.IsAny<string>()), Times.AtLeastOnce());
+
+        var secondId = config.Providers[1].ProviderId;
+        using var writer = new StringWriter();
+        xmlSerializer.Serialize(writer, config);
+        using var restartReader = new StringReader(writer.ToString());
+        var persisted = (PluginConfiguration)xmlSerializer.Deserialize(restartReader)!;
+        var (restarted, _) = StartWith(persisted);
+        restarted.Configuration.Providers[0].ProviderId.Should().Be(generated);
+        restarted.Configuration.Providers[1].ProviderId.Should().Be(secondId);
+    }
+
+    [Fact]
+    public void ProviderIdentity_MissingLegacyIdIsPersistedEvenWhenMigrationFlagIsSet()
+    {
+        const string legacy = "<PluginConfiguration><Providers><ProviderConfig><Name>Legacy</Name></ProviderConfig><ProviderConfig><Name>Existing</Name><ProviderId>existing-id</ProviderId></ProviderConfig></Providers><ProviderIdsInitialized>true</ProviderIdsInitialized><LiveTvPlaylistSwitchInitialized>true</LiveTvPlaylistSwitchInitialized></PluginConfiguration>";
+        var xml = new System.Xml.Serialization.XmlSerializer(typeof(PluginConfiguration));
+        using var reader = new StringReader(legacy);
+        var config = (PluginConfiguration)xml.Deserialize(reader)!;
+        var originalId = config.Providers[0].ProviderId;
+        var serializer = new Mock<IXmlSerializer>();
+        serializer.Setup(s => s.DeserializeFromFile(It.IsAny<Type>(), It.IsAny<string>())).Returns(config);
+        string? savedXml = null;
+        serializer.Setup(s => s.SerializeToFile(It.IsAny<object>(), It.IsAny<string>()))
+            .Callback<object, string>((value, _) =>
+            {
+                using var writer = new StringWriter();
+                xml.Serialize(writer, value);
+                savedXml = writer.ToString();
+            });
+
+        _ = new Plugin(_appPaths.Object, serializer.Object);
+
+        savedXml.Should().NotBeNull();
+        using var firstReader = new StringReader(savedXml!);
+        using var secondReader = new StringReader(savedXml!);
+        var first = (PluginConfiguration)xml.Deserialize(firstReader)!;
+        var second = (PluginConfiguration)xml.Deserialize(secondReader)!;
+        first.Providers[0].ProviderId.Should().Be(originalId).And.NotBeNullOrWhiteSpace();
+        second.Providers[0].ProviderId.Should().Be(originalId);
+        first.Providers[1].ProviderId.Should().Be("existing-id");
+        second.Providers[1].ProviderId.Should().Be("existing-id");
+    }
+
+    [Fact]
+    public void ProviderIdentity_NewProviderIdIsPersistedAndReused()
+    {
+        var (plugin, serializer) = StartWith(new PluginConfiguration());
+        var config = JsonSerializer.Deserialize<PluginConfiguration>("{\"Providers\":[{\"Name\":\"New\"}]}")!;
+        var id = config.Providers[0].ProviderId;
+
+        plugin.UpdateConfiguration(config);
+
+        id.Should().NotBeNullOrWhiteSpace();
+        plugin.Configuration.Providers[0].ProviderId.Should().Be(id);
+        serializer.Verify(s => s.SerializeToFile(config, It.IsAny<string>()), Times.AtLeastOnce());
+        var persisted = JsonSerializer.Serialize(plugin.Configuration);
+        JsonSerializer.Deserialize<PluginConfiguration>(persisted)!.Providers[0].ProviderId.Should().Be(id);
+        JsonSerializer.Deserialize<PluginConfiguration>(persisted)!.Providers[0].ProviderId.Should().Be(id);
+    }
+
+    [Fact]
+    public void ProviderIdentity_DuplicateIdsAreRejectedWithoutChangingConfiguration()
+    {
+        var initial = new PluginConfiguration();
+        var (plugin, _) = StartWith(initial);
+        var duplicate = new PluginConfiguration
+        {
+            Providers = [new ProviderConfig { ProviderId = "same" }, new ProviderConfig { ProviderId = "same" }],
+        };
+
+        var update = () => plugin.UpdateConfiguration(duplicate);
+
+        update.Should().Throw<ArgumentException>().WithMessage("*unique*");
+        plugin.Configuration.Should().BeSameAs(initial);
+        duplicate.Providers.Select(provider => provider.ProviderId).Should().Equal("same", "same");
+    }
+
+    [Fact]
+    public void ProviderIdentity_ExplicitlyEmptyIdsAreAssignedBeforeSaving()
+    {
+        var (plugin, serializer) = StartWith(new PluginConfiguration());
+        var config = new PluginConfiguration
+        {
+            Providers = [new ProviderConfig { ProviderId = string.Empty }, new ProviderConfig { ProviderId = string.Empty }],
+        };
+
+        plugin.UpdateConfiguration(config);
+
+        config.Providers[0].ProviderId.Should().NotBeNullOrWhiteSpace();
+        config.Providers[1].ProviderId.Should().NotBeNullOrWhiteSpace().And.NotBe(config.Providers[0].ProviderId);
+        serializer.Verify(s => s.SerializeToFile(config, It.IsAny<string>()), Times.AtLeastOnce());
     }
 
     [Fact]

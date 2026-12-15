@@ -33,6 +33,11 @@ public class XmltvChannel
     public List<string> DisplayNames { get; set; } = new();
 
     /// <summary>
+    /// Gets or sets a value indicating whether additional display names were omitted.
+    /// </summary>
+    public bool HasTruncatedDisplayNames { get; set; }
+
+    /// <summary>
     /// Gets or sets the icon URL, if present.
     /// </summary>
     public string? IconUrl { get; set; }

@@ -354,6 +354,25 @@ public class LiveTvController : ControllerBase
         return PhysicalFile(path, contentType);
     }
 
+    /// <summary>Serves a previously validated external XMLTV channel logo.</summary>
+    /// <param name="id">The logo content identifier.</param>
+    /// <returns>The cached image, or 404 if unavailable.</returns>
+    [HttpGet("ExternalChannelLogo/{id}")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult GetExternalChannelLogo([FromRoute] string id)
+    {
+        var config = Plugin.Instance?.Configuration;
+        if (config == null || !IsCallerAllowed(config))
+        {
+            return NotFound();
+        }
+
+        var logo = _liveTvService.GetExternalChannelLogo(id);
+        return logo == null ? NotFound() : File(logo.Bytes, logo.ContentType);
+    }
+
     private static string GetImageContentType(string path)
     {
         var ext = System.IO.Path.GetExtension(path).ToLowerInvariant();

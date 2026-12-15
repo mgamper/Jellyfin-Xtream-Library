@@ -22,6 +22,367 @@ var XtreamLibraryConfig = (function () {
     providers: [],
     activeProviderIndex: 0,
 
+    externalXmltvState: null,
+    providerSaveNeedsReload: false,
+
+    loadExternalXmltv: function (config) {
+        this.externalXmltvState = {
+            sources: JSON.parse(JSON.stringify(config.ExternalXmltvSources || [])),
+            enabled: config.EnableExternalXmltvSources === true,
+            edits: new Map(),
+            added: new Set(),
+            deleted: new Set(),
+            reordered: false,
+            selected: 0,
+            page: 0
+        };
+        var checkbox = document.getElementById('chkEnableExternalXmltvSources');
+        if (checkbox) checkbox.checked = this.externalXmltvState.enabled;
+        this.renderExternalXmltv();
+    },
+
+    externalXmltvSource: function () {
+        var state = this.externalXmltvState;
+        var source = state && state.sources[state.selected];
+        // Never repair or guess an existing identity: it may already be referenced by cached data.
+        return source && source.SourceId && state.sources.filter(function (s) {
+            return s.SourceId === source.SourceId;
+        }).length === 1 ? source : null;
+    },
+
+    externalXmltvMessage: function (message) {
+        var element = document.getElementById('externalXmltvMessage');
+        if (element) element.textContent = message;
+    },
+
+    externalXmltvLabel: function (value) {
+        var text = String(value || '');
+        (this.externalXmltvState.sources || []).forEach(function (source) {
+            if (source.SourceUrl) text = text.split(source.SourceUrl).join('[hidden URL]');
+        });
+        return text.replace(/https?:\/\/\S+/gi, '[hidden URL]');
+    },
+
+    editExternalXmltvField: function (field, value) {
+        var source = this.externalXmltvSource();
+        if (!source) return;
+        var state = this.externalXmltvState;
+        var edit = state.edits.get(source.SourceId) || { fields: new Set(), mappings: new Map() };
+        source[field] = value;
+        edit.fields.add(field);
+        state.edits.set(source.SourceId, edit);
+    },
+
+    addExternalXmltvSource: function () {
+        if (!this.externalXmltvState) return;
+        var cryptoApi = globalThis.crypto;
+        if (!cryptoApi || !cryptoApi.getRandomValues) {
+            this.externalXmltvMessage('Secure source ID generation is unavailable in this browser.');
+            return;
+        }
+        var bytes = cryptoApi.getRandomValues(new Uint8Array(16));
+        bytes[6] = (bytes[6] & 15) | 64;
+        bytes[8] = (bytes[8] & 63) | 128;
+        var hex = Array.from(bytes, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+        var id = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+        var state = this.externalXmltvState;
+        if (state.sources.some(function (s) { return s.SourceId === id; }) || state.deleted.has(id)) return;
+        state.sources.push({
+            SourceId: id, SourceUrl: '', DisplayName: '', Enabled: true,
+            RefreshIntervalHours: 24, EnableAutoMatch: true,
+            ChannelMappings: [], AmbiguousMappings: [], UnmappedChannelIds: []
+        });
+        state.added.add(id);
+        state.selected = state.sources.length - 1;
+        this.renderExternalXmltv();
+        this.externalXmltvMessage('Source added to draft. Enter a URL, then press Save.');
+    },
+
+    deleteExternalXmltvSource: function () {
+        var source = this.externalXmltvSource();
+        if (!source || !confirm('Delete this external XMLTV source and its mappings when you next press Save?')) return;
+        var state = this.externalXmltvState;
+        if (!state.added.delete(source.SourceId)) state.deleted.add(source.SourceId);
+        state.edits.delete(source.SourceId);
+        state.sources.splice(state.selected, 1);
+        state.selected = Math.max(0, Math.min(state.selected, state.sources.length - 1));
+        this.renderExternalXmltv();
+        this.externalXmltvMessage('Source deleted from draft. Press Save to apply.');
+    },
+
+    moveExternalXmltvSource: function (offset) {
+        var state = this.externalXmltvState;
+        if (!state) return;
+        var target = state.selected + offset;
+        if (!this.externalXmltvSource() || target < 0 || target >= state.sources.length) return;
+        var source = state.sources.splice(state.selected, 1)[0];
+        state.sources.splice(target, 0, source);
+        state.selected = target;
+        state.reordered = true;
+        this.renderExternalXmltv();
+    },
+
+    setExternalXmltvMapping: function (externalId, providerId, streamId) {
+        var source = this.externalXmltvSource();
+        // Only explicit administrator input or an existing server candidate can create a mapping.
+        var provider = this.providers.filter(function (p) { return p.ProviderId === providerId; });
+        if (!source || !externalId || !externalId.trim() || !providerId || provider.length !== 1 ||
+            !Number.isInteger(streamId) || streamId <= 0 || streamId > 2147483647) {
+            this.externalXmltvMessage('Enter an external channel ID, a provider with a unique saved stable ID, and a positive integer stream ID.');
+            return false;
+        }
+        this.changeExternalXmltvMapping(externalId, {
+            ExternalChannelId: externalId, ProviderId: providerId, StreamId: streamId,
+            IsManual: true, MatchMethod: 'ManualMapping', Confidence: 100,
+            LastVerifiedUtc: new Date().toISOString()
+        });
+        this.externalXmltvMessage('Manual mapping set in draft. Press Save to apply; final channel scope still applies.');
+        return true;
+    },
+
+    changeExternalXmltvMapping: function (externalId, mapping) {
+        var source = this.externalXmltvSource();
+        if (!source) return;
+        var state = this.externalXmltvState;
+        var edit = state.edits.get(source.SourceId) || { fields: new Set(), mappings: new Map() };
+        edit.mappings.set(externalId, mapping);
+        state.edits.set(source.SourceId, edit);
+        source.ChannelMappings = (source.ChannelMappings || []).filter(function (m) { return m.ExternalChannelId !== externalId; });
+        if (mapping) {
+            source.ChannelMappings.push(mapping);
+            source.AmbiguousMappings = (source.AmbiguousMappings || []).filter(function (m) { return m.ExternalChannelId !== externalId; });
+            source.UnmappedChannelIds = (source.UnmappedChannelIds || []).filter(function (id) { return id !== externalId; });
+        }
+        this.renderExternalXmltvMappings();
+    },
+
+    mergeExternalXmltv: function (config) {
+        var state = this.externalXmltvState;
+        if (!state) return;
+        var enabled = document.getElementById('chkEnableExternalXmltvSources');
+        if (enabled && enabled.checked !== state.enabled) config.EnableExternalXmltvSources = enabled.checked;
+        if (!state.edits.size && !state.added.size && !state.deleted.size && !state.reordered) return;
+        // Save against freshly fetched config, preserving new server diagnostics and untouched mappings.
+        var sources = config.ExternalXmltvSources || [];
+        state.deleted.forEach(function (id) {
+            if (sources.filter(function (s) { return s.SourceId === id; }).length > 1) {
+                throw new Error('An external source identity is duplicated on the server. Reload the page before saving.');
+            }
+        });
+        state.edits.forEach(function (edit, id) {
+            if (!state.added.has(id) && sources.filter(function (s) { return s.SourceId === id; }).length !== 1) {
+                throw new Error('An edited external source changed on the server. Reload the page before saving.');
+            }
+        });
+        if (sources.some(function (s) { return state.added.has(s.SourceId); })) {
+            throw new Error('An external source ID already exists on the server. Reload the page before saving.');
+        }
+        sources = sources.filter(function (s) { return !state.deleted.has(s.SourceId); }).map(function (source) {
+            var edit = state.edits.get(source.SourceId);
+            if (!edit) return source;
+            var draft = state.sources.find(function (s) { return s.SourceId === source.SourceId; });
+            var merged = Object.assign({}, source);
+            edit.fields.forEach(function (field) { merged[field] = draft[field]; });
+            edit.mappings.forEach(function (mapping, externalId) {
+                merged.ChannelMappings = (merged.ChannelMappings || []).filter(function (m) { return m.ExternalChannelId !== externalId; });
+                if (mapping) {
+                    merged.ChannelMappings.push(mapping);
+                    merged.AmbiguousMappings = (merged.AmbiguousMappings || []).filter(function (m) { return m.ExternalChannelId !== externalId; });
+                    merged.UnmappedChannelIds = (merged.UnmappedChannelIds || []).filter(function (id) { return id !== externalId; });
+                }
+            });
+            return merged;
+        });
+        state.sources.forEach(function (source) { if (state.added.has(source.SourceId)) sources.push(source); });
+        if (state.reordered) {
+            var order = new Map(state.sources.map(function (source, index) { return [source.SourceId, index]; }));
+            sources.sort(function (a, b) { return (order.get(a.SourceId) ?? order.size) - (order.get(b.SourceId) ?? order.size); });
+        }
+        state.sources.forEach(function (source) {
+            var edit = state.edits.get(source.SourceId);
+            if (!state.added.has(source.SourceId) && !(edit && ['SourceUrl', 'RefreshIntervalHours'].some(function (f) { return edit.fields.has(f); }))) return;
+            var input = document.getElementById('txtExternalXmltvHours');
+            var minimum = Number(input.min);
+            var maximum = Number(input.max);
+            var url;
+            try { url = new URL(source.SourceUrl); } catch (_) { /* Do not expose a secret-bearing URL in errors. */ }
+            if (!url || !['http:', 'https:'].includes(url.protocol) || !Number.isInteger(source.RefreshIntervalHours) ||
+                source.RefreshIntervalHours < minimum || source.RefreshIntervalHours > maximum) {
+                throw new Error('External sources need an HTTP(S) URL and a positive integer refresh interval from ' + minimum + ' to ' + maximum + ' hours.');
+            }
+        });
+        config.ExternalXmltvSources = sources;
+    },
+
+    renderExternalXmltv: function () {
+        var state = this.externalXmltvState;
+        var select = document.getElementById('selExternalXmltvSource');
+        if (!state || !select) return;
+        var self = this;
+        select.textContent = '';
+        state.sources.forEach(function (source, index) {
+            var option = document.createElement('option');
+            option.value = String(index);
+            option.textContent = (index + 1) + '. ' + (self.externalXmltvLabel(source.DisplayName) || 'Unnamed source');
+            select.appendChild(option);
+        });
+        select.value = String(state.selected);
+        var source = this.externalXmltvSource();
+        document.getElementById('externalXmltvEditor').hidden = !source;
+        ['btnExternalXmltvDelete', 'btnExternalXmltvUp', 'btnExternalXmltvDown'].forEach(function (id) {
+            document.getElementById(id).disabled = !source;
+        });
+        document.getElementById('btnExternalXmltvUp').disabled = !source || state.selected === 0;
+        document.getElementById('btnExternalXmltvDown').disabled = !source || state.selected >= state.sources.length - 1;
+        this.externalXmltvMessage(!source && state.sources.length ? 'This source has a missing or duplicate stable ID. It is preserved unchanged; repair its identity on the server before editing.' : '');
+        // Clear sensitive fields when the last source is deleted, too.
+        document.getElementById('txtExternalXmltvUrl').value = source ? source.SourceUrl || '' : '';
+        if (!source) return;
+        document.getElementById('txtExternalXmltvName').value = this.externalXmltvLabel(source.DisplayName);
+        document.getElementById('chkExternalXmltvEnabled').checked = source.Enabled !== false;
+        document.getElementById('chkExternalXmltvAutoMatch').checked = source.EnableAutoMatch !== false;
+        var hoursInput = document.getElementById('txtExternalXmltvHours');
+        var hours = source.RefreshIntervalHours ?? 24;
+        hoursInput.value = hours;
+        document.getElementById('externalXmltvStatus').textContent =
+            !Number.isInteger(hours) || hours < Number(hoursInput.min) || hours > Number(hoursInput.max) ?
+                'The saved refresh interval is outside the supported range. The server uses the nearest supported value until it is corrected.' :
+            source.LastFetchError || source.LastParseError ? 'Last server fetch or parse failed. Details are hidden because they may contain credentials.' :
+                'Review data reflects the saved server configuration, not a live preview.';
+        var providerSelect = document.getElementById('selExternalXmltvProvider');
+        providerSelect.textContent = '';
+        var empty = document.createElement('option');
+        empty.value = '';
+        empty.textContent = 'Choose a provider with a saved stable ID';
+        providerSelect.appendChild(empty);
+        this.providers.forEach(function (provider) {
+            if (!provider.ProviderId || self.providers.filter(function (p) { return p.ProviderId === provider.ProviderId; }).length !== 1) return;
+            var option = document.createElement('option');
+            option.value = provider.ProviderId;
+            option.textContent = self.externalXmltvLabel(provider.Name || 'Provider') + ' [' + self.externalXmltvLabel(provider.ProviderId) + ']';
+            providerSelect.appendChild(option);
+        });
+        providerSelect.value = '';
+        document.getElementById('txtExternalXmltvChannel').value = '';
+        document.getElementById('txtExternalXmltvStream').value = '';
+        document.getElementById('txtExternalXmltvSearch').value = '';
+        state.page = 0;
+        this.renderExternalXmltvMappings();
+    },
+
+    externalXmltvReviewPage: function (query, page) {
+        var source = this.externalXmltvSource();
+        var rows = [];
+        if (source) {
+            (source.ChannelMappings || []).forEach(function (m) {
+                rows.push({ id: m.ExternalChannelId, kind: m.IsManual ? 'Manual' : 'Automatic', mapping: m });
+            });
+            (source.AmbiguousMappings || []).forEach(function (m) {
+                (m.Candidates && m.Candidates.length ? m.Candidates : [null]).forEach(function (candidate) {
+                    rows.push({ id: m.ExternalChannelId, kind: 'Ambiguous', mapping: candidate });
+                });
+            });
+            (source.UnmappedChannelIds || []).forEach(function (id) { rows.push({ id: id, kind: 'Unmapped', mapping: null }); });
+        }
+        query = String(query || '').toLowerCase();
+        rows = rows.filter(function (row) {
+            return [row.id, row.kind, row.mapping && row.mapping.ProviderId, row.mapping && row.mapping.StreamId].join(' ').toLowerCase().includes(query);
+        });
+        var pages = Math.max(1, Math.ceil(rows.length / 25));
+        page = Math.max(0, Math.min(page || 0, pages - 1));
+        return { rows: rows.slice(page * 25, (page + 1) * 25), page: page, pages: pages, total: rows.length };
+    },
+
+    renderExternalXmltvMappings: function () {
+        var container = document.getElementById('externalXmltvMappings');
+        if (!container) return;
+        var self = this;
+        var state = this.externalXmltvState;
+        var result = this.externalXmltvReviewPage(document.getElementById('txtExternalXmltvSearch').value, state.page);
+        state.page = result.page;
+        container.textContent = '';
+        result.rows.forEach(function (row) {
+            var line = document.createElement('div');
+            var text = document.createElement('span');
+            var mapping = row.mapping;
+            text.textContent = self.externalXmltvLabel(row.id) + ' — ' + row.kind +
+                (mapping ? ' — provider ' + self.externalXmltvLabel(mapping.ProviderId) + ', stream ' + mapping.StreamId +
+                    (row.kind === 'Automatic' ? ' (' + self.externalXmltvLabel(mapping.MatchMethod) + ', confidence ' + mapping.Confidence + ')' : '') : '');
+            line.appendChild(text);
+            var button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'raised emby-button';
+            button.textContent = row.kind === 'Ambiguous' && mapping ? 'Confirm candidate' : 'Edit mapping';
+            button.addEventListener('click', function () {
+                if (row.kind === 'Ambiguous' && mapping) {
+                    self.setExternalXmltvMapping(row.id, mapping.ProviderId, mapping.StreamId);
+                } else {
+                    document.getElementById('txtExternalXmltvChannel').value = row.id;
+                    document.getElementById('selExternalXmltvProvider').value = mapping ? mapping.ProviderId : '';
+                    document.getElementById('txtExternalXmltvStream').value = mapping ? mapping.StreamId : '';
+                }
+            });
+            line.appendChild(button);
+            if (row.kind === 'Manual' || row.kind === 'Automatic') {
+                var remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'raised emby-button';
+                remove.textContent = 'Remove mapping';
+                remove.addEventListener('click', function () {
+                    self.changeExternalXmltvMapping(row.id, null);
+                    self.externalXmltvMessage('Mapping removed from draft. Automatic matching may recreate it. Press Save to apply.');
+                });
+                line.appendChild(remove);
+            }
+            container.appendChild(line);
+        });
+        document.getElementById('externalXmltvPage').textContent = 'Page ' + (result.page + 1) + ' / ' + result.pages + ' (' + result.total + ' review rows)';
+        document.getElementById('btnExternalXmltvPrevious').disabled = result.page === 0;
+        document.getElementById('btnExternalXmltvNext').disabled = result.page >= result.pages - 1;
+    },
+
+    initExternalXmltv: function () {
+        var self = this;
+        function bind(id, event, handler) {
+            var element = document.getElementById(id);
+            if (element) element['on' + event] = handler;
+        }
+        bind('btnExternalXmltvAdd', 'click', function () { self.addExternalXmltvSource(); });
+        bind('btnExternalXmltvDelete', 'click', function () { self.deleteExternalXmltvSource(); });
+        bind('btnExternalXmltvUp', 'click', function () { self.moveExternalXmltvSource(-1); });
+        bind('btnExternalXmltvDown', 'click', function () { self.moveExternalXmltvSource(1); });
+        bind('selExternalXmltvSource', 'change', function () {
+            self.externalXmltvState.selected = Number(this.value);
+            self.renderExternalXmltv();
+        });
+        [
+            ['txtExternalXmltvName', 'DisplayName', 'value'],
+            ['txtExternalXmltvUrl', 'SourceUrl', 'value'],
+            ['txtExternalXmltvHours', 'RefreshIntervalHours', 'number'],
+            ['chkExternalXmltvEnabled', 'Enabled', 'checked'],
+            ['chkExternalXmltvAutoMatch', 'EnableAutoMatch', 'checked']
+        ].forEach(function (field) {
+            bind(field[0], field[2] === 'checked' ? 'change' : 'input', function () {
+                self.editExternalXmltvField(field[1], field[2] === 'number' ? Number(this.value) : this[field[2]]);
+            });
+        });
+        bind('txtExternalXmltvName', 'change', function () {
+            var selected = self.externalXmltvState.selected;
+            var option = document.getElementById('selExternalXmltvSource').options[selected];
+            if (option) option.textContent = (selected + 1) + '. ' + (self.externalXmltvLabel(this.value) || 'Unnamed source');
+        });
+        bind('txtExternalXmltvSearch', 'input', function () {
+            self.externalXmltvState.page = 0;
+            self.renderExternalXmltvMappings();
+        });
+        bind('btnExternalXmltvPrevious', 'click', function () { self.externalXmltvState.page--; self.renderExternalXmltvMappings(); });
+        bind('btnExternalXmltvNext', 'click', function () { self.externalXmltvState.page++; self.renderExternalXmltvMappings(); });
+        bind('btnExternalXmltvMap', 'click', function () {
+            self.setExternalXmltvMapping(document.getElementById('txtExternalXmltvChannel').value,
+                document.getElementById('selExternalXmltvProvider').value, Number(document.getElementById('txtExternalXmltvStream').value));
+        });
+    },
+
     // Cache for loaded categories
     vodCategories: [],
     seriesCategories: [],
@@ -422,6 +783,7 @@ var XtreamLibraryConfig = (function () {
         const self = this;
 
         ApiClient.getPluginConfiguration(this.pluginUniqueId).then(function (config) {
+            self.providerSaveNeedsReload = false;
             // Load providers — migration produces at least one entry on first load
             if (config.Providers && config.Providers.length > 0) {
                 self.providers = config.Providers;
@@ -429,6 +791,7 @@ var XtreamLibraryConfig = (function () {
                 self.providers = [self.makeDefaultProvider(0)];
             }
             self.activeProviderIndex = 0;
+            self.loadExternalXmltv(config);
             self.renderProviderSelector();
             self.loadProviderIntoUI(0);
 
@@ -534,6 +897,11 @@ var XtreamLibraryConfig = (function () {
     saveConfig: function () {
         const self = this;
 
+        if (self.providerSaveNeedsReload) {
+            Dashboard.alert('Provider identities could not be synchronized. Reload the settings page before saving again.');
+            return;
+        }
+
         // Flush current UI state into providers array before saving
         self.updateActiveProviderFromUI();
 
@@ -552,8 +920,17 @@ var XtreamLibraryConfig = (function () {
         }
 
         Dashboard.showLoadingMsg();
+        self.providerSaveNeedsReload = true;
 
         ApiClient.getPluginConfiguration(this.pluginUniqueId).then(function (config) {
+            try {
+                self.mergeExternalXmltv(config);
+            } catch (error) {
+                self.providerSaveNeedsReload = false;
+                Dashboard.hideLoadingMsg();
+                Dashboard.alert(error.message);
+                return;
+            }
             // Write providers array
             config.Providers = self.providers;
 
@@ -617,10 +994,41 @@ var XtreamLibraryConfig = (function () {
             var catchupShift = parseInt(document.getElementById('txtCatchupTimeShiftMinutes').value);
             config.CatchupTimeShiftMinutes = isNaN(catchupShift) ? 0 : catchupShift;
 
+            var submittedIds = self.providers.map(function (provider) { return provider.ProviderId || ''; });
             ApiClient.updatePluginConfiguration(self.pluginUniqueId, config).then(function () {
-                self.updateEmptyState();
-                Dashboard.processPluginConfigurationUpdateResult();
+                ApiClient.getPluginConfiguration(self.pluginUniqueId).then(function (saved) {
+                    var providers = saved.Providers;
+                    var ids = new Set();
+                    if (!Array.isArray(providers) || providers.length !== submittedIds.length ||
+                        !providers.every(function (provider, index) {
+                            var id = provider && provider.ProviderId;
+                            if (typeof id !== 'string' || !id.trim() || ids.has(id) ||
+                                (submittedIds[index] && submittedIds[index] !== id)) return false;
+                            ids.add(id);
+                            return true;
+                        })) {
+                        Dashboard.hideLoadingMsg();
+                        Dashboard.alert('Settings were saved, but provider identities changed or are ambiguous. Reload the settings page before saving again.');
+                        return;
+                    }
+                    self.providers = providers;
+                    self.renderProviderSelector();
+                    self.loadExternalXmltv(saved);
+                    self.updateEmptyState();
+                    self.providerSaveNeedsReload = false;
+                    Dashboard.processPluginConfigurationUpdateResult();
+                }, function () {
+                    Dashboard.hideLoadingMsg();
+                    Dashboard.alert('Settings were saved, but provider identities could not be reloaded. Reload the settings page before saving again.');
+                });
+            }, function () {
+                Dashboard.hideLoadingMsg();
+                Dashboard.alert('Could not confirm the settings save. Reload the settings page before saving again.');
             });
+        }, function () {
+            self.providerSaveNeedsReload = false;
+            Dashboard.hideLoadingMsg();
+            Dashboard.alert('Could not load the current settings. Nothing was saved.');
         });
     },
 
@@ -3006,6 +3414,7 @@ var XtreamLibraryConfig = (function () {
 
 // Initialize when DOM is ready
 function initXtreamLibraryConfig() {
+    XtreamLibraryConfig.initExternalXmltv();
     const form = document.getElementById('XtreamLibraryConfigForm');
     const btnTest = document.getElementById('btnTestConnection');
     const btnSync = document.getElementById('btnManualSync');

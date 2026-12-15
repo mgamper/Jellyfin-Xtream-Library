@@ -227,6 +227,10 @@ For automatic TMDb/TVDb ID lookup:
 
 Once enabled, go to **Dashboard → Live TV** in Jellyfin — the Xtream Library tuner and guide data will appear automatically. Channels are grouped by their Xtream category in the guide. To trim a large channel list down, set the Live channel mode to **Custom** and select only the categories you want — by default every channel the provider exposes is included.
 
+**External XMLTV sources.** In the Live TV settings, enable external XMLTV sources, add an HTTP(S) source, and save. Sources are considered in list order and default to a 24-hour refresh; supported intervals are 1 to 8760 hours. Out-of-range saved values use the nearest supported interval until corrected. Provider programme data takes precedence; external sources supplement visible channels without provider programmes. Use the searchable mapping review to resolve ambiguous matches or enter an external channel ID, provider and stream ID manually. A mapping does not bypass channel selection. Downloads are limited to 50 MiB compressed and 256 MiB decompressed. For channels without a provider or override logo, external icons are checked at the source refresh interval when the guide is requested. Changed image bytes get a new local URL without changing the channel ID; the previous image is retained if refresh fails. Jellyfin picks up the new URL on its next guide refresh.
+
+Source URLs can contain credentials. Restrict access to plugin settings and backups. External channel icons must use HTTP(S) and resolve to public addresses; their original URLs are not included in the XMLTV guide. The logo cache accepts PNG, JPEG, GIF and WebP up to 1 MiB and 2048 pixels per side, and is limited to 512 MiB and 12,000 source URLs. Failed refreshes are not retried for five minutes and wait for the next guide regeneration. Unreferenced plugin-owned logos can be removed during guide refresh, so previously issued logo URLs may stop working.
+
 ### First Sync
 
 1. Click **Run Sync Now**
@@ -293,6 +297,7 @@ Once enabled, go to **Dashboard → Live TV** in Jellyfin — the Xtream Library
 | `/XtreamLibrary/Epg.xml` | GET | XMLTV EPG data (no auth) |
 | `/XtreamLibrary/Catchup.m3u` | GET | Catch-up channels M3U (no auth; only with Publish Playlists on) |
 | `/XtreamLibrary/ChannelLogo/{streamId}` | GET | Serve a local-path channel override logo (no auth) |
+| `/XtreamLibrary/ExternalChannelLogo/{id}` | GET | Serve a cached external channel logo (no auth) |
 
 ## Scheduled Task
 
@@ -363,7 +368,7 @@ tooling. Anything that can read those files (other containers sharing the volume
 indexers, users with shell access on the host) can harvest the credentials.
 
 **The Live TV endpoints are reachable without a Jellyfin login.** `LiveTv.m3u`, `Epg.xml`,
-`Catchup.m3u` and `ChannelLogo/{streamId}` are deliberately anonymous, because Jellyfin's own M3U
+`Catchup.m3u`, `ChannelLogo/{streamId}` and `ExternalChannelLogo/{id}` are deliberately anonymous, because Jellyfin's own M3U
 tuner and XMLTV guide fetcher send no Jellyfin credentials when they call them. The practical
 consequence is that anyone who can reach one of those URLs gets your Xtream username and password,
 once per channel, with no login. The path is the same on every install of this plugin, and if your

@@ -65,6 +65,11 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public List<ProviderConfig> Providers { get; set; } = new();
 
+    /// <summary>
+    /// Gets or sets a value indicating whether generated provider identities have been persisted.
+    /// </summary>
+    public bool ProviderIdsInitialized { get; set; }
+
     // =====================
     // Global: Schedule
     // =====================
@@ -654,6 +659,11 @@ public class PluginConfiguration : BasePluginConfiguration
         EpgCacheMinutes = Math.Max(EpgCacheMinutes, 1);
         EpgDaysToFetch = Math.Clamp(EpgDaysToFetch, 1, 14);
         ExternalEpgRefreshIntervalHours = Math.Max(ExternalEpgRefreshIntervalHours, 1);
+        foreach (var source in ExternalXmltvSources)
+        {
+            source.RefreshIntervalHours = ExternalXmltvSource.NormalizeRefreshIntervalHours(source.RefreshIntervalHours);
+        }
+
         CatchupDays = Math.Clamp(CatchupDays, 1, 30);
         CatchupTimeShiftMinutes = Math.Clamp(CatchupTimeShiftMinutes, -720, 720);
         CatchupBlockMinutes = CatchupBlockMinutes <= 0 ? 0 : Math.Clamp(CatchupBlockMinutes, 5, 240);

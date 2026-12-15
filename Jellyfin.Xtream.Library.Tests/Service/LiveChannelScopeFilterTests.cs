@@ -148,6 +148,33 @@ public class LiveChannelScopeFilterTests
     }
 
     [Fact]
+    public void EpgSignatureTracksExternalSourceAndMappingChangesWithoutChangingChannelScope()
+    {
+        var source = new ExternalXmltvSource
+        {
+            SourceId = "source",
+            SourceUrl = "https://example.test/guide.xml",
+            ChannelMappings =
+            [
+                new ExternalChannelMapping { ExternalChannelId = "channel", ProviderId = "provider", StreamId = 1 },
+            ],
+        };
+        var config = new PluginConfiguration { ExternalXmltvSources = [source] };
+        var scope = LiveChannelScopeSignature.CreateSnapshotSignature(config);
+        var disabled = LiveChannelScopeSignature.CreateEpgCacheSignature(config);
+
+        config.EnableExternalXmltvSources = true;
+        var enabled = LiveChannelScopeSignature.CreateEpgCacheSignature(config);
+        enabled.Should().NotBe(disabled);
+        source.ChannelMappings[0].StreamId = 2;
+        var remapped = LiveChannelScopeSignature.CreateEpgCacheSignature(config);
+        remapped.Should().NotBe(enabled);
+        source.SourceUrl = "https://example.test/another.xml";
+        LiveChannelScopeSignature.CreateEpgCacheSignature(config).Should().NotBe(remapped);
+        LiveChannelScopeSignature.CreateSnapshotSignature(config).Should().Be(scope);
+    }
+
+    [Fact]
     public void OutputSignatures_ChangeWithEveryEffectiveRuleSetting()
     {
         var config = new PluginConfiguration();

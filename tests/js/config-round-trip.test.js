@@ -24,6 +24,7 @@ const { loadConfig } = require('./helpers/config-harness');
 
 function fixture() {
     const provider = (n) => ({
+        ProviderId: 'provider-id-' + n,
         Name: 'Provider ' + n + ' name',
         IsEnabled: true,
         BaseUrl: 'http://provider' + n + '.example:8080',
@@ -125,6 +126,7 @@ function installPage() {
     const elements = {};
     const element = () => ({
         style: {},
+        children: [],
         value: '',
         innerHTML: '',
         textContent: '',
@@ -135,7 +137,7 @@ function installPage() {
         getAttribute: () => null,
         setAttribute() {},
         addEventListener() {},
-        appendChild() {},
+        appendChild(child) { this.children.push(child); },
     });
     const radios = ['IncludeAll', 'Custom', 'ExcludeSelected'].map((value) =>
         Object.assign(element(), { value, name: 'LiveChannelMode' }));
@@ -163,10 +165,16 @@ async function drain() {
 /** Runs load then save and returns what save handed to Jellyfin, plus the page object. */
 async function roundTrip(stored, betweenLoadAndSave) {
     const saved = [];
+    let persisted = JSON.parse(JSON.stringify(stored));
+    let nextProviderId = 0;
     global.ApiClient = {
-        getPluginConfiguration: () => Promise.resolve(JSON.parse(JSON.stringify(stored))),
+        getPluginConfiguration: () => Promise.resolve(JSON.parse(JSON.stringify(persisted))),
         updatePluginConfiguration: (id, config) => {
             saved.push(JSON.parse(JSON.stringify(config)));
+            persisted = JSON.parse(JSON.stringify(config));
+            for (const provider of persisted.Providers) {
+                if (!provider.ProviderId) provider.ProviderId = 'server-generated-' + (++nextProviderId);
+            }
             return Promise.resolve();
         },
         getUrl: (p) => '/' + p,
@@ -196,7 +204,7 @@ async function roundTrip(stored, betweenLoadAndSave) {
     await drain();
 
     assert.strictEqual(saved.length, 1, 'saveConfig did not reach updatePluginConfiguration');
-    return { saved: saved[0], cfg, page };
+    return { saved: saved[0], requests: saved, current: () => JSON.parse(JSON.stringify(persisted)), cfg, page };
 }
 
 test.afterEach(() => {
@@ -227,6 +235,103 @@ test('saving without changes writes back exactly what was loaded', async () => {
         }
     }
     assert.deepStrictEqual(changed, [], 'changed on a save without edits');
+});
+
+test('new provider retains server identity across saves, mapping edits, rename, reorder and reload', async () => {
+    const stored = fixture();
+    stored.ExternalXmltvSources = [{
+        SourceId: 'source', SourceUrl: 'https://guide.invalid/guide.xml', Enabled: true,
+        RefreshIntervalHours: 24, ChannelMappings: [], AmbiguousMappings: [], UnmappedChannelIds: []
+    }];
+    const { saved, requests, current, cfg, page } = await roundTrip(stored, (ui) => {
+        ui.providers.push(ui.makeDefaultProvider(2));
+        ui.loadProviderIntoUI(2);
+    });
+
+    assert.strictEqual(saved.Providers[2].ProviderId, undefined);
+    const id = cfg.providers[2].ProviderId;
+    assert.strictEqual(id, 'server-generated-1');
+    assert.strictEqual(current().Providers[2].ProviderId, id);
+    assert(page.elements.selExternalXmltvProvider.children.some((option) => option.value === id));
+
+    assert.strictEqual(cfg.setExternalXmltvMapping('channel', id, 42), true);
+    page.elements.txtName.value = 'Renamed provider';
+    cfg.saveConfig();
+    await drain();
+    assert.strictEqual(requests[1].Providers[2].ProviderId, id);
+    assert.strictEqual(current().ExternalXmltvSources[0].ChannelMappings[0].ProviderId, id);
+    assert.strictEqual(current().Providers[2].Name, 'Renamed provider');
+
+    [cfg.providers[0], cfg.providers[2]] = [cfg.providers[2], cfg.providers[0]];
+    cfg.activeProviderIndex = 0;
+    page.elements.txtSyncInterval.value = '51';
+    cfg.saveConfig();
+    await drain();
+    assert.strictEqual(current().Providers[0].ProviderId, id);
+    assert.strictEqual(current().Providers[2].ProviderId, 'provider-id-1');
+    assert.strictEqual(current().ExternalXmltvSources[0].ChannelMappings[0].ProviderId, id);
+
+    cfg.loadConfig();
+    await drain();
+    assert.strictEqual(cfg.providers[0].ProviderId, id);
+    assert.strictEqual(cfg.externalXmltvState.sources[0].ChannelMappings[0].ProviderId, id);
+});
+
+test('a failed post-save reload blocks another save rather than reusing stale provider objects', async () => {
+    const { cfg, requests } = await roundTrip(fixture());
+    const originalGet = global.ApiClient.getPluginConfiguration;
+    let reads = 0;
+    const alerts = [];
+    global.Dashboard.alert = (message) => alerts.push(message);
+    global.ApiClient.getPluginConfiguration = () => ++reads === 2
+        ? Promise.reject(new Error('offline'))
+        : originalGet();
+
+    cfg.saveConfig();
+    await drain();
+    assert.strictEqual(requests.length, 2);
+    assert.strictEqual(cfg.providerSaveNeedsReload, true);
+    cfg.saveConfig();
+    await drain();
+    assert.strictEqual(requests.length, 2);
+    assert(alerts.some((message) => /reload/i.test(message)));
+});
+
+test('a duplicate identity returned after save blocks another save', async () => {
+    const { cfg, requests } = await roundTrip(fixture());
+    const originalGet = global.ApiClient.getPluginConfiguration;
+    let reads = 0;
+    global.ApiClient.getPluginConfiguration = async () => {
+        const config = await originalGet();
+        if (++reads === 2) config.Providers[1].ProviderId = config.Providers[0].ProviderId;
+        return config;
+    };
+
+    cfg.saveConfig();
+    await drain();
+    assert.strictEqual(cfg.providerSaveNeedsReload, true);
+    cfg.saveConfig();
+    await drain();
+    assert.strictEqual(requests.length, 2);
+});
+
+test('a changed existing identity returned after save is not silently adopted', async () => {
+    const { cfg, requests } = await roundTrip(fixture());
+    const originalGet = global.ApiClient.getPluginConfiguration;
+    let reads = 0;
+    global.ApiClient.getPluginConfiguration = async () => {
+        const config = await originalGet();
+        if (++reads === 2) config.Providers[0].ProviderId = 'unexpected-id';
+        return config;
+    };
+
+    cfg.saveConfig();
+    await drain();
+    assert.strictEqual(cfg.providerSaveNeedsReload, true);
+    assert.strictEqual(cfg.providers[0].ProviderId, 'provider-id-1');
+    cfg.saveConfig();
+    await drain();
+    assert.strictEqual(requests.length, 2);
 });
 
 test('every combination of native tuner and published playlists survives a save', async () => {

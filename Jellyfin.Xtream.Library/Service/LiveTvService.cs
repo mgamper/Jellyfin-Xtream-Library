@@ -30,6 +30,7 @@ using System.Xml;
 using System.Xml.Linq;
 using Jellyfin.Xtream.Library.Client;
 using Jellyfin.Xtream.Library.Client.Models;
+using Jellyfin.Xtream.Library.Configuration;
 using Jellyfin.Xtream.Library.Service.Models;
 using MediaBrowser.Controller;
 using Microsoft.Extensions.Logging;
@@ -50,6 +51,10 @@ public class LiveTvService : IDisposable
     private readonly ILogger<LiveTvService> _logger;
     private readonly ILiveChannelCatalogStore _liveChannelCatalogStore;
     private readonly ExternalXmltvAggregator _externalXmltvAggregator;
+    private readonly ExternalChannelLogoCache _externalChannelLogoCache;
+    private readonly bool _ownsExternalChannelLogoCache;
+    private readonly bool _ownsExternalXmltvAggregator;
+    private readonly ExternalXmltvCacheStore? _ownedExternalXmltvCacheStore;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _catalogRefreshLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, LiveChannelCatalogSnapshot> _catalogCache = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _m3uLock = new(1, 1);
@@ -64,6 +69,7 @@ public class LiveTvService : IDisposable
     private DateTime _m3uCacheTime = DateTime.MinValue;
     private DateTime _catchupCacheTime = DateTime.MinValue;
     private DateTime _epgCacheTime = DateTime.MinValue;
+    private DateTimeOffset _nextExternalLogoRefreshUtc = DateTimeOffset.MaxValue;
     private int _refreshInFlight;
     private bool _disposed;
     private CatchupHistoryStore? _catchupHistory;
@@ -80,6 +86,7 @@ public class LiveTvService : IDisposable
     /// <param name="logger">The logger instance.</param>
     /// <param name="liveChannelCatalogStore">The persistent provider-wide Live TV catalog store.</param>
     /// <param name="externalXmltvAggregator">The external XMLTV aggregator service.</param>
+    /// <param name="externalChannelLogoCache">The external channel logo cache.</param>
     public LiveTvService(
         IXtreamClient client,
         IDispatcharrClient dispatcharrClient,
@@ -87,19 +94,39 @@ public class LiveTvService : IDisposable
         IServerApplicationHost appHost,
         ILogger<LiveTvService> logger,
         ILiveChannelCatalogStore? liveChannelCatalogStore = null,
-        ExternalXmltvAggregator? externalXmltvAggregator = null)
+        ExternalXmltvAggregator? externalXmltvAggregator = null,
+        ExternalChannelLogoCache? externalChannelLogoCache = null)
     {
         _client = client;
         _dispatcharrClient = dispatcharrClient;
         _appPaths = appPaths;
         _appHost = appHost;
         _logger = logger;
+        _ownsExternalChannelLogoCache = externalChannelLogoCache == null;
+        _externalChannelLogoCache = externalChannelLogoCache
+            ?? new ExternalChannelLogoCache(
+                Path.Combine(appPaths.DataPath, "xtream-library", "external-channel-logos"),
+                NullLogger<ExternalChannelLogoCache>.Instance);
         _liveChannelCatalogStore = liveChannelCatalogStore
             ?? new LiveChannelCatalogStore(appPaths, NullLogger<LiveChannelCatalogStore>.Instance);
-        _externalXmltvAggregator = externalXmltvAggregator ?? new ExternalXmltvAggregator(
-            new ExternalXmltvFetcher(NullLogger<ExternalXmltvFetcher>.Instance),
-            new ExternalXmltvParser(NullLogger<ExternalXmltvParser>.Instance),
-            NullLogger<ExternalXmltvAggregator>.Instance);
+        if (externalXmltvAggregator == null)
+        {
+            var ownedCacheStore = new ExternalXmltvCacheStore(
+                Path.Combine(appPaths.DataPath, "xtream-library", "external-xmltv-cache"),
+                NullLogger<ExternalXmltvCacheStore>.Instance);
+            var ownedAggregator = new ExternalXmltvAggregator(
+                new ExternalXmltvFetcher(NullLogger<ExternalXmltvFetcher>.Instance),
+                new ExternalXmltvParser(NullLogger<ExternalXmltvParser>.Instance),
+                ownedCacheStore,
+                NullLogger<ExternalXmltvAggregator>.Instance);
+            _ownedExternalXmltvCacheStore = ownedCacheStore;
+            _ownsExternalXmltvAggregator = true;
+            _externalXmltvAggregator = ownedAggregator;
+        }
+        else
+        {
+            _externalXmltvAggregator = externalXmltvAggregator;
+        }
     }
 
     /// <summary>
@@ -119,6 +146,8 @@ public class LiveTvService : IDisposable
     }
 
     internal Func<DateTimeOffset> EpgUtcNow { get; set; } = () => DateTimeOffset.UtcNow;
+
+    internal Func<DateTime> EpgCacheUtcNow { get; set; } = () => DateTime.UtcNow;
 
     /// <summary>
     /// Gets the recorded guide of catch-up channels (GitHub #108). Created on first use, next to
@@ -267,13 +296,34 @@ public class LiveTvService : IDisposable
                 _cachedEpgScopeSignature = scopeSignature;
             }
 
-            if (_cachedEpgXml != null && DateTime.UtcNow - _epgCacheTime < TimeSpan.FromMinutes(config.EpgCacheMinutes))
+            var epgCacheDuration = TimeSpan.FromMinutes(config.EpgCacheMinutes);
+            if (config.EnableEpg && config.EnableExternalXmltvSources)
+            {
+                foreach (var source in config.ExternalXmltvSources)
+                {
+                    if (!source.Enabled)
+                    {
+                        continue;
+                    }
+
+                    var sourceDuration = source.GetRefreshInterval(_logger);
+                    if (sourceDuration < epgCacheDuration)
+                    {
+                        epgCacheDuration = sourceDuration;
+                    }
+                }
+            }
+
+            if (_cachedEpgXml != null
+                && EpgCacheUtcNow() - _epgCacheTime < epgCacheDuration
+                && EpgCacheUtcNow() < _nextExternalLogoRefreshUtc.UtcDateTime)
             {
                 _logger.LogDebug("Returning cached XMLTV EPG");
                 return _cachedEpgXml;
             }
 
             _logger.LogInformation("Generating XMLTV EPG");
+            _cachedEpgXml = null;
             var channels = await GetFilteredChannelsAsync(cancellationToken).ConfigureAwait(false);
             var now = EpgUtcNow();
             var window = (Start: now.AddHours(-1).ToUnixTimeSeconds(), End: now.AddDays(config.EpgDaysToFetch).ToUnixTimeSeconds());
@@ -281,7 +331,7 @@ public class LiveTvService : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
 
             _cachedEpgXml = epgXml;
-            _epgCacheTime = DateTime.UtcNow;
+            _epgCacheTime = EpgCacheUtcNow();
 
             return epgXml;
         }
@@ -1441,40 +1491,12 @@ public class LiveTvService : IDisposable
 
     private async Task<string> GenerateXmltvAsync(List<LiveStreamInfo> channels, PluginConfiguration config, string baseUrl, (long Start, long End) window, CancellationToken cancellationToken)
     {
+        _nextExternalLogoRefreshUtc = DateTimeOffset.MaxValue;
         var sb = new StringBuilder();
         sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
         sb.AppendLine("<tv generator-info-name=\"Jellyfin Xtream Library\">");
-
-        // Channel definitions
-        int epgStride = ChannelNumbering.ComputeStride(channels);
-        bool epgNumberByCategory = config.LiveTvNumberByCategory;
-
-        foreach (var channel in channels.OrderBy(c => ChannelNumbering.Resolve(c, epgStride, epgNumberByCategory)))
-        {
-            var cleanName = ChannelNameCleaner.CleanChannelName(
-                channel.Name,
-                config.ChannelRemoveTerms,
-                config.EnableChannelNameCleaning);
-
-            var channelId = XtreamTunerHost.BuildChannelId(channel.ProviderIndex, channel.StreamId);
-
-            sb.Append(CultureInfo.InvariantCulture, $"  <channel id=\"{EscapeXml(channelId)}\">\n");
-            sb.Append(CultureInfo.InvariantCulture, $"    <display-name>{EscapeXml(cleanName)}</display-name>\n");
-
-            // The channel number as a second display-name, the usual XMLTV way to carry it; Jellyfin
-            // reads a numeric display-name as the channel number. It matches tvg-chno in LiveTv.m3u,
-            // whose tvg-id is the provider's own id rather than this file's channel id, so the M3U
-            // tuner can line its channels up with this guide by number instead of by name alone,
-            // which picks the wrong guide when two channels clean to the same name (GitHub #147).
-            sb.Append(CultureInfo.InvariantCulture, $"    <display-name>{ChannelNumbering.Resolve(channel, epgStride, epgNumberByCategory)}</display-name>\n");
-            var iconUrl = ChannelLogoResolver.ResolveDisplayUrl(channel.StreamIcon, channel.StreamId, baseUrl);
-            if (!string.IsNullOrEmpty(iconUrl))
-            {
-                sb.Append(CultureInfo.InvariantCulture, $"    <icon src=\"{EscapeXml(iconUrl)}\" />\n");
-            }
-
-            sb.AppendLine("  </channel>");
-        }
+        var channelContentInsertIndex = sb.Length;
+        var externalChannelIcons = new Dictionary<string, string>(StringComparer.Ordinal);
 
         // Fetch EPG data if enabled
         if (config.EnableEpg)
@@ -1493,6 +1515,7 @@ public class LiveTvService : IDisposable
             }
 
             var history = new CatchupHistoryCollector(channels, config);
+            var channelsWithProgrammes = new HashSet<string>(StringComparer.Ordinal);
 
             // Prefer upstream XMLTV (preserves category, rating, credits, icon, etc.).
             // Fall back to JSON-based fetch only if the upstream file is unavailable.
@@ -1521,7 +1544,7 @@ public class LiveTvService : IDisposable
                 foreach (var (providerIndex, upstreamXml) in fragments)
                 {
                     providersWithXml.Add(providerIndex);
-                    var (written, recorded) = AppendUpstreamProgrammes(sb, upstreamXml, idMap, history, providerIndex, config, window, cancellationToken);
+                    var (written, recorded) = AppendUpstreamProgrammes(sb, upstreamXml, idMap, history, providerIndex, config, window, channelsWithProgrammes, cancellationToken);
                     passthroughCount += written;
 
                     // Nothing for the visible guide: fall back, or every channel of this provider
@@ -1586,17 +1609,76 @@ public class LiveTvService : IDisposable
                     }
 
                     sb.AppendLine("  </programme>");
+                    channelsWithProgrammes.Add(channelId);
                 }
             }
 
             await RecordCatchupHistoryAsync(history, cancellationToken).ConfigureAwait(false);
 
-            if (config.EnableExternalXmltvSources && config.ExternalXmltvSources.Count > 0)
+            if (config.EnableExternalXmltvSources && config.ExternalXmltvSources.Count > 0 && channels.Count > 0)
             {
-                await AppendExternalXmltvProgrammesAsync(sb, channels, config, window, cancellationToken).ConfigureAwait(false);
+                var externalSources = await GetExternalXmltvSourcesAsync(channels, config, cancellationToken).ConfigureAwait(false);
+                if (externalSources.Count > 0)
+                {
+                    try
+                    {
+                        var mappingLookup = BuildExternalMappingChannelLookup(channels, config.Providers);
+                        var iconCandidates = Plugin.WithExternalXmltvConfigurationLock(
+                            () => GetExternalChannelIconFallbacks(mappingLookup, externalSources, cancellationToken));
+                        ReconcileExternalChannelLogos(cancellationToken);
+                        externalChannelIcons = await RefreshExternalChannelIconsAsync(iconCandidates, baseUrl, cancellationToken).ConfigureAwait(false);
+                        AppendExternalXmltvProgrammes(
+                            sb,
+                            channels,
+                            config,
+                            window,
+                            externalSources,
+                            channelsWithProgrammes,
+                            mappingLookup,
+                            cancellationToken);
+                    }
+                    finally
+                    {
+                        _externalXmltvAggregator.CleanupTemporaryDocuments(externalSources);
+                    }
+                }
             }
         }
 
+        ReconcileExternalChannelLogos(cancellationToken);
+
+        // External icons are resolved after guide collection, so insert channel definitions before the
+        // programmes already collected.
+        var channelDefinitions = new StringBuilder();
+        int epgStride = ChannelNumbering.ComputeStride(channels);
+        bool epgNumberByCategory = config.LiveTvNumberByCategory;
+        foreach (var channel in channels.OrderBy(c => ChannelNumbering.Resolve(c, epgStride, epgNumberByCategory)))
+        {
+            var cleanName = ChannelNameCleaner.CleanChannelName(
+                channel.Name,
+                config.ChannelRemoveTerms,
+                config.EnableChannelNameCleaning);
+            var channelId = XtreamTunerHost.BuildChannelId(channel.ProviderIndex, channel.StreamId);
+
+            channelDefinitions.Append(CultureInfo.InvariantCulture, $"  <channel id=\"{EscapeXml(channelId)}\">\n");
+            channelDefinitions.Append(CultureInfo.InvariantCulture, $"    <display-name>{EscapeXml(cleanName)}</display-name>\n");
+            channelDefinitions.Append(CultureInfo.InvariantCulture, $"    <display-name>{ChannelNumbering.Resolve(channel, epgStride, epgNumberByCategory)}</display-name>\n");
+            var streamIcon = channel.StreamIcon;
+            if (string.IsNullOrWhiteSpace(streamIcon) && externalChannelIcons.TryGetValue(channelId, out var externalIcon))
+            {
+                streamIcon = externalIcon;
+            }
+
+            var iconUrl = ChannelLogoResolver.ResolveDisplayUrl(streamIcon, channel.StreamId, baseUrl);
+            if (!string.IsNullOrEmpty(iconUrl))
+            {
+                channelDefinitions.Append(CultureInfo.InvariantCulture, $"    <icon src=\"{EscapeXml(iconUrl)}\" />\n");
+            }
+
+            channelDefinitions.AppendLine("  </channel>");
+        }
+
+        sb.Insert(channelContentInsertIndex, channelDefinitions.ToString());
         sb.AppendLine("</tv>");
         return sb.ToString();
     }
@@ -1605,42 +1687,314 @@ public class LiveTvService : IDisposable
     /// Fetches and aggregates external XMLTV sources into the EPG output.
     /// Only called if external sources are enabled and configured.
     /// </summary>
-    private async Task AppendExternalXmltvProgrammesAsync(
-        StringBuilder sb,
+    private async Task<List<ExternalXmltvSourceDocument>> GetExternalXmltvSourcesAsync(
         List<LiveStreamInfo> channels,
         PluginConfiguration config,
-        (long Start, long End) window,
         CancellationToken cancellationToken)
     {
         try
         {
-            var externalSources = await _externalXmltvAggregator.ProcessExternalSourcesAsync(
+            return await _externalXmltvAggregator.ProcessExternalSourcesAsync(
                 config.ExternalXmltvSources,
                 channels,
                 config.Providers,
                 cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // Source URLs may contain credentials, so do not include exception details here.
+            _logger.LogError("Error processing external XMLTV sources");
+            return new List<ExternalXmltvSourceDocument>();
+        }
+    }
 
-            if (externalSources.Count == 0)
+    private void AppendExternalXmltvProgrammes(
+        StringBuilder sb,
+        List<LiveStreamInfo> channels,
+        PluginConfiguration config,
+        (long Start, long End) window,
+        List<ExternalXmltvSourceDocument> externalSources,
+        HashSet<string> channelsWithProgrammes,
+        Dictionary<(string ProviderId, int StreamId), LiveStreamInfo> mappingLookup,
+        CancellationToken cancellationToken)
+    {
+        int outputCharacters = 0;
+        foreach (var document in externalSources)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var source = document.Source;
+            var mappings = new List<ExternalChannelMapping>();
+            foreach (var mapping in source.ChannelMappings)
             {
-                _logger.LogDebug("No external XMLTV sources were processed");
+                if (mappingLookup.TryGetValue((mapping.ProviderId, mapping.StreamId), out var channel)
+                    && !channelsWithProgrammes.Contains(XtreamTunerHost.BuildChannelId(channel.ProviderIndex, channel.StreamId)))
+                {
+                    mappings.Add(mapping);
+                }
+            }
+
+            if (mappings.Count == 0)
+            {
+                continue;
+            }
+
+            var filteredSource = new ExternalXmltvSource
+            {
+                SourceId = source.SourceId,
+                ChannelMappings = mappings,
+            };
+            var sourceProgrammes = new StringBuilder();
+            var appendedCharacters = _externalXmltvAggregator.AppendExternalProgrammesFromFile(
+                sourceProgrammes,
+                document.CacheEntry,
+                filteredSource,
+                channels,
+                config.Providers,
+                window,
+                ExternalXmltvAggregator.MaxAggregatedProgrammeCharacters - outputCharacters,
+                cancellationToken);
+
+            var suppliedChannels = GetProgrammeChannelIds(sourceProgrammes.ToString());
+            if (suppliedChannels.Count == 0)
+            {
+                continue;
+            }
+
+            sb.Append(sourceProgrammes);
+            outputCharacters += appendedCharacters;
+            channelsWithProgrammes.UnionWith(suppliedChannels);
+        }
+    }
+
+    private static HashSet<string> GetProgrammeChannelIds(string xmlFragment)
+    {
+        var channelIds = new HashSet<string>(StringComparer.Ordinal);
+        if (xmlFragment.Length == 0)
+        {
+            return channelIds;
+        }
+
+        var settings = new XmlReaderSettings
+        {
+            ConformanceLevel = ConformanceLevel.Fragment,
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            IgnoreWhitespace = true,
+        };
+        using var stringReader = new StringReader(xmlFragment);
+        using var reader = XmlReader.Create(stringReader, settings);
+        while (reader.Read())
+        {
+            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "programme")
+            {
+                var channelId = reader.GetAttribute("channel");
+                if (!string.IsNullOrEmpty(channelId))
+                {
+                    channelIds.Add(channelId);
+                }
+            }
+        }
+
+        return channelIds;
+    }
+
+    private void ReconcileExternalChannelLogos(CancellationToken cancellationToken)
+    {
+        Plugin.WithExternalXmltvConfigurationLock(() =>
+        {
+            var sources = Plugin.Instance.Configuration.ExternalXmltvSources;
+            if (sources == null)
+            {
+                _logger.LogWarning("External logo cleanup deferred: incomplete source configuration");
                 return;
             }
 
-            foreach (var (source, xmlContent) in externalSources)
+            var sourceIds = new HashSet<string>(StringComparer.Ordinal);
+            var owners = new HashSet<ExternalLogoOwner>();
+            foreach (var source in sources)
             {
-                if (source.ChannelMappings.Count == 0)
+                if (source == null || string.IsNullOrWhiteSpace(source.SourceId)
+                    || !sourceIds.Add(source.SourceId) || source.ChannelMappings == null)
                 {
-                    _logger.LogDebug("Skipping external XMLTV source {SourceId}: no channel mappings", source.SourceId);
+                    _logger.LogWarning("External logo cleanup deferred: ambiguous source configuration");
+                    return;
+                }
+
+                foreach (var mapping in source.ChannelMappings)
+                {
+                    if (mapping == null || string.IsNullOrWhiteSpace(mapping.ProviderId)
+                        || string.IsNullOrWhiteSpace(mapping.ExternalChannelId) || mapping.StreamId <= 0)
+                    {
+                        _logger.LogWarning("External logo cleanup deferred: incomplete channel mapping");
+                        return;
+                    }
+
+                    owners.Add(new ExternalLogoOwner(source.SourceId, mapping.ProviderId, mapping.StreamId, mapping.ExternalChannelId));
+                }
+            }
+
+            _externalChannelLogoCache.Reconcile(owners, cancellationToken);
+        });
+    }
+
+    private Dictionary<string, (string Url, TimeSpan Interval, ExternalLogoOwner Owner)> GetExternalChannelIconFallbacks(
+        Dictionary<(string ProviderId, int StreamId), LiveStreamInfo> mappingLookup,
+        List<ExternalXmltvSourceDocument> externalSources,
+        CancellationToken cancellationToken)
+    {
+        var icons = new Dictionary<string, (string Url, TimeSpan Interval, ExternalLogoOwner Owner)>(StringComparer.Ordinal);
+        foreach (var document in externalSources)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var source = document.Source;
+            var externalToTunerId = new Dictionary<string, (string TunerId, ExternalLogoOwner Owner)>(StringComparer.Ordinal);
+            foreach (var mapping in source.ChannelMappings)
+            {
+                if (!mappingLookup.TryGetValue((mapping.ProviderId, mapping.StreamId), out var channel)
+                    || !string.IsNullOrWhiteSpace(channel.StreamIcon))
+                {
                     continue;
                 }
 
-                _externalXmltvAggregator.AppendExternalProgrammes(sb, xmlContent, source, channels, config.Providers, window);
+                var tunerChannelId = XtreamTunerHost.BuildChannelId(channel.ProviderIndex, channel.StreamId);
+                if (!icons.ContainsKey(tunerChannelId))
+                {
+                    externalToTunerId.TryAdd(mapping.ExternalChannelId, (
+                        tunerChannelId,
+                        new ExternalLogoOwner(source.SourceId, mapping.ProviderId, mapping.StreamId, mapping.ExternalChannelId)));
+                }
+            }
+
+            if (externalToTunerId.Count == 0)
+            {
+                continue;
+            }
+
+            var refreshInterval = source.GetRefreshInterval(_logger);
+            foreach (var xmltvChannel in document.Channels)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var externalIcon = xmltvChannel.IconUrl;
+                if (!externalToTunerId.TryGetValue(xmltvChannel.ChannelId, out var target)
+                    || !IsSafeExternalIconUrl(externalIcon))
+                {
+                    continue;
+                }
+
+                icons.TryAdd(target.TunerId, (externalIcon!, refreshInterval, target.Owner));
             }
         }
-        catch (Exception ex)
+
+        return icons;
+    }
+
+    private async Task<Dictionary<string, string>> RefreshExternalChannelIconsAsync(
+        Dictionary<string, (string Url, TimeSpan Interval, ExternalLogoOwner Owner)> candidates,
+        string baseUrl,
+        CancellationToken cancellationToken)
+    {
+        var icons = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var refreshTimes = new ConcurrentBag<DateTimeOffset>();
+        var hostBreaker = new ArtworkHostBreaker();
+        if (string.IsNullOrEmpty(baseUrl))
         {
-            _logger.LogError(ex, "Error aggregating external XMLTV sources into EPG");
+            if (candidates.Count > 0)
+            {
+                _logger.LogWarning("Cannot serve external channel logos because the server base URL is unavailable");
+            }
+
+            return new Dictionary<string, string>(StringComparer.Ordinal);
         }
+
+        await Parallel.ForEachAsync(
+            candidates,
+            new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = 8 },
+            async (candidate, token) =>
+            {
+                var logo = await _externalChannelLogoCache.RefreshAsync(candidate.Value.Url, candidate.Value.Interval, hostBreaker, candidate.Value.Owner, token).ConfigureAwait(false);
+                refreshTimes.Add(_externalChannelLogoCache.NextRefreshUtc(candidate.Value.Url, candidate.Value.Interval));
+                if (logo != null)
+                {
+                    icons[candidate.Key] = $"{baseUrl.TrimEnd('/')}/XtreamLibrary/ExternalChannelLogo/{logo.Id}";
+                }
+            }).ConfigureAwait(false);
+        if (!refreshTimes.IsEmpty)
+        {
+            _nextExternalLogoRefreshUtc = refreshTimes.Min();
+        }
+
+        return new Dictionary<string, string>(icons, StringComparer.Ordinal);
+    }
+
+    /// <summary>Gets a previously downloaded external channel logo by its content identifier.</summary>
+    /// <param name="id">The content identifier.</param>
+    /// <returns>The cached logo, or null if it is unavailable.</returns>
+    public ExternalChannelLogo? GetExternalChannelLogo(string id) => _externalChannelLogoCache.GetById(id);
+
+    private static bool IsSafeExternalIconUrl(string? value)
+    {
+        return Uri.TryCreate(value, UriKind.Absolute, out var uri)
+            && (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                || uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            && !string.IsNullOrWhiteSpace(uri.Host)
+            && string.IsNullOrEmpty(uri.UserInfo);
+    }
+
+    private Dictionary<(string ProviderId, int StreamId), LiveStreamInfo> BuildExternalMappingChannelLookup(
+        List<LiveStreamInfo> channels,
+        List<ProviderConfig> providerConfigs)
+    {
+        var providerGroups = providerConfigs
+            .Select((provider, index) => (provider.ProviderId, Index: index))
+            .Where(item => !string.IsNullOrWhiteSpace(item.ProviderId))
+            .GroupBy(item => item.ProviderId, StringComparer.Ordinal)
+            .ToList();
+        var duplicateProviderIds = providerGroups
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        if (duplicateProviderIds.Count > 0)
+        {
+            _logger.LogWarning(
+                "Excluded {DuplicateProviderCount} duplicate provider identities from external XMLTV mapping lookup",
+                duplicateProviderIds.Count);
+        }
+
+        var providerIndexesById = providerGroups
+            .Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single().Index, StringComparer.Ordinal);
+
+        var lookup = new Dictionary<(string ProviderId, int StreamId), LiveStreamInfo>();
+        int invalidProviderIndexes = 0;
+        foreach (var channel in channels)
+        {
+            if ((uint)channel.ProviderIndex < (uint)providerConfigs.Count)
+            {
+                var providerId = providerConfigs[channel.ProviderIndex].ProviderId;
+                if (providerIndexesById.TryGetValue(providerId, out var providerIndex)
+                    && providerIndex == channel.ProviderIndex)
+                {
+                    lookup.TryAdd((providerId, channel.StreamId), channel);
+                }
+            }
+            else
+            {
+                invalidProviderIndexes++;
+            }
+        }
+
+        if (invalidProviderIndexes > 0)
+        {
+            _logger.LogWarning(
+                "Excluded {InvalidChannelCount} channels with invalid provider indices from external XMLTV mapping lookup",
+                invalidProviderIndexes);
+        }
+
+        return lookup;
     }
 
     /// <summary>
@@ -1691,6 +2045,7 @@ public class LiveTvService : IDisposable
         int providerIndex,
         PluginConfiguration config,
         (long Start, long End) window,
+        HashSet<string> channelsWithProgrammes,
         CancellationToken cancellationToken)
     {
         var written = 0;
@@ -1700,6 +2055,7 @@ public class LiveTvService : IDisposable
         var keptHistory = new ProgrammeOverlapFilter();
         var duplicates = 0;
         var invalidTimes = 0;
+        var writtenChannelIds = new HashSet<string>(StringComparer.Ordinal);
 
         var settings = new XmlReaderSettings
         {
@@ -1810,6 +2166,7 @@ public class LiveTvService : IDisposable
 
                 sb.Append("  ").Append(element.ToString(SaveOptions.DisableFormatting)).Append('\n');
                 written++;
+                writtenChannelIds.Add(ourId);
             }
         }
         catch (XmlException ex)
@@ -1835,6 +2192,7 @@ public class LiveTvService : IDisposable
                 duplicates);
         }
 
+        channelsWithProgrammes.UnionWith(writtenChannelIds);
         return (written, recordedCount);
     }
 
@@ -2107,6 +2465,17 @@ public class LiveTvService : IDisposable
                 _snapshotLock.Dispose();
                 _catchupHistory?.Dispose();
                 _portraitImages?.Dispose();
+                if (_ownsExternalChannelLogoCache)
+                {
+                    _externalChannelLogoCache.Dispose();
+                }
+
+                if (_ownsExternalXmltvAggregator)
+                {
+                    _externalXmltvAggregator.Dispose();
+                }
+
+                _ownedExternalXmltvCacheStore?.Dispose();
             }
 
             _disposed = true;

@@ -22,6 +22,10 @@ namespace Jellyfin.Xtream.Library;
 /// </summary>
 public class ProviderConfig
 {
+    private string _providerId = Guid.NewGuid().ToString("N");
+
+    internal bool ProviderIdGenerated { get; private set; } = true;
+
     /// <summary>
     /// Gets or sets a stable identifier (GUID) generated when the provider is first added.
     /// Used as the persistent identity for external EPG mappings to survive:
@@ -30,7 +34,15 @@ public class ProviderConfig
     /// - configuration edits
     /// This is distinct from BaseUrl (which could theoretically change) and Name (which is user-editable).
     /// </summary>
-    public string ProviderId { get; set; } = Guid.NewGuid().ToString("N");
+    public string ProviderId
+    {
+        get => _providerId;
+        set
+        {
+            _providerId = value;
+            ProviderIdGenerated = false;
+        }
+    }
 
     /// <summary>
     /// Gets or sets the display name for this provider.

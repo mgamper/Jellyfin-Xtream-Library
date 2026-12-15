@@ -1350,6 +1350,71 @@ SOC -"
                         </div>
 
                         <div id="liveTvDependentRest">
+                        <div class="verticalSection" id="externalXmltvSettings">
+                            <h3 class="sectionTitle">External XMLTV sources</h3>
+                            <p class="fieldDescription">Optional guide supplements. Provider EPG and your final Live TV channel selection remain authoritative.
+                                Sources are processed in list order. Changes below are drafts until you press Save at the bottom of this page.
+                                This editor does not download guides or contact providers.</p>
+                            <label class="emby-checkbox-label">
+                                <input is="emby-checkbox" type="checkbox" id="chkEnableExternalXmltvSources" />
+                                <span>Enable external XMLTV sources</span>
+                            </label>
+                            <div class="inputContainer">
+                                <label class="inputLabel" for="selExternalXmltvSource">Source (in processing order)</label>
+                                <select is="emby-select" id="selExternalXmltvSource"></select>
+                            </div>
+                            <button is="emby-button" type="button" id="btnExternalXmltvAdd" class="raised">Add source</button>
+                            <button is="emby-button" type="button" id="btnExternalXmltvDelete" class="raised">Delete source</button>
+                            <button is="emby-button" type="button" id="btnExternalXmltvUp" class="raised">Move up</button>
+                            <button is="emby-button" type="button" id="btnExternalXmltvDown" class="raised">Move down</button>
+                            <div id="externalXmltvEditor" hidden>
+                                <div class="inputContainer">
+                                    <label class="inputLabel" for="txtExternalXmltvName">Display name (do not include credentials)</label>
+                                    <input is="emby-input" type="text" id="txtExternalXmltvName" autocomplete="off" />
+                                </div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel" for="txtExternalXmltvUrl">XMLTV URL (HTTP or HTTPS)</label>
+                                    <input is="emby-input" type="password" id="txtExternalXmltvUrl" autocomplete="new-password" spellcheck="false" />
+                                    <div class="fieldDescription">Treat the entire URL as a password. It is stored in plugin configuration and is only displayed masked here.
+                                        Changing the URL keeps the stable source ID and existing mappings; review them if you change feeds.</div>
+                                </div>
+                                <label class="emby-checkbox-label"><input is="emby-checkbox" type="checkbox" id="chkExternalXmltvEnabled" /><span>Use this source</span></label>
+                                <label class="emby-checkbox-label"><input is="emby-checkbox" type="checkbox" id="chkExternalXmltvAutoMatch" /><span>Allow server-side automatic matching</span></label>
+                                <div class="inputContainer">
+                                    <label class="inputLabel" for="txtExternalXmltvHours">Refresh interval (1-8760 hours; default 24)</label>
+                                    <input is="emby-input" type="number" id="txtExternalXmltvHours" min="1" max="8760" step="1" />
+                                </div>
+                                <p id="externalXmltvStatus" class="fieldDescription"></p>
+                                <h4>Mapping review</h4>
+                                <p class="fieldDescription">Shows only mappings, ambiguous candidates and unmapped IDs already present in saved configuration.
+                                    Reload the page after server-side guide processing to see newer results (save drafts first).
+                                    No channel list or matcher is run here. Enter exact IDs you know; a manual mapping cannot enable an excluded channel.
+                                    Removing a mapping does not block future automatic matching.</p>
+                                <div class="inputContainer">
+                                    <label class="inputLabel" for="txtExternalXmltvSearch">Search external ID, provider ID, stream ID or status</label>
+                                    <input is="emby-input" type="search" id="txtExternalXmltvSearch" />
+                                </div>
+                                <div id="externalXmltvMappings"></div>
+                                <button is="emby-button" type="button" id="btnExternalXmltvPrevious" class="raised">Previous</button>
+                                <span id="externalXmltvPage" role="status"></span>
+                                <button is="emby-button" type="button" id="btnExternalXmltvNext" class="raised">Next</button>
+                                <h4>Create or replace a manual mapping</h4>
+                                <div class="inputContainer">
+                                    <label class="inputLabel" for="txtExternalXmltvChannel">Exact external XMLTV channel ID</label>
+                                    <input is="emby-input" type="text" id="txtExternalXmltvChannel" />
+                                </div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel" for="selExternalXmltvProvider">Provider (stable ID)</label>
+                                    <select is="emby-select" id="selExternalXmltvProvider"></select>
+                                </div>
+                                <div class="inputContainer">
+                                    <label class="inputLabel" for="txtExternalXmltvStream">Exact provider-local stream ID</label>
+                                    <input is="emby-input" type="number" id="txtExternalXmltvStream" min="1" max="2147483647" step="1" />
+                                </div>
+                                <button is="emby-button" type="button" id="btnExternalXmltvMap" class="raised">Set manual mapping</button>
+                            </div>
+                            <p id="externalXmltvMessage" role="status" aria-live="polite"></p>
+                        </div>
                         <div class="verticalSection">
                             <h3 class="sectionTitle">Live TV Channels</h3>
 

@@ -13,6 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using System.IO;
 using Jellyfin.Xtream.Library.Client;
 using Jellyfin.Xtream.Library.Service;
 using Jellyfin.Xtream.Library.Tasks;
@@ -23,6 +24,7 @@ using MediaBrowser.Controller.Plugins;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Xtream.Library;
 
@@ -48,7 +50,11 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             serviceProvider => serviceProvider.GetRequiredService<LiveChannelCatalogStore>());
         serviceCollection.AddSingleton<StrmSyncService>();
         serviceCollection.AddSingleton<ExternalXmltvParser>();
+        serviceCollection.AddSingleton<ExternalXmltvCacheStore>();
         serviceCollection.AddSingleton<ExternalXmltvAggregator>();
+        serviceCollection.AddSingleton(serviceProvider => new ExternalChannelLogoCache(
+            Path.Combine(serviceProvider.GetRequiredService<IServerApplicationPaths>().DataPath, "xtream-library", "external-channel-logos"),
+            serviceProvider.GetRequiredService<ILogger<ExternalChannelLogoCache>>()));
         serviceCollection.AddSingleton<LiveTvService>();
         serviceCollection.AddSingleton<ITunerHost, XtreamTunerHost>();
         serviceCollection.AddSingleton<CatchupEpgCache>();

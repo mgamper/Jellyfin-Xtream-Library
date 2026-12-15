@@ -63,6 +63,33 @@ internal static class LiveChannelScopeSignature
         parts.Add(config.ChannelOverrides ?? string.Empty);
         parts.Add(config.EnableChannelNameCleaning.ToString(CultureInfo.InvariantCulture));
         parts.Add(config.ChannelRemoveTerms ?? string.Empty);
+        parts.Add(config.EnableExternalXmltvSources.ToString(CultureInfo.InvariantCulture));
+        if (config.EnableExternalXmltvSources)
+        {
+            parts.Add(config.Providers.Count.ToString(CultureInfo.InvariantCulture));
+            foreach (var provider in config.Providers)
+            {
+                parts.Add(provider.ProviderId ?? string.Empty);
+            }
+
+            parts.Add(config.ExternalXmltvSources.Count.ToString(CultureInfo.InvariantCulture));
+            foreach (var source in config.ExternalXmltvSources)
+            {
+                parts.Add(source.SourceId ?? string.Empty);
+                parts.Add(source.SourceUrl ?? string.Empty);
+                parts.Add(source.Enabled.ToString(CultureInfo.InvariantCulture));
+                parts.Add(source.RefreshIntervalHours.ToString(CultureInfo.InvariantCulture));
+                parts.Add(source.EnableAutoMatch.ToString(CultureInfo.InvariantCulture));
+                parts.Add(source.ChannelMappings.Count.ToString(CultureInfo.InvariantCulture));
+                foreach (var mapping in source.ChannelMappings)
+                {
+                    parts.Add(mapping.ExternalChannelId ?? string.Empty);
+                    parts.Add(mapping.ProviderId ?? string.Empty);
+                    parts.Add(mapping.StreamId.ToString(CultureInfo.InvariantCulture));
+                }
+            }
+        }
+
         return Hash(parts);
     }
 

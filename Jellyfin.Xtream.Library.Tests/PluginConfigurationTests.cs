@@ -18,6 +18,7 @@ using System.Xml.Serialization;
 using FluentAssertions;
 using Jellyfin.Xtream.Library.Configuration;
 using Jellyfin.Xtream.Library.Service;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 using InternalLiveChannelLanguage = Jellyfin.Xtream.Library.Service.Models.LiveChannelClassification.LiveChannelLanguage;
 using InternalUnknownBehavior = Jellyfin.Xtream.Library.Service.Models.LiveChannelRulePolicyConfig.UnknownLanguageBehavior;
@@ -26,6 +27,40 @@ namespace Jellyfin.Xtream.Library.Tests;
 
 public class PluginConfigurationTests
 {
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(24, 24)]
+    [InlineData(8760, 8760)]
+    [InlineData(8761, 8760)]
+    [InlineData(int.MaxValue, 8760)]
+    [InlineData(1000000000, 8760)]
+    [InlineData(0, 1)]
+    [InlineData(-1, 1)]
+    public void ExternalXmltvRefreshInterval_IsClampedForRuntimeAndValidation(int configured, int expected)
+    {
+        var source = new ExternalXmltvSource { RefreshIntervalHours = configured };
+        source.GetRefreshInterval(NullLogger.Instance).TotalHours.Should().Be(expected);
+
+        var config = new PluginConfiguration { ExternalXmltvSources = [source] };
+        config.Validate();
+        source.RefreshIntervalHours.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(24)]
+    [InlineData(8760)]
+    public void ExternalXmltvRefreshInterval_RoundTripsValidValues(int hours)
+    {
+        var config = new PluginConfiguration
+        {
+            ExternalXmltvSources = [new ExternalXmltvSource { RefreshIntervalHours = hours }],
+        };
+
+        XmlRoundtrip(config).ExternalXmltvSources.Should().ContainSingle()
+            .Which.RefreshIntervalHours.Should().Be(hours);
+    }
+
     [Fact]
     public void ProviderConfig_OneStreamPerVersionLabel_DefaultsFalse()
     {

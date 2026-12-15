@@ -40,6 +40,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         "Jellyfin.Xtream.xml",
     };
 
+    private static readonly object ExternalXmltvConfigurationLock = new();
     private static volatile Plugin? _instance;
 
     private readonly IApplicationPaths _appPaths;
@@ -58,6 +59,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         _xmlSerializer = xmlSerializer;
         ImportOrphanedLegacyConfigIfNeeded();
         MigrateProvidersIfNeeded();
+        PersistProviderIdsIfNeeded();
         MigrateLiveChannelModeIfNeeded();
         InitializeLiveTvPlaylistSwitchIfNeeded();
     }
@@ -72,6 +74,58 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// Gets the current plugin instance.
     /// </summary>
     public static Plugin Instance => _instance ?? throw new InvalidOperationException("Plugin instance not available");
+
+    /// <inheritdoc />
+    public override void UpdateConfiguration(BasePluginConfiguration configuration)
+    {
+        lock (ExternalXmltvConfigurationLock)
+        {
+            if (configuration is PluginConfiguration config)
+            {
+                var ids = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var provider in config.Providers)
+                {
+                    if (!string.IsNullOrWhiteSpace(provider.ProviderId) && !ids.Add(provider.ProviderId))
+                    {
+                        throw new ArgumentException("Provider IDs must be unique.", nameof(configuration));
+                    }
+                }
+
+                foreach (var provider in config.Providers)
+                {
+                    if (string.IsNullOrWhiteSpace(provider.ProviderId))
+                    {
+                        string id;
+                        do
+                        {
+                            id = Guid.NewGuid().ToString("N");
+                        }
+                        while (!ids.Add(id));
+
+                        provider.ProviderId = id;
+                    }
+                }
+            }
+
+            base.UpdateConfiguration(configuration);
+        }
+    }
+
+    internal static void WithExternalXmltvConfigurationLock(Action action)
+    {
+        lock (ExternalXmltvConfigurationLock)
+        {
+            action();
+        }
+    }
+
+    internal static T WithExternalXmltvConfigurationLock<T>(Func<T> action)
+    {
+        lock (ExternalXmltvConfigurationLock)
+        {
+            return action();
+        }
+    }
 
     /// <summary>
     /// Gets the Xtream connection info for the specified provider index.
@@ -144,6 +198,30 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             RetryDelayMs = config.RetryDelayMs,
         });
         SaveConfiguration();
+    }
+
+    private void PersistProviderIdsIfNeeded()
+    {
+        var config = Configuration;
+        var changed = !config.ProviderIdsInitialized;
+        foreach (var provider in config.Providers)
+        {
+            if (string.IsNullOrWhiteSpace(provider.ProviderId))
+            {
+                provider.ProviderId = Guid.NewGuid().ToString("N");
+                changed = true;
+            }
+            else if (provider.ProviderIdGenerated)
+            {
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            config.ProviderIdsInitialized = true;
+            SaveConfiguration();
+        }
     }
 
     // GitHub #109. Runs last, so it sees EnableLiveTv after the legacy import and the provider
