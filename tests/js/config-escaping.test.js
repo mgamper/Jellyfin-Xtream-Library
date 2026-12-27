@@ -82,3 +82,25 @@ test('displaySyncResult escapes the sync error', () => {
     assert.ok(!html.includes('<img'), html);
     assert.ok(html.includes('&lt;img'), html);
 });
+
+test('catalog cleanup warnings escape their reason and do not recommend raising the threshold', () => {
+    const config = loadConfig();
+    const elements = allElements();
+    const restore = withDocument(elements);
+    try {
+        config.displaySyncResult({
+            Success: true,
+            StartTime: '2026-10-20T10:00:00Z',
+            EndTime: '2026-10-20T10:01:00Z',
+            MovieOrphansSkipped: 1,
+            CatalogCleanupReasons: ['Catalog incomplete: ' + PAYLOAD],
+        });
+    } finally {
+        restore();
+    }
+
+    const html = elements.lastSyncInfo.innerHTML;
+    assert.ok(!html.includes('<img'), html);
+    assert.ok(html.includes('&lt;img'), html);
+    assert.ok(html.includes('raising the orphan safety threshold will not resolve'), html);
+});

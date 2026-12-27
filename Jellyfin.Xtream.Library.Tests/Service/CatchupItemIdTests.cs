@@ -16,19 +16,21 @@ namespace Jellyfin.Xtream.Library.Tests.Service;
 
 public class CatchupItemIdTests
 {
+    private static readonly string ProviderKey = "h2-" + new string('a', 64);
+
     [Fact]
     public void ChannelId_RoundTrips()
     {
-        CatchupItemId.TryParse(CatchupItemId.ForChannel(2, 4711), out var parsed).Should().BeTrue();
+        CatchupItemId.TryParse(CatchupItemId.ForChannel(ProviderKey, 4711), out var parsed).Should().BeTrue();
         parsed.Kind.Should().Be(CatchupItemKind.Channel);
-        parsed.ProviderIndex.Should().Be(2);
+        parsed.ProviderKey.Should().Be(ProviderKey);
         parsed.StreamId.Should().Be(4711);
     }
 
     [Fact]
     public void DayId_RoundTrips()
     {
-        CatchupItemId.TryParse(CatchupItemId.ForDay(0, 12, 3), out var parsed).Should().BeTrue();
+        CatchupItemId.TryParse(CatchupItemId.ForDay(ProviderKey, 12, 3), out var parsed).Should().BeTrue();
         parsed.Kind.Should().Be(CatchupItemKind.Day);
         parsed.StreamId.Should().Be(12);
         parsed.DaysAgo.Should().Be(3);
@@ -39,10 +41,10 @@ public class CatchupItemIdTests
     {
         // The window travels in the id so playback never depends on a later EPG fetch returning
         // the same programmes in the same order.
-        CatchupItemId.TryParse(CatchupItemId.ForProgramme(1, 99, 1_700_000_000, 1_700_003_600), out var parsed)
+        CatchupItemId.TryParse(CatchupItemId.ForProgramme(ProviderKey, 99, 1_700_000_000, 1_700_003_600), out var parsed)
             .Should().BeTrue();
         parsed.Kind.Should().Be(CatchupItemKind.Programme);
-        parsed.ProviderIndex.Should().Be(1);
+        parsed.ProviderKey.Should().Be(ProviderKey);
         parsed.StreamId.Should().Be(99);
         parsed.StartUnix.Should().Be(1_700_000_000);
         parsed.StopUnix.Should().Be(1_700_003_600);
@@ -51,9 +53,9 @@ public class CatchupItemIdTests
     [Fact]
     public void TheThreeKindsAreNotConfusedForEachOther()
     {
-        CatchupItemId.TryParse(CatchupItemId.ForChannel(0, 5), out var channel).Should().BeTrue();
-        CatchupItemId.TryParse(CatchupItemId.ForDay(0, 5, 0), out var day).Should().BeTrue();
-        CatchupItemId.TryParse(CatchupItemId.ForProgramme(0, 5, 10, 20), out var programme).Should().BeTrue();
+        CatchupItemId.TryParse(CatchupItemId.ForChannel(ProviderKey, 5), out var channel).Should().BeTrue();
+        CatchupItemId.TryParse(CatchupItemId.ForDay(ProviderKey, 5, 0), out var day).Should().BeTrue();
+        CatchupItemId.TryParse(CatchupItemId.ForProgramme(ProviderKey, 5, 10, 20), out var programme).Should().BeTrue();
 
         channel.Kind.Should().Be(CatchupItemKind.Channel);
         day.Kind.Should().Be(CatchupItemKind.Day);
@@ -82,11 +84,18 @@ public class CatchupItemIdTests
     }
 
     [Theory]
+    [InlineData("xcu|c|0|5")]
+    [InlineData("xcu|d|0|5|0")]
+    [InlineData("xcu|p|0|5|100|200")]
+    public void LegacyPositionalIdsAreRejected(string id)
+        => CatchupItemId.TryParse(id, out _).Should().BeFalse();
+
+    [Theory]
     [InlineData(100, 100)]
     [InlineData(100, 50)]
     public void AProgrammeThatDoesNotEndAfterItStartsIsRefused(long start, long stop)
     {
         // It would yield no duration, and a zero-length timeshift request is not worth sending.
-        CatchupItemId.TryParse(CatchupItemId.ForProgramme(0, 5, start, stop), out _).Should().BeFalse();
+        CatchupItemId.TryParse(CatchupItemId.ForProgramme(ProviderKey, 5, start, stop), out _).Should().BeFalse();
     }
 }

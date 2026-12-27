@@ -76,8 +76,8 @@ public class ContentSnapshot
     /// <summary>
     /// Gets or sets, per VOD category id, when that category was first unread: its listing failed
     /// or came back empty while this snapshot still held movies under it. Those movies are kept on
-    /// disk and in <see cref="Movies"/> until the category answers again or has been unread longer
-    /// than the provider's full sync interval (GitHub #171). Empty in older snapshots.
+    /// disk and in <see cref="Movies"/> until the category answers again (GitHub #171).
+    /// The timestamp is diagnostic only. Empty in older snapshots.
     /// </summary>
     public Dictionary<int, DateTime> UnreadMovieCategoriesSince { get; set; } = new();
 
@@ -158,6 +158,51 @@ public class MovieSnapshot
     /// </para>
     /// </summary>
     public int? GroupOwnerStreamId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the independently recorded outputs for a Dispatcharr-mode movie.
+    /// Null in snapshots written before output provenance was available.
+    /// </summary>
+    public DispatcharrMovieProvenance? DispatcharrProvenance { get; set; }
+}
+
+/// <summary>
+/// Credential-free evidence captured when a Dispatcharr-mode movie is processed.
+/// </summary>
+public class DispatcharrMovieProvenance
+{
+    /// <summary>Gets or sets the provenance schema version.</summary>
+    public int Version { get; set; } = 1;
+
+    /// <summary>Gets or sets the stable configured provider identity.</summary>
+    public string ProviderId { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the provider movie identity.</summary>
+    public int MovieId { get; set; }
+
+    /// <summary>Gets or sets the Dispatcharr movie UUID, or null for an Xtream fallback.</summary>
+    public string? MovieUuid { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the movie was written using the Xtream fallback route.</summary>
+    public bool IsXtreamFallback { get; set; }
+
+    /// <summary>Gets or sets the expected outputs relative to the Movies root.</summary>
+    public List<DispatcharrMovieOutput> Outputs { get; set; } = new();
+
+    /// <summary>Gets or sets the complete set of stream IDs expected in each destination folder.</summary>
+    public List<int> ExpectedStreamIds { get; set; } = new();
+}
+
+/// <summary>
+/// One verified output of a Dispatcharr-mode movie.
+/// </summary>
+public class DispatcharrMovieOutput
+{
+    /// <summary>Gets or sets the path relative to the Movies root.</summary>
+    public string RelativePath { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the Dispatcharr provider stream ID, or Xtream movie ID for a fallback.</summary>
+    public int StreamId { get; set; }
 }
 
 /// <summary>

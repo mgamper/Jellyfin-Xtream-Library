@@ -37,14 +37,14 @@ public enum CatchupItemKind
 /// A decoded catch-up item id. Which fields carry meaning depends on <see cref="Kind"/>.
 /// </summary>
 /// <param name="Kind">What the id points at.</param>
-/// <param name="ProviderIndex">Index into the configured providers.</param>
+/// <param name="ProviderKey">Credential-qualified provider identity.</param>
 /// <param name="StreamId">Xtream live stream id of the channel.</param>
 /// <param name="DaysAgo">Days before today, for <see cref="CatchupItemKind.Day"/>.</param>
 /// <param name="StartUnix">Programme start, UTC unix seconds.</param>
 /// <param name="StopUnix">Programme stop, UTC unix seconds.</param>
 public readonly record struct CatchupItemRef(
     CatchupItemKind Kind,
-    int ProviderIndex,
+    string ProviderKey,
     int StreamId,
     int DaysAgo,
     long StartUnix,

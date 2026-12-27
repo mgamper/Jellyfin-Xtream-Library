@@ -42,9 +42,11 @@ public class StrmNameCollisionTests : IDisposable
     private readonly Mock<IXtreamClient> _client = new();
     private readonly List<string> _log = [];
     private readonly Mock<IMetadataLookupService> _lookup = new();
+    private readonly string[] _providerIds = [Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N")];
     private bool _metadataLookup;
     private Action<ProviderConfig>? _configure;
     private StrmSyncService? _lastService;
+    private int _catalogPadding;
 
     private sealed class ListLogger(List<string> sink) : Microsoft.Extensions.Logging.ILogger<StrmSyncService>
     {
@@ -173,6 +175,7 @@ public class StrmNameCollisionTests : IDisposable
     [InlineData(true)]
     public async Task WhenThePrimaryLeaves_TheAlternativeBecomesThePrimary(bool incremental)
     {
+        _catalogPadding = 8;
         StreamInfo Stream(int id) => new() { StreamId = id, Name = "Twin Movie (2024)", ContainerExtension = "mp4" };
 
         await RunMovieSyncAsync([Stream(100), Stream(200)], useShippedDefaults: incremental).ConfigureAwait(true);
@@ -195,6 +198,7 @@ public class StrmNameCollisionTests : IDisposable
     [Fact]
     public async Task WhenAnAlternativeLeaves_ItsFileIsCleanedUpAndThePrimaryStays()
     {
+        _catalogPadding = 8;
         StreamInfo Stream(int id) => new() { StreamId = id, Name = "Twin Movie (2024)", ContainerExtension = "mp4" };
 
         await RunMovieSyncAsync([Stream(100), Stream(200)], useShippedDefaults: true).ConfigureAwait(true);
@@ -231,6 +235,7 @@ public class StrmNameCollisionTests : IDisposable
     [Fact]
     public async Task WhenAGroupOwnerLeaves_TheGuestBecomesTheOwnerOnEveryLaterRun()
     {
+        _catalogPadding = 8;
         VodInfoWithTmdbId(100, "42");
         VodInfoWithTmdbId(200, "42");
         await RunMovieSyncAsync(
@@ -711,13 +716,13 @@ public class StrmNameCollisionTests : IDisposable
     // Turning labels on renames every film, and the old files are removed as the new ones are written.
     // Those removed files must not count as orphans: they made the whole library look gone, so the
     // safety threshold held back cleanup for that run and films that really left stayed. They still
-    // count towards the library the threshold measures against: 11 of 100 films leaving is 11%, not
-    // 11 of the 11 files left over (CodeRabbit on #201).
+    // count towards the library the threshold measures against: 10 of 100 films leaving is exactly
+    // 10%, not 10 of the 10 files left over (CodeRabbit on #201).
     [Fact]
     public async Task TurningLabelsOn_RemovedPlainFiles_DoNotCountAsOrphans()
     {
-        var films = Enumerable.Range(0, 89).Select(i => Movie(600 + i, $"Film {i} (2020)")).ToArray();
-        var gone = Enumerable.Range(0, 11).Select(i => Movie(800 + i, $"Gone Film {i} (2020)")).ToArray();
+        var films = Enumerable.Range(0, 90).Select(i => Movie(600 + i, $"Film {i} (2020)")).ToArray();
+        var gone = Enumerable.Range(0, 10).Select(i => Movie(800 + i, $"Gone Film {i} (2020)")).ToArray();
         _configure = p =>
         {
             p.VersionLanguageRules = string.Empty;
@@ -727,11 +732,13 @@ public class StrmNameCollisionTests : IDisposable
         StrmFiles("Movies").Should().HaveCount(100);
 
         _configure = null;
+        var bootstrap = await RunLanguageSyncAsync([(1, "Films", films)], incremental: false, cleanupOrphans: true).ConfigureAwait(true);
+        bootstrap.MoviesDeleted.Should().Be(0);
         var result = await RunLanguageSyncAsync([(1, "Films", films)], incremental: false, cleanupOrphans: true).ConfigureAwait(true);
 
         result.MovieOrphansSkipped.Should().Be(0);
         StrmFiles("Movies").Should().BeEquivalentTo(
-            Enumerable.Range(0, 89).Select(i => Path.Combine($"Film {i} (2020)", $"Film {i} (2020) - EN.strm")));
+            Enumerable.Range(0, 90).Select(i => Path.Combine($"Film {i} (2020)", $"Film {i} (2020) - EN.strm")));
     }
 
     // Rules that label nothing must say why in the log, each once per sync (firestaerter3 on #201).
@@ -1055,6 +1062,7 @@ public class StrmNameCollisionTests : IDisposable
     [Fact]
     public async Task LanguageLabelledGroup_WhenTheOwnerLeaves_TheGuestKeepsItsFileOnEveryLaterRun()
     {
+        _catalogPadding = 8;
         VodInfoWithTmdbId(100, "42");
         VodInfoWithTmdbId(300, "42");
         await RunLanguageSyncAsync(
@@ -1171,6 +1179,10 @@ public class StrmNameCollisionTests : IDisposable
             }
 
             var streams = category.Streams.Select(s => new StreamInfo { StreamId = s.StreamId, Name = s.Name, ContainerExtension = s.ContainerExtension, CategoryId = category.Id }).ToList();
+            if (category.Id == categories[0].Id)
+            {
+                streams.AddRange(CatalogPadding(0));
+            }
             _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), category.Id, It.IsAny<CancellationToken>()))
                 .ReturnsAsync(streams);
         }
@@ -1420,6 +1432,7 @@ public class StrmNameCollisionTests : IDisposable
     [InlineData(true)]
     public async Task AGroupWithDifferentLabels_WhenTheOwnerLeaves_OnlyCleanupHandsOverItsFile(bool cleanup)
     {
+        _catalogPadding = 8;
         VodInfoWithTmdbId(100, "42");
         VodInfoWithTmdbId(101, "42");
         var folder = Path.Combine(_libraryPath, "Movies", "Alpha (2024) [tmdbid-42]");
@@ -1462,6 +1475,7 @@ public class StrmNameCollisionTests : IDisposable
     [InlineData(true)]
     public async Task ANewGuestWhoseOwnerLeavesTheSameSync_TakesItsOwnNameOnce(bool cleanup)
     {
+        _catalogPadding = 9;
         VodInfoWithTmdbId(100, "42");
         VodInfoWithTmdbId(101, "42");
         var folder = Path.Combine(_libraryPath, "Movies", "Alpha (2024) [tmdbid-42]");
@@ -1794,6 +1808,7 @@ public class StrmNameCollisionTests : IDisposable
     [InlineData(1)]
     public async Task WhenOneProvidersStreamLeaves_TheOtherProvidersSameNumberedStreamIsNotTakenForIt(int leaving)
     {
+        _catalogPadding = 9;
         int staying = 1 - leaving;
         StreamInfo SharedMovie() => new() { StreamId = 100, Name = "Shared Movie (2024)", ContainerExtension = "mp4" };
         SetProviderCatalogue(0, SharedMovie());
@@ -2254,6 +2269,7 @@ public class StrmNameCollisionTests : IDisposable
     [Fact]
     public async Task AGroupedGuestSurvivesCleanup_WhenItsOwnerLeavesTheCatalogue()
     {
+        _catalogPadding = 8;
         VodInfoWithTmdbId(100, "42");
         VodInfoWithTmdbId(200, "42");
 
@@ -2538,6 +2554,8 @@ public class StrmNameCollisionTests : IDisposable
         await RunLayoutSyncAsync("Multiple", KidsAndOther).ConfigureAwait(true);
         StrmFiles("Movies").Should().HaveCount(30).And.OnlyContain(f => f.StartsWith("Kids", StringComparison.Ordinal) || f.StartsWith("Other", StringComparison.Ordinal));
 
+        var bootstrap = await RunLayoutSyncAsync("Single", string.Empty).ConfigureAwait(true);
+        bootstrap.MoviesDeleted.Should().Be(0);
         var result = await RunLayoutSyncAsync("Single", string.Empty).ConfigureAwait(true);
 
         StrmFiles("Movies").Should().HaveCount(30).And.NotContain(f => f.StartsWith("Kids", StringComparison.Ordinal) || f.StartsWith("Other", StringComparison.Ordinal));
@@ -2551,15 +2569,38 @@ public class StrmNameCollisionTests : IDisposable
         MovieCatalogue(Enumerable.Range(1, 20), Enumerable.Range(21, 10));
         await RunLayoutSyncAsync("Multiple", KidsAndOther).ConfigureAwait(true);
 
-        // Same switch, but the provider also dropped ten films: 10 of 30 is over the 20% limit.
-        MovieCatalogue(Enumerable.Range(1, 20), Enumerable.Empty<int>());
+        // The category remains readable but replaces ten films: 10 of 30 is over the 20% limit.
+        MovieCatalogue(Enumerable.Range(1, 20), new[] { 31 });
+        var bootstrap = await RunLayoutSyncAsync("Single", string.Empty).ConfigureAwait(true);
+        bootstrap.MoviesDeleted.Should().Be(0);
         var result = await RunLayoutSyncAsync("Single", string.Empty).ConfigureAwait(true);
 
         var files = StrmFiles("Movies");
-        files.Where(f => f.StartsWith("Kids", StringComparison.Ordinal)).Should().BeEmpty("the twenty moved films are copies");
-        files.Where(f => f.StartsWith("Other", StringComparison.Ordinal)).Should().HaveCount(10, "the ten lost films stay behind the threshold");
+        files.Should().NotBeEmpty();
+        result.CatalogCleanupReasons.Should().NotBeEmpty("a layout and catalog change first establishes no destructive cleanup");
+        result.MoviesDeleted.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task LayoutBootstrapDoesNotDiluteTheThresholdWithDuplicateCopies()
+    {
+        MovieCatalogue(Enumerable.Range(1, 20), Enumerable.Range(21, 10));
+        await RunLayoutSyncAsync("Multiple", KidsAndOther).ConfigureAwait(true);
+        for (int i = 1; i <= 10; i++)
+        {
+            WriteMainStrm(
+                Path.Combine(_libraryPath, "Movies", "Other", $"Old {i} (2020)", $"Old {i} (2020).strm"),
+                200000 + i);
+        }
+
+        var bootstrap = await RunLayoutSyncAsync("Single", string.Empty).ConfigureAwait(true);
+        bootstrap.MoviesDeleted.Should().Be(0);
+        var result = await RunLayoutSyncAsync("Single", string.Empty).ConfigureAwait(true);
+
         result.OrphanCleanupBlockedByThreshold.Should().BeTrue();
         result.MovieOrphansSkipped.Should().Be(10);
+        result.OrphansRelocated.Should().Be(30);
+        StrmFiles("Movies").Count(file => file.StartsWith("Other", StringComparison.Ordinal)).Should().Be(10);
     }
 
     [Fact]
@@ -2590,6 +2631,8 @@ public class StrmNameCollisionTests : IDisposable
         await RunLayoutSyncAsync("Multiple", KidsAndOther, syncSeries: true, seriesMode: "Multiple", seriesMappings: "Kids=1").ConfigureAwait(true);
 
         // Movies switch to Single; the series mapping is cleared, so series select nothing.
+        var bootstrap = await RunLayoutSyncAsync("Single", string.Empty, syncSeries: true, seriesMode: "Multiple", seriesMappings: string.Empty).ConfigureAwait(true);
+        bootstrap.MoviesDeleted.Should().Be(0);
         var result = await RunLayoutSyncAsync("Single", string.Empty, syncSeries: true, seriesMode: "Multiple", seriesMappings: string.Empty).ConfigureAwait(true);
 
         StrmFiles("Movies").Should().HaveCount(30).And.NotContain(f => f.StartsWith("Kids", StringComparison.Ordinal) || f.StartsWith("Other", StringComparison.Ordinal));
@@ -2630,6 +2673,8 @@ public class StrmNameCollisionTests : IDisposable
         await RunLayoutSyncAsync("Multiple", "Kids=1", syncMovies: false, syncSeries: true).ConfigureAwait(true);
         StrmFiles("Series").Should().HaveCount(12).And.OnlyContain(f => f.StartsWith("Kids", StringComparison.Ordinal));
 
+        var bootstrap = await RunLayoutSyncAsync("Single", string.Empty, syncMovies: false, syncSeries: true).ConfigureAwait(true);
+        bootstrap.EpisodesDeleted.Should().Be(0);
         var result = await RunLayoutSyncAsync("Single", string.Empty, syncMovies: false, syncSeries: true).ConfigureAwait(true);
 
         StrmFiles("Series").Should().HaveCount(12).And.NotContain(f => f.StartsWith("Kids", StringComparison.Ordinal));
@@ -2642,8 +2687,16 @@ public class StrmNameCollisionTests : IDisposable
         _client.Setup(c => c.GetVodCategoryAsync(It.Is<ConnectionInfo>(i => i.BaseUrl == baseUrl), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<Category> { new() { CategoryId = 1, CategoryName = "Movies" } });
         _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.Is<ConnectionInfo>(i => i.BaseUrl == baseUrl), 1, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new List<StreamInfo>(streams));
+            .ReturnsAsync(streams.Concat(CatalogPadding(providerIndex)).ToList());
     }
+
+    private IEnumerable<StreamInfo> CatalogPadding(int providerIndex) => Enumerable.Range(1, _catalogPadding)
+        .Select(id => new StreamInfo
+        {
+            StreamId = 100000 + id,
+            Name = $"Baseline {providerIndex} {id} (2020)",
+            ContainerExtension = "mp4",
+        });
 
     private void SetAccountCatalogue(string baseUrl, string userName, params StreamInfo[] streams)
     {
@@ -3150,7 +3203,7 @@ public class StrmNameCollisionTests : IDisposable
         _client.Setup(c => c.GetVodCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<Category> { new() { CategoryId = 1, CategoryName = "Movies" } });
         _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new List<StreamInfo>(streams));
+            .ReturnsAsync(streams.Concat(CatalogPadding(0)).ToList());
 
         return await RunSyncAsync(syncMovies: true, syncSeries: false, useShippedDefaults, providerCount: 1, proactiveMediaInfo, groupByTmdbId, cleanupOrphans, lightweightMovieSync).ConfigureAwait(true);
     }
@@ -3213,6 +3266,89 @@ public class StrmNameCollisionTests : IDisposable
         File.Exists(stray).Should().BeTrue("unknown Series ownership must be preserved");
         File.ReadAllText(stray).Should().Be("http://old-server.test/series/u/p/9999.mkv");
         result.EpisodesDeleted.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("http://provider1.test/series/u/p/9999.mkv")]
+    [InlineData("http://unknown.test/series/u/p/9999.mkv")]
+    public async Task MetadataTaggedSeries_DoesNotOverwriteForeignOrUnknownEpisode(string existingUrl)
+    {
+        SetProviderSeries(0, 7, "Show [tmdbid-42]", 1);
+        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false).ConfigureAwait(true);
+        var file = EpisodeFiles("Show [tmdbid-42]").Should().ContainSingle().Subject;
+        await File.WriteAllTextAsync(file, existingUrl).ConfigureAwait(true);
+
+        var result = await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false).ConfigureAwait(true);
+
+        (await File.ReadAllTextAsync(file).ConfigureAwait(true)).Should().Be(existingUrl);
+        result.FailedItems.Should().Contain(item => item.ItemType == "Series");
+    }
+
+    [Fact]
+    public async Task MetadataTaggedSeries_UpdatesVerifiedOwnFolder()
+    {
+        SetProviderSeries(0, 7, "Show [tmdbid-42]", 1);
+        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false).ConfigureAwait(true);
+        SetProviderSeries(0, 7, "Show [tmdbid-42]", 2);
+
+        var result = await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false).ConfigureAwait(true);
+
+        EpisodeFiles("Show [tmdbid-42]").Should().HaveCount(2);
+        result.FailedItems.Should().NotContain(item => item.ItemType == "Series");
+    }
+
+    [Fact]
+    public async Task MetadataTaggedSeries_DuplicateProviderRoutesDoNotOverwrite()
+    {
+        SetProviderSeries(0, 7, "Show [tmdbid-42]", 1);
+        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false).ConfigureAwait(true);
+        var file = EpisodeFiles("Show [tmdbid-42]").Should().ContainSingle().Subject;
+        const string existingUrl = "http://provider0.test/series/u/old/7001.mkv";
+        await File.WriteAllTextAsync(file, existingUrl).ConfigureAwait(true);
+        _configure = provider =>
+        {
+            if (provider.Name == "test1")
+            {
+                provider.BaseUrl = "http://provider0.test";
+            }
+        };
+
+        var result = await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false, providerCount: 2).ConfigureAwait(true);
+
+        (await File.ReadAllTextAsync(file).ConfigureAwait(true)).Should().Be(existingUrl);
+        result.FailedItems.Should().Contain(item => item.ItemType == "Series");
+    }
+
+    [Fact]
+    public async Task RenamedSeries_DoesNotOverwriteForeignDestination()
+    {
+        SetProviderSeries(0, 7, "Old Show", 1);
+        await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false).ConfigureAwait(true);
+        var foreign = Path.Combine(_libraryPath, "Series", "New Show [tmdbid-42]", "Season 1", "New Show [tmdbid-42] - S01E01 - Episode 1.strm");
+        Directory.CreateDirectory(Path.GetDirectoryName(foreign)!);
+        const string foreignUrl = "http://provider1.test/series/u/p/8001.mkv";
+        await File.WriteAllTextAsync(foreign, foreignUrl).ConfigureAwait(true);
+        SetProviderSeries(0, 7, "New Show [tmdbid-42]", 1);
+
+        var result = await RunSyncAsync(syncMovies: false, syncSeries: true, useShippedDefaults: false).ConfigureAwait(true);
+
+        (await File.ReadAllTextAsync(foreign).ConfigureAwait(true)).Should().Be(foreignUrl);
+        result.FailedItems.Should().Contain(item => item.ItemType == "Series");
+    }
+
+    [Fact]
+    public async Task IncrementalMovieSync_DoesNotSilentlySkipMissingMovieFile()
+    {
+        var movie = new StreamInfo { StreamId = 501, Name = "Missing Film (2020)", ContainerExtension = "mp4" };
+        await RunMovieSyncAsync([movie], useShippedDefaults: true).ConfigureAwait(true);
+        var file = Directory.GetFiles(Path.Combine(_libraryPath, "Movies"), "*.strm", SearchOption.AllDirectories)
+            .Should().ContainSingle().Subject;
+        File.Delete(file);
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(file)!, "foreign.strm"), "http://foreign.test/movie/u/p/501.mp4");
+
+        var result = await RunMovieSyncAsync([movie], useShippedDefaults: true).ConfigureAwait(true);
+
+        result.FailedItems.Should().Contain(item => item.ItemType == "Movie" && item.ItemId == 501);
     }
 
     [Fact]
@@ -3399,6 +3535,7 @@ public class StrmNameCollisionTests : IDisposable
         var plugin = new Plugin(appPaths.Object, new RealXmlSerializer());
         plugin.Configuration.Providers = Enumerable.Range(0, providerCount).Select(i => new ProviderConfig
         {
+            ProviderId = _providerIds[i],
             Name = $"test{i}",
             BaseUrl = $"http://provider{i}.test",
             Username = "u",

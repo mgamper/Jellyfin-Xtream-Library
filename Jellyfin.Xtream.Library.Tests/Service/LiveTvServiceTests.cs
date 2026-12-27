@@ -437,6 +437,114 @@ public class LiveTvServiceTests
         XtreamTunerHost.BuildChannelId(providerIndex: 1, streamId: 100).Should().Be("xtream_1_100");
     }
 
+    [Fact]
+    public void GenerateM3U_UsesCanonicalIdsForOverlappingAndMissingUpstreamIds()
+    {
+        var channels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 0, StreamId = 100, Num = 1, Name = "A", EpgChannelId = "shared", TvArchive = true, TvArchiveDuration = 3 },
+            new() { ProviderIndex = 1, StreamId = 100, Num = 2, Name = "B", EpgChannelId = "shared", TvArchive = true, TvArchiveDuration = 3 },
+            new() { ProviderIndex = 0, StreamId = 101, Num = 3, Name = "C", TvArchive = true, TvArchiveDuration = 3 },
+            new() { ProviderIndex = 1, StreamId = 101, Num = 4, Name = "D" },
+        };
+        var config = MakeM3UConfig();
+        config.Providers.Add(new ProviderConfig
+        {
+            BaseUrl = "http://provider-b.example.com",
+            Username = "user-b",
+            Password = "password-b",
+        });
+
+        var playlist = LiveTvService.GenerateM3U(
+            channels,
+            config,
+            catchupOnly: false,
+            "http://127.0.0.1:8096",
+            new Dictionary<int, string>());
+        TvgIdsByName(playlist).Should().BeEquivalentTo(new Dictionary<string, string>
+        {
+            ["A"] = XtreamTunerHost.BuildChannelId(0, 100),
+            ["B"] = XtreamTunerHost.BuildChannelId(1, 100),
+            ["C"] = XtreamTunerHost.BuildChannelId(0, 101),
+            ["D"] = XtreamTunerHost.BuildChannelId(1, 101),
+        });
+
+        var catchupPlaylist = LiveTvService.GenerateM3U(
+            channels,
+            config,
+            catchupOnly: true,
+            "http://127.0.0.1:8096",
+            new Dictionary<int, string>());
+        TvgIdsByName(catchupPlaylist).Should().BeEquivalentTo(new Dictionary<string, string>
+        {
+            ["A"] = XtreamTunerHost.BuildChannelId(0, 100),
+            ["B"] = XtreamTunerHost.BuildChannelId(1, 100),
+            ["C"] = XtreamTunerHost.BuildChannelId(0, 101),
+        });
+    }
+
+    [Fact]
+    public void GenerateM3U_CanonicalIdsFollowProviderReorderRemovalAndCredentialChanges()
+    {
+        var config = MakeM3UConfig();
+        config.Providers.Add(new ProviderConfig
+        {
+            BaseUrl = "http://provider-b.example.com",
+            Username = "user-b",
+            Password = "password-b",
+        });
+        var channels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 0, StreamId = 100, Num = 1, Name = "A", EpgChannelId = "same" },
+            new() { ProviderIndex = 1, StreamId = 100, Num = 2, Name = "B", EpgChannelId = "same" },
+        };
+        var original = TvgIdsByName(LiveTvService.GenerateM3U(
+            channels, config, false, "http://127.0.0.1:8096", new Dictionary<int, string>()));
+
+        config.Providers[0].Password = "changed-password-a";
+        config.Providers[1].Password = "changed-password-b";
+        var changedCredentials = TvgIdsByName(LiveTvService.GenerateM3U(
+            channels, config, false, "http://127.0.0.1:8096", new Dictionary<int, string>()));
+        changedCredentials.Should().BeEquivalentTo(original);
+
+        (config.Providers[0], config.Providers[1]) = (config.Providers[1], config.Providers[0]);
+        var reorderedChannels = channels.Select(channel => new LiveStreamInfo
+        {
+            ProviderIndex = 1 - channel.ProviderIndex,
+            StreamId = channel.StreamId,
+            Num = channel.Num,
+            Name = channel.Name,
+            EpgChannelId = channel.EpgChannelId,
+        }).ToList();
+        TvgIdsByName(LiveTvService.GenerateM3U(
+            reorderedChannels, config, false, "http://127.0.0.1:8096", new Dictionary<int, string>()))
+            .Should().BeEquivalentTo(new Dictionary<string, string>
+            {
+                ["A"] = XtreamTunerHost.BuildChannelId(1, 100),
+                ["B"] = XtreamTunerHost.BuildChannelId(0, 100),
+            });
+
+        config.Providers.RemoveAt(0);
+        var remainingChannel = new LiveStreamInfo
+        {
+            ProviderIndex = 0,
+            StreamId = 100,
+            Num = 1,
+            Name = "A",
+            EpgChannelId = "same",
+        };
+        TvgIdsByName(LiveTvService.GenerateM3U(
+            [remainingChannel],
+            config,
+            false,
+            "http://127.0.0.1:8096",
+            new Dictionary<int, string>()))
+            .Should().BeEquivalentTo(new Dictionary<string, string>
+            {
+                ["A"] = XtreamTunerHost.BuildChannelId(0, 100),
+            });
+    }
+
     // BUG-011: Live TV channels appeared as one flat list because GenerateM3U never
     // emitted group-title. These pin the category grouping behaviour.
 
@@ -451,6 +559,10 @@ public class LiveTvServiceTests
         });
         return config;
     }
+
+    private static Dictionary<string, string> TvgIdsByName(string playlist) =>
+        System.Text.RegularExpressions.Regex.Matches(playlist, "tvg-id=\"([^\"]+)\" tvg-name=\"([^\"]+)\"")
+            .ToDictionary(match => match.Groups[2].Value, match => match.Groups[1].Value, StringComparer.Ordinal);
 
     // GitHub #112. stream_type reached the models and stopped there, so a radio station was
     // published as a television channel in the M3U and in the native tuner alike.
@@ -870,23 +982,6 @@ public class LiveTvServiceTests
         fromSnapshot.Should().Be(fromLiveFetch);
     }
 
-    [Fact]
-    public void TryBeginChannelRefresh_SecondCallerBlocked_UntilTheFirstEnds()
-    {
-        // Without this guard every request arriving during a slow refresh would kick off
-        // another one, which is the stampede the old lock-the-whole-request design avoided.
-        _service.TryBeginChannelRefresh().Should().BeTrue();
-        _service.TryBeginChannelRefresh().Should().BeFalse();
-
-        _service.EndChannelRefresh();
-
-        _service.TryBeginChannelRefresh().Should().BeTrue();
-    }
-
-    // A successful refresh calls InvalidateCache, so the next tuner poll finds a cold cache
-    // again. Starting a refresh on every cold poll therefore loops forever and re-downloads
-    // the whole catalogue at poll frequency. Only refresh when the snapshot is actually due.
-
     // Fetch-time filters are baked into the snapshot, so turning a filter ON after a snapshot
     // was taken would keep serving the filtered-out channels until the next refresh completes.
     // For adult content that is not an acceptable staleness window, so the filters are
@@ -960,9 +1055,7 @@ public class LiveTvServiceTests
         result.Should().HaveCount(2);
     }
 
-    // The stampede guard only covers the background refresh. The scheduled sync calls
-    // RefreshChannelsAsync directly, and both fetch outside the snapshot lock, so a slow fetch
-    // that finishes last would overwrite a newer snapshot with older data.
+    // A slow fetch that finishes last must not overwrite a newer snapshot with older data.
 
     [Fact]
     public void ShouldWriteSnapshot_NoExistingSnapshot_Writes()
@@ -988,45 +1081,6 @@ public class LiveTvServiceTests
         var started = new DateTime(2026, 7, 26, 12, 0, 0, DateTimeKind.Utc);
 
         LiveTvService.ShouldWriteSnapshot(started, started.AddMinutes(2)).Should().BeFalse();
-    }
-
-    [Fact]
-    public void ShouldRefreshSnapshot_JustRefreshed_DoesNotRefreshAgain()
-    {
-        var now = new DateTime(2026, 7, 26, 12, 0, 0, DateTimeKind.Utc);
-
-        LiveTvService.ShouldRefreshSnapshot(now.AddMinutes(-1), now, cacheMinutes: 15)
-            .Should().BeFalse();
-    }
-
-    [Fact]
-    public void ShouldRefreshSnapshot_OlderThanCacheWindow_Refreshes()
-    {
-        var now = new DateTime(2026, 7, 26, 12, 0, 0, DateTimeKind.Utc);
-
-        LiveTvService.ShouldRefreshSnapshot(now.AddMinutes(-16), now, cacheMinutes: 15)
-            .Should().BeTrue();
-    }
-
-    [Fact]
-    public void ShouldRefreshSnapshot_NoTimestamp_Refreshes()
-    {
-        // A snapshot written before CreatedAt was populated, or a corrupt one, must not pin
-        // the plugin to stale data forever.
-        var now = new DateTime(2026, 7, 26, 12, 0, 0, DateTimeKind.Utc);
-
-        LiveTvService.ShouldRefreshSnapshot(default, now, cacheMinutes: 15).Should().BeTrue();
-    }
-
-    [Fact]
-    public void ShouldRefreshSnapshot_ClockWentBackwards_DoesNotRefreshEveryPoll()
-    {
-        // A snapshot stamped in the future (clock skew, timezone bug) must not read as
-        // infinitely stale, which would reintroduce the refresh-per-poll loop.
-        var now = new DateTime(2026, 7, 26, 12, 0, 0, DateTimeKind.Utc);
-
-        LiveTvService.ShouldRefreshSnapshot(now.AddHours(1), now, cacheMinutes: 15)
-            .Should().BeFalse();
     }
 
     [Fact]
@@ -1072,7 +1126,7 @@ public class LiveTvServiceTests
 
         m3u.Should().Contain("group-title=\"Sports & News\"");
         m3u.Should().Contain("tvg-name=\"News & Weather\"");
-        m3u.Should().Contain("tvg-id=\"news&weather.uk\"", "the EPG decodes its channel id, so the playlist has to carry the same text to match");
+        m3u.Should().Contain("tvg-id=\"xtream_1\"", "the playlist uses the same canonical ID as XMLTV");
         m3u.Should().NotContain("&amp;");
     }
 
@@ -1128,69 +1182,6 @@ public class LiveTvServiceTests
     // Live TV never applied the per-provider client tuning at all, so every Live TV call ran
     // on the client defaults regardless of what the provider was configured with. That is the
     // path the timeout has to cover, because that is where the catalog fetch happens.
-
-    [Fact]
-    public void ResolveClientTimeout_SingleProvider_UsesThatProvidersTimeout()
-    {
-        var config = new PluginConfiguration();
-        config.Providers.Add(new ProviderConfig
-        {
-            BaseUrl = "http://one.example.com",
-            Username = "user",
-            TimeoutSeconds = 600,
-        });
-
-        LiveTvService.ResolveClientTimeout(config).Should().Be(TimeSpan.FromSeconds(600));
-    }
-
-    [Fact]
-    public void ResolveClientTimeout_MultipleProviders_UsesTheLargest()
-    {
-        // One client serves every provider in a single operation, so timing out at the
-        // smallest value would cut off the slowest provider mid-fetch.
-        var config = new PluginConfiguration();
-        config.Providers.Add(new ProviderConfig
-        {
-            BaseUrl = "http://fast.example.com",
-            Username = "user",
-            TimeoutSeconds = 120,
-        });
-        config.Providers.Add(new ProviderConfig
-        {
-            BaseUrl = "http://slow.example.com",
-            Username = "user",
-            TimeoutSeconds = 900,
-        });
-
-        LiveTvService.ResolveClientTimeout(config).Should().Be(TimeSpan.FromSeconds(900));
-    }
-
-    [Fact]
-    public void ResolveClientTimeout_DisabledProviderIgnored()
-    {
-        var config = new PluginConfiguration();
-        config.Providers.Add(new ProviderConfig
-        {
-            BaseUrl = "http://enabled.example.com",
-            Username = "user",
-            TimeoutSeconds = 120,
-        });
-        config.Providers.Add(new ProviderConfig
-        {
-            BaseUrl = "http://disabled.example.com",
-            Username = "user",
-            IsEnabled = false,
-            TimeoutSeconds = 900,
-        });
-
-        LiveTvService.ResolveClientTimeout(config).Should().Be(TimeSpan.FromSeconds(120));
-    }
-
-    [Fact]
-    public void ResolveClientTimeout_NoUsableProviders_FallsBackToDefault()
-    {
-        LiveTvService.ResolveClientTimeout(new PluginConfiguration()).Should().Be(TimeSpan.FromMinutes(5));
-    }
 
     [Fact]
     public async Task GetFilteredChannels_IntersectsProviderLocalRulesAfterManualScope()

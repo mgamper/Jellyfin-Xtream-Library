@@ -120,8 +120,9 @@ public sealed class ExternalXmltvAggregator : IDisposable
                     cachedChannels = null;
                 }
 
-                bool refreshDue = cachedEntry == null
-                    || DateTime.UtcNow - cachedEntry.ValidatedUtc >= source.GetRefreshInterval(_logger);
+                var now = DateTime.UtcNow;
+                bool refreshDue = cachedEntry == null || cachedEntry.ValidatedUtc > now
+                    || now - cachedEntry.ValidatedUtc >= source.GetRefreshInterval(_logger);
                 if (!refreshDue && cachedEntry != null && cachedChannels != null)
                 {
                     _logger.LogDebug("Skipping external XMLTV source {SourceId}: validated disk cache is fresh", source.SourceId);

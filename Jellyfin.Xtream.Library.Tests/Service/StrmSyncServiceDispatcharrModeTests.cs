@@ -44,6 +44,8 @@ public class StrmSyncServiceDispatcharrModeTests
     {
         _mockClient = new Mock<IXtreamClient>();
         _mockDispatcharrClient = new Mock<IDispatcharrClient>();
+        _mockDispatcharrClient.Setup(d => d.ForConnection(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
+            .Returns(_mockDispatcharrClient.Object);
 
         var appPathsMock = new Mock<IServerApplicationPaths>();
         appPathsMock.Setup(p => p.DataPath).Returns("/tmp");

@@ -246,6 +246,11 @@ public class PluginConfiguration : BasePluginConfiguration
     public int EpgCacheMinutes { get; set; } = 30;
 
     /// <summary>
+    /// Gets or sets the provider programme refresh interval in hours.
+    /// </summary>
+    public int ProviderEpgRefreshHours { get; set; } = 24;
+
+    /// <summary>
     /// Gets or sets the number of days of EPG data to fetch.
     /// </summary>
     public int EpgDaysToFetch { get; set; } = 2;
@@ -657,6 +662,7 @@ public class PluginConfiguration : BasePluginConfiguration
         EpgParallelism = Math.Clamp(EpgParallelism, 1, 20);
         M3UCacheMinutes = Math.Max(M3UCacheMinutes, 1);
         EpgCacheMinutes = Math.Max(EpgCacheMinutes, 1);
+        ProviderEpgRefreshHours = Math.Clamp(ProviderEpgRefreshHours, 1, 8760);
         EpgDaysToFetch = Math.Clamp(EpgDaysToFetch, 1, 14);
         ExternalEpgRefreshIntervalHours = Math.Max(ExternalEpgRefreshIntervalHours, 1);
         foreach (var source in ExternalXmltvSources)

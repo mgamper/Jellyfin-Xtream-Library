@@ -90,7 +90,13 @@ public sealed class NativeTunerWarmup : IHostedService, IDisposable
             await Task.Delay(_delay, cancellationToken).ConfigureAwait(false);
 
             var config = Plugin.Instance?.Configuration;
-            if (config is null || !config.EnableLiveTv || !config.EnableNativeTuner)
+            if (config is null)
+            {
+                return;
+            }
+
+            await tunerHost.CleanupCatchupHistoryAsync(cancellationToken).ConfigureAwait(false);
+            if (!config.EnableLiveTv || !config.EnableNativeTuner)
             {
                 return;
             }

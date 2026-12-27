@@ -18,6 +18,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Xml;
 using Jellyfin.Xtream.Library.Client;
 using MediaBrowser.Common.Configuration;
@@ -45,6 +46,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     private readonly IApplicationPaths _appPaths;
     private readonly IXmlSerializer _xmlSerializer;
+    private long _configurationGeneration;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="Plugin"/> class.
@@ -74,6 +76,8 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// Gets the current plugin instance.
     /// </summary>
     public static Plugin Instance => _instance ?? throw new InvalidOperationException("Plugin instance not available");
+
+    internal long ConfigurationGeneration => Interlocked.Read(ref _configurationGeneration);
 
     /// <inheritdoc />
     public override void UpdateConfiguration(BasePluginConfiguration configuration)
@@ -107,6 +111,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
                 }
             }
 
+            Interlocked.Increment(ref _configurationGeneration);
             base.UpdateConfiguration(configuration);
         }
     }
@@ -144,8 +149,22 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
                 $"Provider index {providerIndex} is out of range (0-{providers.Count - 1}).");
         }
 
-        var p = providers[providerIndex];
-        return new ConnectionInfo(p.BaseUrl, p.Username, p.Password);
+        return CreateProviderConnection(providers[providerIndex]);
+    }
+
+    internal static ConnectionInfo CreateProviderConnection(ProviderConfig provider)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        return new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password)
+        {
+            RequestPolicy = new XtreamRequestPolicy(
+                provider.RequestDelayMs,
+                provider.MaxRetries,
+                provider.RetryDelayMs,
+                TimeSpan.FromSeconds(provider.TimeoutSeconds),
+                Service.LiveTvService.BuildLiveChannelCatalogStorageKey(provider),
+                Math.Clamp(provider.SyncParallelism, 1, 20)),
+        };
     }
 
     private void MigrateProvidersIfNeeded()

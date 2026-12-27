@@ -397,6 +397,10 @@ var XtreamLibraryConfig = (function () {
     liveChannelsByCategory: {},
     // Track which Live TV categories are currently expanded in the UI
     expandedLiveCategories: {},
+    liveDiscoveryProviders: [],
+    liveDiscoveryProviderId: '',
+    liveDiscoveryGeneration: 0,
+    liveDiscoveryData: Object.create(null),
 
     // Per-item VOD/Series exclusions (item IDs unchecked under their category) — per active provider
     excludedVodStreamIds: [],
@@ -833,8 +837,9 @@ var XtreamLibraryConfig = (function () {
             document.getElementById('txtEpgCacheMinutes').value = config.EpgCacheMinutes || 30;
             document.getElementById('txtEpgDaysToFetch').value = config.EpgDaysToFetch || 2;
             document.getElementById('txtEpgParallelism').value = config.EpgParallelism || 5;
-            self.selectedLiveCategoryIds = config.SelectedLiveCategoryIds || [];
-            self.excludedLiveStreamIds = config.ExcludedLiveStreamIds || [];
+            self.selectedLiveCategoryIds = (config.SelectedLiveCategoryIds || []).slice();
+            self.excludedLiveStreamIds = (config.ExcludedLiveStreamIds || []).slice();
+            self.setLiveDiscoveryProviders(config.Providers || []);
 
             // Live channel selection mode (IncludeAll | Custom | ExcludeSelected). Backend defaults to
             // IncludeAll on fresh installs; existing configs with state are migrated to Custom on startup.
@@ -880,11 +885,7 @@ var XtreamLibraryConfig = (function () {
 
             Dashboard.hideLoadingMsg();
 
-            // Live categories auto-load (uses provider 0 credentials). Meaningful in both modes that
-            // read the category list - and required in them, because saveConfig reads the selection
-            // back off these checkboxes. See getLiveCategoryIdsForSave.
-            var p0 = self.providers[0];
-            if (p0 && p0.BaseUrl && p0.Username && (liveMode === 'Custom' || liveMode === 'ExcludeSelected')) {
+            if (self.liveDiscoveryProviderId && (liveMode === 'Custom' || liveMode === 'ExcludeSelected')) {
                 self.loadLiveCategories();
             }
         });
@@ -1012,6 +1013,7 @@ var XtreamLibraryConfig = (function () {
                         return;
                     }
                     self.providers = providers;
+                    self.setLiveDiscoveryProviders(providers);
                     self.renderProviderSelector();
                     self.loadExternalXmltv(saved);
                     self.updateEmptyState();
@@ -1713,16 +1715,35 @@ var XtreamLibraryConfig = (function () {
             var parts = [];
             if (orphanSkip.movies > 0) parts.push(orphanSkip.movies.toLocaleString() + ' movies');
             if (orphanSkip.episodes > 0) parts.push(orphanSkip.episodes.toLocaleString() + ' episodes');
-            var ratioText = orphanSkip.ratioPct !== null
-                ? orphanSkip.ratioPct + '% of the library, over the ' + orphanSkip.thresholdPct + '% safety limit'
-                : 'over the ' + orphanSkip.thresholdPct + '% safety limit';
+            if (result.OrphanCleanupBlockedByIncompleteCatalog) {
+                html += '<div class="sync-warning-panel"><div class="sync-warning-title">Skipped cleanup of ' + orphanSkip.total.toLocaleString() + ' orphaned files</div>';
+                html += '<div class="sync-warning-detail">The provider sync was incomplete or reported errors. Check the server log and retry after the provider recovers.</div></div>';
+            } else if (result.OrphanCleanupBlockedByEmptySelection) {
+                html += '<div class="sync-warning-panel"><div class="sync-warning-title">Skipped cleanup of ' + orphanSkip.total.toLocaleString() + ' orphaned files</div>';
+                html += '<div class="sync-warning-detail">A category selection resolves to nothing. Check the folder and category configuration; raising the orphan safety threshold will not fix the selection.</div></div>';
+            } else if (result.CatalogCleanupReasons && result.CatalogCleanupReasons.length) {
+                html += '<div class="sync-warning-panel"><div class="sync-warning-title">Skipped cleanup of ' + orphanSkip.total.toLocaleString() + ' orphaned files</div>';
+                html += '<div class="sync-warning-detail">' + this.escapeHtml(result.CatalogCleanupReasons.join(' ')) + ' Check the server log; raising the orphan safety threshold will not resolve catalog safety.</div></div>';
+            } else if (result.OrphanCleanupBlockedByOwnership) {
+                html += '<div class="sync-warning-panel"><div class="sync-warning-title">Skipped cleanup of ' + orphanSkip.total.toLocaleString() + ' orphaned files</div>';
+                html += '<div class="sync-warning-detail">Some files have unverified provider ownership or paths. Check the server log; raising the safety threshold will not establish ownership.</div></div>';
+            } else {
+                var ratioText = orphanSkip.ratioPct !== null
+                    ? orphanSkip.ratioPct + '% of the library, over the ' + orphanSkip.thresholdPct + '% safety limit'
+                    : 'over the ' + orphanSkip.thresholdPct + '% safety limit';
 
-            html += '<div class="sync-warning-panel">';
-            html += '<div class="sync-warning-title">Skipped cleanup of ' + orphanSkip.total.toLocaleString() + ' orphaned files (' + ratioText + ')</div>';
-            html += '<div class="sync-warning-detail">' + parts.join(' and ') + ' are still on disk but no longer offered by the provider. ';
-            html += 'They stay until the cause is fixed or Orphan Safety Threshold is raised in the provider settings. ';
-            html += 'A high ratio usually means a provider outage or a changed base URL - check before raising the limit.</div>';
-            html += '</div>';
+                html += '<div class="sync-warning-panel">';
+                html += '<div class="sync-warning-title">Skipped cleanup of ' + orphanSkip.total.toLocaleString() + ' orphaned files (' + ratioText + ')</div>';
+                html += '<div class="sync-warning-detail">' + parts.join(' and ') + ' are still on disk but no longer offered by the provider. ';
+                html += 'They stay until the cause is fixed or Orphan Safety Threshold is raised in the provider settings. ';
+                html += 'A high ratio usually means a provider outage or a changed base URL - check before raising the limit.</div>';
+                html += '</div>';
+            }
+        }
+
+        if (!orphanSkip && result.CatalogCleanupReasons && result.CatalogCleanupReasons.length) {
+            html += '<div class="sync-warning-panel"><div class="sync-warning-title">Catalog cleanup safety</div>';
+            html += '<div class="sync-warning-detail">' + this.escapeHtml(result.CatalogCleanupReasons.join(' ')) + '</div></div>';
         }
 
         // Items whose category failed to load or came back empty this run, kept instead of
@@ -1735,7 +1756,7 @@ var XtreamLibraryConfig = (function () {
             if (keptSeries > 0) keptParts.push(keptSeries.toLocaleString() + ' series');
             html += '<div class="sync-warning-panel">';
             html += '<div class="sync-warning-title">Kept ' + keptParts.join(' and ') + ' from categories the provider did not list this time</div>';
-            html += '<div class="sync-warning-detail">Those categories failed to load or came back empty. Their items stay until the categories answer again, or are removed once a category has been empty for longer than the full sync interval. The server log names the categories.</div>';
+            html += '<div class="sync-warning-detail">Those categories failed to load or came back empty. Their items stay until the categories answer again. The server log names the categories.</div>';
             html += '</div>';
         }
 
@@ -1976,6 +1997,7 @@ var XtreamLibraryConfig = (function () {
 
         container.innerHTML = html;
 
+        if (type === 'live') self.lastClickedIndex.live = null;
         // Add shift+click range selection support — scoped to category checkboxes only.
         const checkboxes = container.querySelectorAll('input[data-category-type="' + type + '"]');
         checkboxes.forEach(function (checkbox) {
@@ -1988,7 +2010,11 @@ var XtreamLibraryConfig = (function () {
                     const end = Math.max(lastIndex, currentIndex);
                     const newState = checkbox.checked;
                     for (let i = start; i <= end; i++) {
+                        if (type === 'live' && !self.isVisibleLiveCategory(checkboxes[i])) continue;
                         checkboxes[i].checked = newState;
+                        if (type === 'live') {
+                            self.setLiveCategorySelected(parseInt(checkboxes[i].getAttribute('data-category-id')), newState);
+                        }
                     }
                     // Programmatic check assignment skips the 'change' event, so the counter
                     // needs an explicit nudge to reflect the range selection.
@@ -2014,6 +2040,7 @@ var XtreamLibraryConfig = (function () {
             // category state (see renderLiveChannels for the categorySelected gating).
             checkboxes.forEach(function (cb) {
                 cb.addEventListener('change', function () {
+                    self.setLiveCategorySelected(parseInt(cb.getAttribute('data-category-id')), cb.checked);
                     self.updateLiveCategoryCounter();
                     const catId = parseInt(cb.getAttribute('data-category-id'));
                     if (self.expandedLiveCategories[catId] && self.liveChannelsByCategory[catId]) {
@@ -2096,11 +2123,20 @@ var XtreamLibraryConfig = (function () {
     fetchLiveChannelsForCategory: function (categoryId) {
         const self = this;
         const panel = document.querySelector('.live-channel-list[data-cat-id="' + categoryId + '"]');
-        if (!panel) return;
+        const providerId = self.liveDiscoveryProviderId;
+        const data = self.liveDiscoveryData[providerId];
+        if (!panel || !providerId || !data) return;
 
         panel.innerHTML = '<div class="fieldDescription" style="padding: 4px 0;">Loading channels...</div>';
-
-        fetch(ApiClient.getUrl('XtreamLibrary/Channels/Live?categoryId=' + encodeURIComponent(categoryId)), {
+        const generation = self.liveDiscoveryGeneration;
+        const request = (data.requests[categoryId] || 0) + 1;
+        data.requests[categoryId] = request;
+        const isCurrent = function () {
+            return self.liveDiscoveryGeneration === generation && self.liveDiscoveryProviderId === providerId &&
+                data.requests[categoryId] === request;
+        };
+        return fetch(ApiClient.getUrl('XtreamLibrary/Channels/Live?categoryId=' + encodeURIComponent(categoryId) +
+            '&providerId=' + encodeURIComponent(providerId)), {
             headers: { 'Authorization': 'MediaBrowser Token=' + ApiClient.accessToken() }
         })
             .then(function (r) {
@@ -2108,10 +2144,13 @@ var XtreamLibraryConfig = (function () {
                 return r.json();
             })
             .then(function (channels) {
+                if (!isCurrent()) return;
                 self.liveChannelsByCategory[categoryId] = channels || [];
+                self.updateLiveDiscoveryWarning();
                 self.renderLiveChannels(categoryId);
             })
             .catch(function (error) {
+                if (!isCurrent()) return;
                 console.error('Failed to load channels for category ' + categoryId + ':', error);
                 panel.innerHTML = '<div style="color: #d33; padding: 4px 0;">Failed to load channels. ' +
                     '<button type="button" class="live-channel-retry" data-cat-id="' + categoryId + '" ' +
@@ -2139,12 +2178,7 @@ var XtreamLibraryConfig = (function () {
         const excluded = {};
         self.excludedLiveStreamIds.forEach(function (id) { excluded[id] = true; });
 
-        // If the parent category doesn't sync, the whole category is skipped at sync time —
-        // reflect that in the UI so per-channel checkboxes don't show as ticked when they
-        // won't actually sync. Without this, Deselect-All-Categories clears the exclusion
-        // list and every channel underneath would pop back on as "checked", which is what
-        // Estarna reported on issue #46 against v1.35.1. A channel checkbox means "syncs" in
-        // every mode, so it reads the category through the mode (GitHub #195).
+        // A channel checkbox means "syncs" in every mode, so read its parent through the mode.
         const categoryCb = document.querySelector(
             'input[data-category-type="live"][data-category-id="' + categoryId + '"]');
         const categorySyncs = categoryCb ? self.liveCategorySyncs(categoryCb.checked) : false;
@@ -2191,6 +2225,7 @@ var XtreamLibraryConfig = (function () {
             selectAll.addEventListener('click', function () {
                 if (categoryCb && !self.liveCategorySyncs(categoryCb.checked)) {
                     categoryCb.checked = !categoryCb.checked;
+                    self.setLiveCategorySelected(categoryId, categoryCb.checked);
                     self.updateLiveCategoryCounter();
                 }
                 panel.querySelectorAll('.live-channel-cb').forEach(function (cb) {
@@ -2235,6 +2270,7 @@ var XtreamLibraryConfig = (function () {
         if (synced && categoryCb && !self.liveCategorySyncs(categoryCb.checked)) {
             const syncingElsewhere = self.liveStreamsSyncingOutside(categoryId);
             categoryCb.checked = !categoryCb.checked;
+            self.setLiveCategorySelected(categoryId, categoryCb.checked);
             self.updateLiveCategoryCounter();
             (self.liveChannelsByCategory[categoryId] || []).forEach(function (channel) {
                 if (!syncingElsewhere[channel.StreamId]) {
@@ -2452,17 +2488,20 @@ var XtreamLibraryConfig = (function () {
     },
 
     getLiveCategoryIdsForSave: function () {
-        const self = this;
-        // The category checkboxes only exist once the list has been loaded from the provider.
-        // Reading them before that returns an empty array, which would quietly rewrite a saved
-        // selection to "nothing ticked" - syncing no channels in Custom mode, or every channel
-        // in ExcludeSelected mode. Fall back to what was loaded from the config instead.
-        const rendered = document.querySelectorAll('input[data-category-type="live"]');
-        if (rendered.length === 0) {
-            return self.selectedLiveCategoryIds.slice();
-        }
+        return this.selectedLiveCategoryIds.slice();
+    },
 
-        return self.getSelectedCategoryIds('live');
+    setLiveCategorySelected: function (id, selected) {
+        const index = this.selectedLiveCategoryIds.indexOf(id);
+        if (selected && index === -1) this.selectedLiveCategoryIds.push(id);
+        if (!selected && index !== -1) {
+            this.selectedLiveCategoryIds = this.selectedLiveCategoryIds.filter(function (existing) { return existing !== id; });
+        }
+    },
+
+    isVisibleLiveCategory: function (checkbox) {
+        const row = checkbox.closest ? checkbox.closest('.live-cat-row') : null;
+        return !row || row.style.display !== 'none';
     },
 
     // The same guard for the Movies and Series lists in Single folder mode. They are only drawn
@@ -2490,17 +2529,11 @@ var XtreamLibraryConfig = (function () {
         const self = this;
         const checkboxes = document.querySelectorAll('input[data-category-type="' + type + '"]');
         checkboxes.forEach(function (checkbox) {
+            if (type === 'live' && !self.isVisibleLiveCategory(checkbox)) return;
             checkbox.checked = true;
+            if (type === 'live') self.setLiveCategorySelected(parseInt(checkbox.getAttribute('data-category-id')), true);
         });
         if (type === 'live') {
-            // Master "Select all" implies a clean slate: drop any per-channel exclusions so
-            // the user gets every channel from every category. Existing expanded panels
-            // need redrawing so the channel checkboxes follow the new state.
-            //
-            // That reasoning is inverted in ExcludeSelected mode, where ticking everything means
-            // excluding every category. Per-channel exclusions there are not stale leftovers of a
-            // superseded selection, so wiping them would just destroy the user's list.
-            self.clearLiveChannelExclusionsIfMeaningless();
             self.redrawExpandedLiveChannelPanels();
             self.updateLiveCategoryCounter();
         } else if (type === 'vod' || type === 'series') {
@@ -2514,17 +2547,11 @@ var XtreamLibraryConfig = (function () {
         const self = this;
         const checkboxes = document.querySelectorAll('input[data-category-type="' + type + '"]');
         checkboxes.forEach(function (checkbox) {
+            if (type === 'live' && !self.isVisibleLiveCategory(checkbox)) return;
             checkbox.checked = false;
+            if (type === 'live') self.setLiveCategorySelected(parseInt(checkbox.getAttribute('data-category-id')), false);
         });
         if (type === 'live') {
-            // Same clean-slate logic as Select all — the per-channel exclusion list is
-            // meaningless when no category is selected, and leaving stale state behind was
-            // the root of the "Deselect All seems broken" report.
-            //
-            // Also inverted in ExcludeSelected mode: unticking everything there means excluding no
-            // category, i.e. syncing the lot, and per-channel exclusions are the only filter the
-            // user has left. Clearing them would silently undo that.
-            self.clearLiveChannelExclusionsIfMeaningless();
             self.redrawExpandedLiveChannelPanels();
             self.updateLiveCategoryCounter();
         } else if (type === 'vod' || type === 'series') {
@@ -2554,6 +2581,7 @@ var XtreamLibraryConfig = (function () {
 
     clearChannelExclusions: function () {
         const self = this;
+        if (!confirm('Clear all channel exclusions for every provider?')) return;
         self.excludedLiveStreamIds = [];
         self.redrawExpandedLiveChannelPanels();
         self.updateLiveCategoryCounter();
@@ -2573,19 +2601,6 @@ var XtreamLibraryConfig = (function () {
     getLiveChannelMode: function () {
         const checked = document.querySelector('input[name="LiveChannelMode"]:checked');
         return checked ? checked.value : 'IncludeAll';
-    },
-
-    /**
-     * Drops the per-channel exclusion list, but only where a bulk category toggle has genuinely
-     * made it meaningless - which is Custom mode, where the exclusions only ever qualified a
-     * category selection that has just been replaced wholesale. In ExcludeSelected mode they are
-     * an independent filter and must survive.
-     */
-    clearLiveChannelExclusionsIfMeaningless: function () {
-        const self = this;
-        if (self.getLiveChannelMode() !== 'ExcludeSelected') {
-            self.excludedLiveStreamIds = [];
-        }
     },
 
     updateLiveCategoryCounter: function () {
@@ -2626,8 +2641,8 @@ var XtreamLibraryConfig = (function () {
         const selectAllLabel = document.getElementById('btnLiveSelectAllLabel');
         const deselectAllLabel = document.getElementById('btnLiveDeselectAllLabel');
         if (selectAllLabel && deselectAllLabel) {
-            selectAllLabel.textContent = (mode === 'ExcludeSelected') ? 'Exclude all' : 'Select all';
-            deselectAllLabel.textContent = (mode === 'ExcludeSelected') ? 'Exclude none' : 'Deselect all';
+            selectAllLabel.textContent = (mode === 'ExcludeSelected') ? 'Exclude visible' : 'Select visible';
+            deselectAllLabel.textContent = (mode === 'ExcludeSelected') ? 'Clear visible exclusions' : 'Deselect visible';
         }
 
         XtreamLibraryConfig.updateLiveCategoryCounter();
@@ -2907,12 +2922,125 @@ var XtreamLibraryConfig = (function () {
     },
 
     // Live TV functions
-    loadLiveCategories: function () {
-        const statusSpan = document.getElementById('liveCategoryLoadStatus');
-        statusSpan.innerHTML = '<span style="color: orange;">Loading...</span>';
+    setLiveDiscoveryProviders: function (providers) {
         const self = this;
+        const previous = self.liveDiscoveryProviderId;
+        const counts = Object.create(null);
+        providers.forEach(function (provider) {
+            if (provider.ProviderId) counts[provider.ProviderId] = (counts[provider.ProviderId] || 0) + 1;
+        });
+        self.liveDiscoveryProviders = providers.filter(function (provider) {
+            return typeof provider.ProviderId === 'string' && provider.ProviderId.trim() &&
+                counts[provider.ProviderId] === 1 && provider.IsEnabled !== false &&
+                typeof provider.BaseUrl === 'string' && provider.BaseUrl.length > 0 &&
+                typeof provider.Username === 'string' && provider.Username.length > 0;
+        }).map(function (provider) {
+            return { id: provider.ProviderId, name: provider.Name || 'Provider' };
+        });
+        const stillAvailable = self.liveDiscoveryProviders.some(function (provider) { return provider.id === previous; });
+        self.liveDiscoveryProviderId = stillAvailable ? previous :
+            (previous ? '' : (self.liveDiscoveryProviders[0] || {}).id || '');
+        self.liveDiscoveryGeneration++;
+        self.liveDiscoveryData = Object.create(null);
+        self.liveChannelsByCategory = {};
+        self.expandedLiveCategories = {};
+        const selector = document.getElementById('selLiveDiscoveryProvider');
+        if (selector) {
+            selector.innerHTML = '<option value="">Select a provider</option>' +
+                self.liveDiscoveryProviders.map(function (provider) {
+                    return '<option value="' + self.escapeHtml(provider.id) + '">' + self.escapeHtml(provider.name) + '</option>';
+                }).join('');
+            selector.value = self.liveDiscoveryProviderId;
+        }
+        const list = document.getElementById('liveCategoryList');
+        if (list) list.innerHTML = '';
+        const status = document.getElementById('liveCategoryLoadStatus');
+        if (status) status.textContent = previous && !stillAvailable
+            ? 'The selected provider is no longer available. Select a provider.'
+            : 'Select a provider and load categories.';
+        self.updateLiveDiscoveryWarning();
+    },
 
-        fetch(ApiClient.getUrl('XtreamLibrary/Categories/Live'), {
+    selectLiveDiscoveryProvider: function (providerId) {
+        const self = this;
+        if (!self.liveDiscoveryProviders.some(function (provider) { return provider.id === providerId; })) providerId = '';
+        self.liveDiscoveryProviderId = providerId;
+        self.liveDiscoveryGeneration++;
+        self.expandedLiveCategories = {};
+        self.lastClickedIndex.live = null;
+        const list = document.getElementById('liveCategoryList');
+        if (list) list.innerHTML = '';
+        const status = document.getElementById('liveCategoryLoadStatus');
+        if (!providerId) {
+            self.liveChannelsByCategory = {};
+            if (status) status.textContent = 'Select an eligible provider.';
+            return;
+        }
+        let data = self.liveDiscoveryData[providerId];
+        if (!data) {
+            data = { categories: null, channels: {}, requests: Object.create(null) };
+            self.liveDiscoveryData[providerId] = data;
+        }
+        self.liveChannelsByCategory = data.channels;
+        if (data.categories !== null) {
+            self.liveCategories = data.categories;
+            self.renderCategoryList('live', data.categories, self.selectedLiveCategoryIds);
+            self.filterLiveCategoryList();
+            if (status) status.textContent = 'Loaded ' + data.categories.length + ' categories';
+        } else {
+            return self.loadLiveCategories();
+        }
+    },
+
+    updateLiveDiscoveryWarning: function () {
+        const self = this;
+        const warning = document.getElementById('liveDiscoveryWarning');
+        if (!warning) return;
+        const seenCategories = Object.create(null);
+        const seenStreams = Object.create(null);
+        const collisions = { category: false, stream: false };
+        Object.keys(self.liveDiscoveryData).forEach(function (providerId) {
+            const data = self.liveDiscoveryData[providerId];
+            (data.categories || []).forEach(function (category) {
+                if (seenCategories[category.CategoryId] && seenCategories[category.CategoryId] !== providerId) collisions.category = true;
+                else seenCategories[category.CategoryId] = providerId;
+            });
+            Object.keys(data.channels).forEach(function (categoryId) {
+                data.channels[categoryId].forEach(function (channel) {
+                    if (seenStreams[channel.StreamId] && seenStreams[channel.StreamId] !== providerId) collisions.stream = true;
+                    else seenStreams[channel.StreamId] = providerId;
+                });
+            });
+        });
+        warning.textContent = 'Category selections and stream exclusions use global numeric IDs and affect every provider sharing an ID. ' +
+            'Overlaps may be unknown until lists are loaded.' +
+            (collisions.category ? ' Category ID overlap detected.' : '') +
+            (collisions.stream ? ' Stream ID overlap detected.' : '');
+    },
+
+    loadLiveCategories: function () {
+        const self = this;
+        const providerId = self.liveDiscoveryProviderId;
+        const statusSpan = document.getElementById('liveCategoryLoadStatus');
+        if (!providerId) {
+            statusSpan.textContent = 'Select an eligible provider.';
+            return;
+        }
+        if (!self.liveDiscoveryData[providerId]) {
+            self.liveDiscoveryData[providerId] = { categories: null, channels: {}, requests: Object.create(null) };
+        }
+        const data = self.liveDiscoveryData[providerId];
+        self.liveChannelsByCategory = data.channels;
+        const generation = self.liveDiscoveryGeneration;
+        const request = (data.categoryRequest || 0) + 1;
+        data.categoryRequest = request;
+        const isCurrent = function () {
+            return self.liveDiscoveryProviderId === providerId && self.liveDiscoveryGeneration === generation &&
+                data.categoryRequest === request;
+        };
+        statusSpan.textContent = 'Loading...';
+
+        return fetch(ApiClient.getUrl('XtreamLibrary/Categories/Live?providerId=' + encodeURIComponent(providerId)), {
             method: 'GET',
             headers: {
                 'Authorization': 'MediaBrowser Token=' + ApiClient.accessToken()
@@ -2920,13 +3048,18 @@ var XtreamLibraryConfig = (function () {
         }).then(function (r) {
             return r.ok ? r.json() : Promise.reject(r);
         }).then(function (categories) {
-            self.liveCategories = categories || [];
+            if (!isCurrent()) return;
+            data.categories = categories || [];
+            self.liveCategories = data.categories;
             self.renderCategoryList('live', self.liveCategories, self.selectedLiveCategoryIds);
+            self.filterLiveCategoryList();
             document.getElementById('liveSingleFolderSection').style.display = 'block';
-            statusSpan.innerHTML = '<span style="color: green;">Loaded ' + self.liveCategories.length + ' categories</span>';
+            self.updateLiveDiscoveryWarning();
+            statusSpan.textContent = 'Loaded ' + self.liveCategories.length + ' categories';
         }).catch(function (error) {
+            if (!isCurrent()) return;
             console.error('Failed to load Live TV categories:', error);
-            statusSpan.innerHTML = '<span style="color: red;">Failed to load. Check credentials.</span>';
+            statusSpan.textContent = 'Failed to load categories. Check provider settings or reload this page.';
         });
     },
 
@@ -3616,6 +3749,13 @@ function initXtreamLibraryConfig() {
     }
 
     // Live TV event handlers
+    var selLiveDiscoveryProvider = document.getElementById('selLiveDiscoveryProvider');
+    if (selLiveDiscoveryProvider) {
+        selLiveDiscoveryProvider.addEventListener('change', function () {
+            XtreamLibraryConfig.selectLiveDiscoveryProvider(this.value);
+        });
+    }
+
     var btnLoadLiveCategories = document.getElementById('btnLoadLiveCategories');
     if (btnLoadLiveCategories) {
         btnLoadLiveCategories.addEventListener('click', function (e) {

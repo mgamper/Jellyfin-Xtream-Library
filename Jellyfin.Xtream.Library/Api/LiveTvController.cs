@@ -91,9 +91,9 @@ public class LiveTvController : ControllerBase
             return PlainError(StatusCodes.Status400BadRequest, "Live TV is not enabled in plugin settings.");
         }
 
-        if (!HasProviderCredentials(config))
+        if (!LiveTvService.ResolveLiveTvProviders(config).Any())
         {
-            return PlainError(StatusCodes.Status400BadRequest, "Provider credentials not configured.");
+            return PlainError(StatusCodes.Status400BadRequest, "No enabled provider has configured credentials.");
         }
 
         try
@@ -140,9 +140,9 @@ public class LiveTvController : ControllerBase
             return PlainError(StatusCodes.Status400BadRequest, "EPG is not enabled in plugin settings.");
         }
 
-        if (!HasProviderCredentials(config))
+        if (!LiveTvService.ResolveLiveTvProviders(config).Any())
         {
-            return PlainError(StatusCodes.Status400BadRequest, "Provider credentials not configured.");
+            return PlainError(StatusCodes.Status400BadRequest, "No enabled provider has configured credentials.");
         }
 
         try
@@ -196,9 +196,9 @@ public class LiveTvController : ControllerBase
             return PlainError(StatusCodes.Status400BadRequest, "Catch-up is not enabled in plugin settings.");
         }
 
-        if (!HasProviderCredentials(config))
+        if (!LiveTvService.ResolveLiveTvProviders(config).Any())
         {
-            return PlainError(StatusCodes.Status400BadRequest, "Provider credentials not configured.");
+            return PlainError(StatusCodes.Status400BadRequest, "No enabled provider has configured credentials.");
         }
 
         try
@@ -215,26 +215,34 @@ public class LiveTvController : ControllerBase
     }
 
     /// <summary>
-    /// Gets all Live TV categories from the provider.
+    /// Gets all Live TV categories from the selected provider.
     /// </summary>
+    /// <param name="providerId">Stable identifier of an enabled, configured provider.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>List of Live TV categories.</returns>
     [HttpGet("Categories/Live")]
     [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    public async Task<ActionResult<IEnumerable<CategoryDto>>> GetLiveCategories(CancellationToken cancellationToken)
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<IEnumerable<CategoryDto>>> GetLiveCategories(
+        [FromQuery] string? providerId,
+        CancellationToken cancellationToken)
     {
-        var config = Plugin.Instance.Configuration;
-        if (!HasProviderCredentials(config))
+        var (connectionInfo, generation) = ResolveDiscoveryProvider(providerId);
+        if (connectionInfo == null)
         {
-            return BadRequest("Provider credentials not configured.");
+            return BadRequest("The selected provider is unavailable or ambiguous.");
         }
 
         try
         {
-            var connectionInfo = Plugin.Instance.GetCreds(0);
             var categories = await _client.GetLiveCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Plugin.Instance.ConfigurationGeneration != generation)
+            {
+                return Conflict("Provider configuration changed; reload the provider list.");
+            }
 
             var result = categories.Select(c => new CategoryDto
             {
@@ -244,10 +252,14 @@ public class LiveTvController : ControllerBase
 
             return Ok(result);
         }
+        catch (System.OperationCanceledException)
+        {
+            throw;
+        }
         catch (System.Exception ex)
         {
             _logger.LogError(ex, "Failed to fetch Live TV categories");
-            return BadRequest($"Failed to fetch categories: {ex.Message}");
+            return BadRequest("Failed to fetch Live TV categories.");
         }
     }
 
@@ -255,26 +267,33 @@ public class LiveTvController : ControllerBase
     /// Gets all Live TV channels for a given category.
     /// </summary>
     /// <param name="categoryId">The Live TV category ID.</param>
+    /// <param name="providerId">Stable identifier of an enabled, configured provider.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>List of channels in the category.</returns>
     [HttpGet("Channels/Live")]
     [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<ActionResult<IEnumerable<LiveChannelDto>>> GetLiveChannels(
         [FromQuery] int categoryId,
+        [FromQuery] string? providerId,
         CancellationToken cancellationToken)
     {
-        var config = Plugin.Instance.Configuration;
-        if (!HasProviderCredentials(config))
+        var (connectionInfo, generation) = ResolveDiscoveryProvider(providerId);
+        if (connectionInfo == null)
         {
-            return BadRequest("Provider credentials not configured.");
+            return BadRequest("The selected provider is unavailable or ambiguous.");
         }
 
         try
         {
-            var connectionInfo = Plugin.Instance.GetCreds(0);
             var channels = await _client.GetLiveStreamsByCategoryAsync(connectionInfo, categoryId, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Plugin.Instance.ConfigurationGeneration != generation)
+            {
+                return Conflict("Provider configuration changed; reload the provider list.");
+            }
 
             var result = channels.Select(c => new LiveChannelDto
             {
@@ -287,15 +306,19 @@ public class LiveTvController : ControllerBase
 
             return Ok(result);
         }
+        catch (System.OperationCanceledException)
+        {
+            throw;
+        }
         catch (System.Exception ex)
         {
             _logger.LogError(ex, "Failed to fetch Live TV channels for category {CategoryId}", categoryId);
-            return BadRequest($"Failed to fetch channels: {ex.Message}");
+            return BadRequest("Failed to fetch Live TV channels.");
         }
     }
 
     /// <summary>
-    /// Invalidates the Live TV cache (M3U and EPG).
+    /// Invalidates the Live TV cache and requests a provider EPG refresh on the next guide build.
     /// </summary>
     /// <returns>Success status.</returns>
     [HttpPost("LiveTv/RefreshCache")]
@@ -303,9 +326,9 @@ public class LiveTvController : ControllerBase
     [ProducesResponseType(StatusCodes.Status200OK)]
     public ActionResult RefreshCache()
     {
-        _liveTvService.InvalidateCache();
+        _liveTvService.InvalidateCache(refreshProviderEpg: true);
         _logger.LogInformation("Live TV cache refreshed via API");
-        return Ok(new { Success = true, Message = "Live TV cache invalidated." });
+        return Ok(new { Success = true, Message = "Live TV cache invalidated; provider EPG will refresh on the next guide request." });
     }
 
     /// <summary>
@@ -454,12 +477,26 @@ public class LiveTvController : ControllerBase
         return allowed;
     }
 
-    private static bool HasProviderCredentials(PluginConfiguration config)
+    private static (Client.ConnectionInfo? Connection, long Generation) ResolveDiscoveryProvider(string? providerId)
     {
-        var provider = config.Providers.FirstOrDefault();
-        return provider is not null
-            && !string.IsNullOrEmpty(provider.BaseUrl)
-            && !string.IsNullOrEmpty(provider.Username);
+        return Plugin.WithExternalXmltvConfigurationLock<(Client.ConnectionInfo? Connection, long Generation)>(() =>
+        {
+            var plugin = Plugin.Instance;
+            var config = plugin.Configuration;
+            if (string.IsNullOrWhiteSpace(providerId))
+            {
+                return (null, 0L);
+            }
+
+            var matches = config.Providers.Where(p => string.Equals(p.ProviderId, providerId, System.StringComparison.Ordinal)).Take(2).ToList();
+            if (matches.Count != 1
+                || !LiveTvService.ResolveLiveTvProviders(config).Any(p => ReferenceEquals(p.Provider, matches[0])))
+            {
+                return (null, 0L);
+            }
+
+            return (Plugin.CreateProviderConnection(matches[0]), plugin.ConfigurationGeneration);
+        });
     }
 
     // The same answer as a route that does not exist: an empty 404. NotFound() is not that on

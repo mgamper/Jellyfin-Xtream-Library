@@ -51,6 +51,7 @@ public sealed partial class ExternalXmltvCacheStore : IDisposable
 
     private readonly string _rootPath;
     private readonly ILogger<ExternalXmltvCacheStore> _logger;
+    private readonly bool _preserveExistingEntries;
     private readonly SemaphoreSlim _fileLock = new(1, 1);
     private byte[]? _fingerprintKey;
     private int _disposed;
@@ -70,10 +71,12 @@ public sealed partial class ExternalXmltvCacheStore : IDisposable
     /// </summary>
     /// <param name="rootPath">The plugin-owned cache directory.</param>
     /// <param name="logger">Logger.</param>
-    public ExternalXmltvCacheStore(string rootPath, ILogger<ExternalXmltvCacheStore> logger)
+    /// <param name="preserveExistingEntries">Fail on quota exhaustion rather than evict another source.</param>
+    public ExternalXmltvCacheStore(string rootPath, ILogger<ExternalXmltvCacheStore> logger, bool preserveExistingEntries = false)
     {
         _rootPath = Path.GetFullPath(rootPath);
         _logger = logger;
+        _preserveExistingEntries = preserveExistingEntries;
     }
 
     /// <summary>
@@ -492,10 +495,25 @@ public sealed partial class ExternalXmltvCacheStore : IDisposable
         long totalBytes = entries.Sum(file => file.Length);
         int totalEntries = entries.Count;
 
+        if (_preserveExistingEntries && incomingEntries > 0)
+        {
+            var sourceKeyPrefix = currentSourcePrefix[..65];
+            foreach (var existing in entries.Where(file => file.Name.StartsWith(sourceKeyPrefix, PathComparison)))
+            {
+                totalBytes -= existing.Length;
+                totalEntries--;
+            }
+        }
+
         foreach (var entry in entries)
         {
             if (totalBytes + incomingBytes <= MaxCacheBytes
                 && totalEntries + incomingEntries <= MaxCacheEntries)
+            {
+                break;
+            }
+
+            if (_preserveExistingEntries)
             {
                 break;
             }

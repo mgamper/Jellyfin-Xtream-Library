@@ -48,7 +48,7 @@ internal sealed class CatchupHistoryCollector
             return;
         }
 
-        var providerKeys = LiveTvService.BuildProviderFingerprints(config);
+        var providerKeys = LiveTvService.BuildCatchupProviderIdentities(config);
         foreach (var channel in CatchupPlanner.CatchupChannels(channels))
         {
             int days = CatchupPlanner.DayCount(config.CatchupDays, channel.TvArchiveDuration);

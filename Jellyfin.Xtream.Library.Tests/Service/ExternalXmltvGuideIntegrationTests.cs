@@ -29,6 +29,7 @@ using MediaBrowser.Model.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using Newtonsoft.Json.Linq;
 using SkiaSharp;
 using Xunit;
 
@@ -171,6 +172,27 @@ public sealed class ExternalXmltvGuideIntegrationTests : IDisposable
             .Which.Element("title")!.Value.Should().Be("External first channel-d");
         programmes.Should().NotContain(p => p.Element("title")!.Value.StartsWith("External second", StringComparison.Ordinal));
 
+        var m3uChannels = Enumerable.Range(1, 4)
+            .Select(streamId => new LiveStreamInfo
+            {
+                ProviderIndex = 0,
+                StreamId = streamId,
+                Num = streamId,
+                Name = $"Channel {Convert.ToChar('A' + streamId - 1)}",
+                EpgChannelId = $"provider-{Convert.ToChar('a' + streamId - 1)}",
+            })
+            .ToList();
+        var m3u = LiveTvService.GenerateM3U(
+            m3uChannels,
+            Plugin.Instance.Configuration,
+            catchupOnly: false,
+            "http://127.0.0.1:8096",
+            new Dictionary<int, string>());
+        System.Text.RegularExpressions.Regex.Matches(m3u, "tvg-id=\"([^\"]+)\"")
+            .Select(match => match.Groups[1].Value)
+            .Should()
+            .BeEquivalentTo(document.Root!.Elements("channel").Select(channel => channel.Attribute("id")!.Value));
+
         var channelA = FindChannel(document, "Channel A");
         var channelB = FindChannel(document, "Channel B");
         var channelC = FindChannel(document, "Channel C");
@@ -186,6 +208,127 @@ public sealed class ExternalXmltvGuideIntegrationTests : IDisposable
         _handler.RequestCounts.Count.Should().Be(2);
         _handler.RequestCounts["http://first.invalid/guide.xml"].Should().Be(1);
         _handler.RequestCounts["http://second.invalid/guide.xml"].Should().Be(1);
+
+        _liveTvService.InvalidateCache();
+        var rebuilt = XDocument.Parse(await _liveTvService.GetXmltvEpgAsync(CancellationToken.None));
+        rebuilt.Descendants("programme").Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_1")
+            .Which.Element("title")!.Value.Should().Be("Provider listing");
+        _xtreamClient.Verify(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Once);
+        _handler.RequestCounts["http://first.invalid/guide.xml"].Should().Be(1);
+        _handler.RequestCounts["http://second.invalid/guide.xml"].Should().Be(1);
+    }
+
+    [Fact]
+    public async Task InvalidJsonAllowsExternalFallbackWhileValidJsonKeepsPrecedence()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var start = now.AddMinutes(-10).ToUnixTimeSeconds();
+        var stop = now.AddMinutes(50).ToUnixTimeSeconds();
+        _xtreamClient.Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
+        _xtreamClient.Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo _, int streamId, CancellationToken _) => new EpgListings
+            {
+                Listings = streamId == 3
+                    ? [new EpgProgram { Title = "IA==", StartTimestamp = start, StopTimestamp = stop },
+                       new EpgProgram { Title = "VmFsaWQgc2hvdw==", StartTimestamp = start, StopTimestamp = stop }]
+                    : [new EpgProgram { Title = streamId == 2 ? "VmFsaWQgc2hvdw==" : streamId == 1 ? "AA==" : "AQ==", StartTimestamp = start, StopTimestamp = stop }],
+            });
+
+        var document = XDocument.Parse(await _liveTvService.GetXmltvEpgAsync(CancellationToken.None));
+        var programmes = document.Root!.Elements("programme").ToList();
+        programmes.Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_1")
+            .Which.Element("title")!.Value.Should().Be("External first channel-a");
+        programmes.Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_2")
+            .Which.Element("title")!.Value.Should().Be("Valid show");
+        programmes.Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_3")
+            .Which.Element("title")!.Value.Should().Be("Valid show");
+        programmes.Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_4")
+            .Which.Element("title")!.Value.Should().Be("External first channel-d");
+
+        _liveTvService.InvalidateCache();
+        var rebuilt = XDocument.Parse(await _liveTvService.GetXmltvEpgAsync(CancellationToken.None));
+        rebuilt.Root!.Elements("programme").Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_1")
+            .Which.Element("title")!.Value.Should().Be("External first channel-a");
+        _xtreamClient.Verify(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Once);
+        _xtreamClient.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Exactly(4));
+    }
+
+    [Fact]
+    public async Task OutOfRangeJsonTimesAllowExternalFallbackAndDoNotBreakGuide()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var start = now.AddMinutes(-10).ToUnixTimeSeconds();
+        var stop = now.AddMinutes(50).ToUnixTimeSeconds();
+        var maximum = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
+        _xtreamClient.Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
+        _xtreamClient.Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ConnectionInfo _, int streamId, CancellationToken _) => new EpgListings
+            {
+                Listings = streamId switch
+                {
+                    1 => [new EpgProgram { Title = "Invalid stop", StartTimestamp = start, StopTimestamp = maximum + 1 }],
+                    2 => [new EpgProgram { Title = "VmFsaWQgbWF4aW11bQ==", StartTimestamp = start, StopTimestamp = maximum }],
+                    3 => [new EpgProgram { Title = "Invalid stop", StartTimestamp = start, StopTimestamp = maximum + 1 },
+                          new EpgProgram { Title = "VmFsaWQgbWluaW11bQ==", StartTimestamp = 1, StopTimestamp = stop }],
+                    _ => [new EpgProgram { Title = "Invalid start", StartTimestamp = maximum + 1, StopTimestamp = maximum + 2 }],
+                },
+            });
+
+        var document = XDocument.Parse(await _liveTvService.GetXmltvEpgAsync(CancellationToken.None));
+        var programmes = document.Root!.Elements("programme").ToList();
+        programmes.Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_1")
+            .Which.Element("title")!.Value.Should().Be("External first channel-a");
+        var validMaximum = programmes.Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_2").Which;
+        validMaximum.Attribute("stop")!.Value.Should().Be("99991231235959 +0000");
+        validMaximum.Element("title")!.Value.Should().Be("Valid maximum");
+        var validMinimum = programmes.Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_3").Which;
+        validMinimum.Attribute("start")!.Value.Should().Be("19700101000001 +0000");
+        validMinimum.Element("title")!.Value.Should().Be("Valid minimum");
+        programmes.Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_4")
+            .Which.Element("title")!.Value.Should().Be("External first channel-d");
+
+        _liveTvService.InvalidateCache();
+        var rebuilt = XDocument.Parse(await _liveTvService.GetXmltvEpgAsync(CancellationToken.None));
+        rebuilt.Root!.Elements("programme").Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_1")
+            .Which.Element("title")!.Value.Should().Be("External first channel-a");
+        _xtreamClient.Verify(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()), Times.Once);
+        _xtreamClient.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Exactly(4));
+    }
+
+    [Fact]
+    public async Task PreviouslyCachedOutOfRangeJsonDoesNotPreventExternalGuideAfterRestart()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var start = now.AddMinutes(-10).ToUnixTimeSeconds();
+        var stop = now.AddMinutes(50).ToUnixTimeSeconds();
+        _xtreamClient.Setup(c => c.GetXmltvAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string?)null);
+        _xtreamClient.Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((EpgListings?)null);
+        _xtreamClient.Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new EpgListings
+            {
+                Listings = [new EpgProgram { Title = "Valid title", StartTimestamp = start, StopTimestamp = stop }],
+            });
+        var root = Path.Combine(_dataPath, "xtream-library", "provider-epg-cache");
+        using (var oldCache = new ProviderEpgCache(_xtreamClient.Object, root, NullLogger.Instance))
+        {
+            oldCache.UtcNow = () => _cacheNow.UtcDateTime;
+            (await oldCache.RefreshFallbackIfDueAsync(Plugin.Instance.GetCreds(0), 1, TimeSpan.FromHours(24), CancellationToken.None))
+                .Successful.Should().BeTrue();
+        }
+
+        var path = Directory.GetFiles(root, "fallback-1.json", SearchOption.AllDirectories).Single();
+        var persisted = JObject.Parse(await File.ReadAllTextAsync(path));
+        persisted["Listings"]!["epg_listings"]![0]!["stop_timestamp"] = DateTimeOffset.MaxValue.ToUnixTimeSeconds() + 1;
+        await File.WriteAllTextAsync(path, persisted.ToString());
+
+        var document = XDocument.Parse(await _liveTvService.GetXmltvEpgAsync(CancellationToken.None));
+        document.Root!.Elements("programme").Should().ContainSingle(p => p.Attribute("channel")!.Value == "xtream_1")
+            .Which.Element("title")!.Value.Should().Be("External first channel-a");
+        _xtreamClient.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -391,9 +534,122 @@ public sealed class ExternalXmltvGuideIntegrationTests : IDisposable
             _logoHandler.Release.SetResult();
         }
 
-        await guideTask;
+        await FluentActions.Awaiting(() => guideTask).Should().ThrowAsync<InvalidOperationException>();
         var id = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(_logoHandler.Bytes));
         _logoCache.GetById(id).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task RejectedGuideBuildPreservesCachedLogoRefreshDeadline()
+    {
+        var config = Plugin.Instance.Configuration;
+        config.EpgCacheMinutes = 180;
+        foreach (var source in config.ExternalXmltvSources)
+        {
+            source.RefreshIntervalHours = 1;
+        }
+
+        var initialTime = _cacheNow;
+        await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        _logoHandler.Requests.Should().Be(1);
+        _cacheNow = initialTime.AddMinutes(30);
+        config.EnableChannelNameCleaning = true;
+        var previousGuide = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        _logoHandler.Requests.Should().Be(1);
+
+        _cacheNow = initialTime.AddMinutes(45);
+        config.ChannelRemoveTerms = "temporary";
+        var oldPassword = config.Providers[0].Password;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        _liveTvService.EpgUtcNow = () =>
+        {
+            started.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("Guide barrier timed out.");
+            }
+
+            return DateTimeOffset.UtcNow;
+        };
+        var rejected = Task.Run(() => _liveTvService.GetXmltvEpgAsync(CancellationToken.None));
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            config.Providers[0].Password = "changed-password";
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await FluentActions.Awaiting(() => rejected).Should().ThrowAsync<InvalidOperationException>();
+        config.Providers[0].Password = oldPassword;
+        config.ChannelRemoveTerms = string.Empty;
+        _cacheNow = initialTime.AddMinutes(65);
+        var refreshed = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        ReferenceEquals(refreshed, previousGuide).Should().BeFalse("the original logo refresh deadline is due");
+        _logoHandler.Requests.Should().Be(2);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CatalogRefreshDuringExternalAggregationDoesNotPublishStaleAutoMappings(bool scheduled)
+    {
+        var source = Plugin.Instance.Configuration.ExternalXmltvSources[0];
+        source.EnableAutoMatch = true;
+        source.ChannelMappings.Clear();
+        Plugin.Instance.Configuration.ExternalXmltvSources[1].Enabled = false;
+        _xtreamClient.Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new Category { CategoryId = 1, CategoryName = "News" }]);
+        _handler.SetResponse(source.SourceUrl,
+            "<tv><channel id=\"external-a\"><display-name>Channel A</display-name></channel>"
+            + Programme("external-a", "External", DateTimeOffset.UtcNow) + "</tv>");
+        _handler.Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (scheduled)
+        {
+            await _liveTvService.GetFilteredChannelsAsync(CancellationToken.None);
+        }
+
+        Task guideTask = scheduled
+            ? _liveTvService.RefreshDueEpgAsync(CancellationToken.None)
+            : _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        try
+        {
+            await _handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            _xtreamClient.Setup(c => c.GetAllLiveStreamsAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new LiveStreamInfo { StreamId = 9, Name = "Replacement", EpgChannelId = "replacement" }]);
+            await _liveTvService.RefreshChannelsAsync(CancellationToken.None);
+        }
+        finally
+        {
+            _handler.Release.TrySetResult();
+        }
+
+        await FluentActions.Awaiting(() => guideTask).Should().ThrowAsync<InvalidOperationException>();
+        source.ChannelMappings.Should().BeEmpty("the match was made against a superseded catalog");
+    }
+
+    [Fact]
+    public async Task MappingChangeDuringExternalAggregationIsNotOverwritten()
+    {
+        var source = Plugin.Instance.Configuration.ExternalXmltvSources[0];
+        _handler.Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var guideTask = _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
+        var manual = CreateMapping("external-new", Plugin.Instance.Configuration.Providers[0].ProviderId, 3);
+        try
+        {
+            await _handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            source.ChannelMappings.Add(manual);
+        }
+        finally
+        {
+            _handler.Release.TrySetResult();
+        }
+
+        await FluentActions.Awaiting(() => guideTask).Should().ThrowAsync<InvalidOperationException>();
+        source.ChannelMappings.Should().Contain(manual);
     }
 
     [Fact]
@@ -557,21 +813,31 @@ public sealed class ExternalXmltvGuideIntegrationTests : IDisposable
 
         public Dictionary<string, int> RequestCounts { get; } = new(StringComparer.Ordinal);
 
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource? Release { get; set; }
+
         public void SetResponse(string url, string xml) => _responses[url] = xml;
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var url = request.RequestUri!.AbsoluteUri;
             RequestCounts[url] = RequestCounts.GetValueOrDefault(url) + 1;
-            if (!_responses.TryGetValue(url, out var xml))
+            if (Release != null)
             {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                Started.TrySetResult();
+                await Release.Task.WaitAsync(cancellationToken);
             }
 
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            if (!_responses.TryGetValue(url, out var xml))
+            {
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(xml, Encoding.UTF8, "application/xml"),
-            });
+            };
         }
     }
 }

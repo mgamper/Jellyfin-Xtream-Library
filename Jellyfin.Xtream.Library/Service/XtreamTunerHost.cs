@@ -46,19 +46,20 @@ public class XtreamTunerHost : ITunerHost
     internal const string TunerType = "xtream-library";
 
     internal const string ChannelIdPrefix = "xtream_";
-    private const string JellyfinTunerPrefix = "hdhr_";
+    internal const string NativeChannelIdPrefix = "xtuner2_";
 
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(5);
 
     private readonly LiveTvService _liveTvService;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<XtreamTunerHost> _logger;
-    private volatile Dictionary<string, string> _channelNumberToChannelId = new();
     private volatile Dictionary<string, StreamStatsInfo> _streamStats = new();
     private volatile Dictionary<string, string> _dispatcharrUuids = new();
     private List<ChannelInfo>? _cachedChannels;
     private DateTime _cacheTime = DateTime.MinValue;
     private string? _cachedScopeSignature;
+    private long _cachedConfigurationGeneration;
+    private long _cachedCatalogGeneration;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="XtreamTunerHost"/> class.
@@ -85,32 +86,48 @@ public class XtreamTunerHost : ITunerHost
     /// <inheritdoc />
     public bool IsSupported => true;
 
+    internal Task CleanupCatchupHistoryAsync(CancellationToken cancellationToken)
+        => _liveTvService.CleanupCatchupHistoryAsync(cancellationToken);
+
     /// <inheritdoc />
     public async Task<List<ChannelInfo>> GetChannels(bool enableCache, CancellationToken cancellationToken)
     {
-        var config = Plugin.Instance.Configuration;
+        _logger.LogDebug("Jellyfin requested native tuner channels");
+        var (config, configurationGeneration) = LiveTvService.CaptureProjectionConfiguration();
+        return (await GetChannelsAsync(enableCache, config, configurationGeneration, cancellationToken).ConfigureAwait(false)).Channels;
+    }
 
+    private async Task<(List<ChannelInfo> Channels, long CatalogGeneration)> GetChannelsAsync(
+        bool enableCache,
+        PluginConfiguration config,
+        long configurationGeneration,
+        CancellationToken cancellationToken)
+    {
         if (!config.EnableLiveTv || !config.EnableNativeTuner)
         {
-            return new List<ChannelInfo>();
+            return (new List<ChannelInfo>(), _liveTvService.CatalogGeneration);
         }
 
         var scopeSignature = LiveChannelScopeSignature.CreateTunerCacheSignature(config);
+        var catalogGeneration = _liveTvService.CatalogGeneration;
 
         // Return cached channels if available and not expired
         if (enableCache
             && _cachedChannels != null
+            && _cachedConfigurationGeneration == configurationGeneration
+            && _cachedCatalogGeneration == catalogGeneration
             && string.Equals(_cachedScopeSignature, scopeSignature, StringComparison.Ordinal)
             && DateTime.UtcNow - _cacheTime < CacheDuration)
         {
             _logger.LogDebug("Returning cached channel list ({Count} channels)", _cachedChannels.Count);
-            return _cachedChannels;
+            return (_cachedChannels, _cachedCatalogGeneration);
         }
 
-        _logger.LogInformation("Fetching channels from Xtream API for native tuner");
+        _logger.LogInformation("Projecting Live TV channels for native tuner");
 
-        var channels = await _liveTvService.GetFilteredChannelsAsync(cancellationToken).ConfigureAwait(false);
-        var categoryNames = await _liveTvService.GetCategoryNameMapAsync(cancellationToken).ConfigureAwait(false);
+        var (channels, projectionGeneration) = await _liveTvService.GetFilteredChannelsWithGenerationAsync(cancellationToken, config).ConfigureAwait(false);
+        var categoryNames = await _liveTvService.GetCategoryNameMapAsync(cancellationToken, config).ConfigureAwait(false);
+        var providerIdentities = LiveTvService.BuildNativeTunerProviderIdentities(config);
 
         if (config.LiveTvCategoryAsTag && categoryNames.Count == 0)
         {
@@ -119,7 +136,6 @@ public class XtreamTunerHost : ITunerHost
         }
 
         int stride = ChannelNumbering.ComputeStride(channels);
-        var newMap = new Dictionary<string, string>(channels.Count);
         var newStats = new Dictionary<string, StreamStatsInfo>(channels.Count);
         var newUuids = new Dictionary<string, string>(channels.Count);
         int proxyCount = 0;
@@ -131,27 +147,18 @@ public class XtreamTunerHost : ITunerHost
             var channelNumber = ChannelNumbering
                 .Resolve(channel, stride, config.LiveTvNumberByCategory)
                 .ToString(CultureInfo.InvariantCulture);
-            var channelId = BuildChannelId(channel.ProviderIndex, channel.StreamId);
-
-            if (!newMap.TryAdd(channelNumber, channelId))
-            {
-                _logger.LogWarning(
-                    "Duplicate channel number {Num} - channel {OldChannelId} overwritten by {NewChannelId}",
-                    channelNumber,
-                    newMap[channelNumber],
-                    channelId);
-                newMap[channelNumber] = channelId;
-            }
+            var canonicalChannelId = BuildChannelId(channel.ProviderIndex, channel.StreamId);
+            var channelId = BuildNativeChannelId(providerIdentities[channel.ProviderIndex], channel.StreamId);
 
             if (channel.StreamStats != null)
             {
-                newStats[channelId] = channel.StreamStats;
+                newStats[canonicalChannelId] = channel.StreamStats;
                 statsCount++;
             }
 
             if (!string.IsNullOrEmpty(channel.DispatcharrUuid))
             {
-                newUuids[channelId] = channel.DispatcharrUuid;
+                newUuids[canonicalChannelId] = channel.DispatcharrUuid;
                 if (BuildProxyStreamUrl(config, channel) != null)
                 {
                     proxyCount++;
@@ -166,6 +173,7 @@ public class XtreamTunerHost : ITunerHost
             result.Add(new ChannelInfo
             {
                 Id = channelId,
+                TunerChannelId = canonicalChannelId,
                 Name = cleanName,
                 Number = channelNumber,
                 ImageUrl = _liveTvService.ResolveChannelLogoUrl(channel.StreamIcon, channel.StreamId),
@@ -186,57 +194,102 @@ public class XtreamTunerHost : ITunerHost
             });
         }
 
-        _channelNumberToChannelId = newMap;
-        _streamStats = newStats;
-        _dispatcharrUuids = newUuids;
-        _cachedChannels = result;
-        _cacheTime = DateTime.UtcNow;
-        _cachedScopeSignature = scopeSignature;
+        _liveTvService.PublishTunerProjection(
+            config,
+            projectionGeneration,
+            configurationGeneration,
+            () =>
+            {
+                _streamStats = newStats;
+                _dispatcharrUuids = newUuids;
+                _cachedChannels = result;
+                _cacheTime = DateTime.UtcNow;
+                _cachedScopeSignature = scopeSignature;
+                _cachedConfigurationGeneration = configurationGeneration;
+                _cachedCatalogGeneration = projectionGeneration;
+            },
+            cancellationToken);
         _logger.LogInformation(
             "Channel list cached with {Count} channels ({StatsCount} with stream stats, {ProxyCount} with a Dispatcharr URL without credentials)",
             result.Count,
             statsCount,
             proxyCount);
 
-        return result;
+        return (result, projectionGeneration);
     }
 
     /// <inheritdoc />
     public async Task<List<MediaSourceInfo>> GetChannelStreamMediaSources(string channelId, CancellationToken cancellationToken)
     {
-        await EnsureChannelsLoadedAsync(cancellationToken).ConfigureAwait(false);
-
-        if (!TryParseChannelId(channelId, out var providerIndex, out var streamId))
+        var (config, configurationGeneration) = LiveTvService.CaptureProjectionConfiguration();
+        if (!config.EnableLiveTv || !config.EnableNativeTuner
+            || !TryResolveNativeChannelId(channelId, config, out var providerIndex, out var streamId))
         {
             return new List<MediaSourceInfo>();
         }
 
-        var config = Plugin.Instance.Configuration;
-        var canonicalChannelId = BuildChannelId(providerIndex, streamId);
-        var (streamUrl, isHls, isDispatcharrUrl) = ResolveStreamUrl(config, providerIndex, streamId, canonicalChannelId);
-        _streamStats.TryGetValue(canonicalChannelId, out var stats);
+        var projectionGeneration = await EnsureChannelsLoadedAsync(config, configurationGeneration, cancellationToken).ConfigureAwait(false);
+        MediaSourceInfo? mediaSource = null;
+        var current = _liveTvService.TryWithCurrentTunerProjection(
+            config,
+            configurationGeneration,
+            projectionGeneration,
+            () =>
+            {
+                if (_cachedConfigurationGeneration != configurationGeneration
+                    || _cachedCatalogGeneration != projectionGeneration
+                    || _cachedChannels?.Any(channel => string.Equals(channel.Id, channelId, StringComparison.Ordinal)) != true)
+                {
+                    return false;
+                }
 
-        var mediaSource = CreateMediaSourceInfo(canonicalChannelId, streamUrl, stats, isHls, config, _logger, isDispatcharrUrl);
+                var canonicalChannelId = BuildChannelId(providerIndex, streamId);
+                var (streamUrl, isHls, isDispatcharrUrl) = ResolveStreamUrl(config, providerIndex, streamId, canonicalChannelId);
+                _streamStats.TryGetValue(canonicalChannelId, out var stats);
+                mediaSource = CreateMediaSourceInfo(channelId, streamUrl, stats, isHls, config, _logger, isDispatcharrUrl);
+                return true;
+            },
+            cancellationToken);
 
-        return new List<MediaSourceInfo> { mediaSource };
+        return current && mediaSource != null ? new List<MediaSourceInfo> { mediaSource } : new List<MediaSourceInfo>();
     }
 
     /// <inheritdoc />
     public async Task<ILiveStream> GetChannelStream(string channelId, string streamId, IList<ILiveStream> currentLiveStreams, CancellationToken cancellationToken)
     {
-        await EnsureChannelsLoadedAsync(cancellationToken).ConfigureAwait(false);
-
-        if (!TryParseChannelId(channelId, out var providerIndex, out var parsedStreamId))
+        var (config, configurationGeneration) = LiveTvService.CaptureProjectionConfiguration();
+        if (!config.EnableLiveTv || !config.EnableNativeTuner
+            || !TryResolveNativeChannelId(channelId, config, out var providerIndex, out var parsedStreamId))
         {
             throw new System.IO.FileNotFoundException($"Channel {channelId} not found in Xtream tuner");
         }
 
-        var config = Plugin.Instance.Configuration;
-        var canonicalChannelId = BuildChannelId(providerIndex, parsedStreamId);
-        var (streamUrl, isHls, isDispatcharrUrl) = ResolveStreamUrl(config, providerIndex, parsedStreamId, canonicalChannelId);
-        _streamStats.TryGetValue(canonicalChannelId, out var stats);
+        var projectionGeneration = await EnsureChannelsLoadedAsync(config, configurationGeneration, cancellationToken).ConfigureAwait(false);
+        MediaSourceInfo? mediaSource = null;
+        var current = _liveTvService.TryWithCurrentTunerProjection(
+            config,
+            configurationGeneration,
+            projectionGeneration,
+            () =>
+            {
+                if (_cachedConfigurationGeneration != configurationGeneration
+                    || _cachedCatalogGeneration != projectionGeneration
+                    || _cachedChannels?.Any(channel => string.Equals(channel.Id, channelId, StringComparison.Ordinal)) != true)
+                {
+                    return false;
+                }
 
-        var mediaSource = CreateMediaSourceInfo(canonicalChannelId, streamUrl, stats, isHls, config, _logger, isDispatcharrUrl);
+                var canonicalChannelId = BuildChannelId(providerIndex, parsedStreamId);
+                var (streamUrl, isHls, isDispatcharrUrl) = ResolveStreamUrl(config, providerIndex, parsedStreamId, canonicalChannelId);
+                _streamStats.TryGetValue(canonicalChannelId, out var stats);
+                mediaSource = CreateMediaSourceInfo(channelId, streamUrl, stats, isHls, config, _logger, isDispatcharrUrl);
+                return true;
+            },
+            cancellationToken);
+        if (!current || mediaSource == null)
+        {
+            throw new System.IO.FileNotFoundException($"Channel {channelId} not found in current Xtream tuner projection");
+        }
 
         var httpClient = _httpClientFactory.CreateClient();
         ILiveStream liveStream = new XtreamLiveStream(mediaSource, httpClient, _logger);
@@ -252,67 +305,74 @@ public class XtreamTunerHost : ITunerHost
         return Task.FromResult(new List<TunerHostInfo>());
     }
 
-    private async Task EnsureChannelsLoadedAsync(CancellationToken cancellationToken)
+    private async Task<long> EnsureChannelsLoadedAsync(
+        PluginConfiguration config,
+        long configurationGeneration,
+        CancellationToken cancellationToken)
     {
-        if (_cachedChannels == null)
+        var currentGeneration = _liveTvService.CatalogGeneration;
+        if (_cachedChannels == null
+            || _cachedConfigurationGeneration != configurationGeneration
+            || _cachedCatalogGeneration != currentGeneration
+            || !string.Equals(
+                _cachedScopeSignature,
+                LiveChannelScopeSignature.CreateTunerCacheSignature(config),
+                StringComparison.Ordinal))
         {
-            _logger.LogInformation("Channel cache empty (first use after restart), fetching channels from Dispatcharr");
-            await GetChannels(true, cancellationToken).ConfigureAwait(false);
+            _logger.LogInformation("Channel cache empty or stale; loading the Live TV channel projection");
+            var (_, projectionGeneration) = await GetChannelsAsync(true, config, configurationGeneration, cancellationToken).ConfigureAwait(false);
+            return projectionGeneration;
         }
+
+        return _cachedCatalogGeneration;
     }
 
-    private bool TryParseChannelId(string channelId, out int providerIndex, out int streamId)
+    private static bool TryResolveNativeChannelId(
+        string channelId,
+        PluginConfiguration config,
+        out int providerIndex,
+        out int streamId)
     {
         providerIndex = 0;
         streamId = 0;
 
-        // Our own prefixes: xtream_<streamId> for provider 0, xtream_<providerIndex>_<streamId> for others.
-        if (channelId.StartsWith(ChannelIdPrefix, StringComparison.Ordinal))
+        if (!channelId.StartsWith(NativeChannelIdPrefix, StringComparison.Ordinal))
         {
-            var idPart = channelId.AsSpan(ChannelIdPrefix.Length);
-            var separator = idPart.IndexOf('_');
-            if (separator < 0)
-            {
-                return int.TryParse(idPart, NumberStyles.None, CultureInfo.InvariantCulture, out streamId);
-            }
-
-            return int.TryParse(idPart[..separator], NumberStyles.None, CultureInfo.InvariantCulture, out providerIndex)
-                && int.TryParse(idPart[(separator + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out streamId);
+            return false;
         }
 
-        // Jellyfin remaps tuner channel IDs to hdhr_<channelNumber>
-        if (channelId.StartsWith(JellyfinTunerPrefix, StringComparison.Ordinal))
+        var idPart = channelId.AsSpan(NativeChannelIdPrefix.Length);
+        var separator = idPart.IndexOf('_');
+        if (separator != 64
+            || !int.TryParse(idPart[(separator + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out streamId))
         {
-            var channelNumber = channelId.Substring(JellyfinTunerPrefix.Length);
-            var currentMap = _channelNumberToChannelId;
+            return false;
+        }
 
-            if (currentMap.TryGetValue(channelNumber, out var mappedChannelId)
-                && TryParseChannelId(mappedChannelId, out providerIndex, out streamId))
+        var digest = idPart[..separator];
+        foreach (var (index, identity) in LiveTvService.BuildNativeTunerProviderIdentities(config))
+        {
+            if (digest.SequenceEqual(identity.AsSpan())
+                && string.Equals(channelId, BuildNativeChannelId(identity, streamId), StringComparison.Ordinal))
             {
-                _logger.LogDebug("Resolved {ChannelId} via hdhr_ prefix to {MappedChannelId}", channelId, mappedChannelId);
+                providerIndex = index;
                 return true;
             }
-
-            if (currentMap.Count == 0)
-            {
-                _logger.LogWarning(
-                    "Channel {ChannelId} lookup failed — channel mapping is empty (GetChannels has not run yet). Guide refresh will populate it.",
-                    channelId);
-            }
-            else
-            {
-                _logger.LogWarning(
-                    "Channel {ChannelId} not found in mapping ({MapCount} entries). Channel number {ChannelNumber} may not exist.",
-                    channelId,
-                    currentMap.Count,
-                    channelNumber);
-            }
-
-            return false;
         }
 
         return false;
     }
+
+    internal static string BuildNativeChannelId(PluginConfiguration config, int providerIndex, int streamId)
+    {
+        var identities = LiveTvService.BuildNativeTunerProviderIdentities(config);
+        return identities.TryGetValue(providerIndex, out var identity)
+            ? BuildNativeChannelId(identity, streamId)
+            : throw new ArgumentOutOfRangeException(nameof(providerIndex));
+    }
+
+    private static string BuildNativeChannelId(string identityDigest, int streamId)
+        => string.Create(CultureInfo.InvariantCulture, $"{NativeChannelIdPrefix}{identityDigest}_{streamId}");
 
     /// <summary>
     /// The URL a channel is played from: Dispatcharr's own channel URL when the channel was

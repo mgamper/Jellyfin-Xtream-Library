@@ -323,6 +323,21 @@ public class XtreamClientTests : IDisposable
     }
 
     [Fact]
+    public async Task GetSeriesStreamsBySeriesAsync_ArrayResponseIsRejected()
+    {
+        var handler = new SequencedHttpMessageHandler(_ => "[{}]");
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object) { MaxRetries = 0 };
+        client.UpdateUserAgent(null);
+        var connection = new ConnectionInfo("http://test.example.com", "user", "secret");
+
+        var act = () => client.GetSeriesStreamsBySeriesAsync(connection, 1, CancellationToken.None);
+
+        await act.Should().ThrowAsync<Newtonsoft.Json.JsonException>();
+        handler.Attempts.Should().Be(1);
+    }
+
+    [Fact]
     public async Task GetVodCategoryAsync_CallerCancels_DoesNotRetry()
     {
         using var cts = new CancellationTokenSource();
@@ -417,6 +432,540 @@ public class XtreamClientTests : IDisposable
     }
 
     [Fact]
+    public async Task LiveRequests_UsePerConnectionRetryPoliciesOnTheSameClient()
+    {
+        var counts = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+        var handler = new CapturingHttpMessageHandler(request =>
+        {
+            counts.AddOrUpdate(request.RequestUri!.Host, 1, (_, count) => count + 1);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.BadGateway);
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object) { MaxRetries = 5, RetryDelayMs = 1 };
+        client.UpdateUserAgent();
+        var first = new ConnectionInfo("http://policy-one.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromSeconds(5)),
+        };
+        var second = new ConnectionInfo("http://policy-two.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 1, 0, TimeSpan.FromSeconds(5)),
+        };
+
+        var firstRequest = client.GetLiveCategoryAsync(first, CancellationToken.None);
+        var secondRequest = client.GetLiveCategoryAsync(second, CancellationToken.None);
+        await FluentActions.Awaiting(() => firstRequest).Should().ThrowAsync<HttpRequestException>();
+        await FluentActions.Awaiting(() => secondRequest).Should().ThrowAsync<HttpRequestException>();
+
+        counts["policy-one.test"].Should().Be(1);
+        counts["policy-two.test"].Should().Be(2);
+    }
+
+    [Fact]
+    public async Task LiveRequest_ForbiddenIsNotRetried()
+    {
+        var attempts = 0;
+        var handler = new CapturingHttpMessageHandler(_ =>
+        {
+            Interlocked.Increment(ref attempts);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var connection = new ConnectionInfo("http://forbidden.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 3, 0, TimeSpan.FromSeconds(5)),
+        };
+
+        await FluentActions.Awaiting(() => client.GetLiveCategoryAsync(connection, CancellationToken.None))
+            .Should().ThrowAsync<HttpRequestException>()
+            .Where(ex => ex.StatusCode == System.Net.HttpStatusCode.Forbidden);
+        attempts.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task LiveRequest_ExcessiveRetryAfterDoesNotRetryEarly()
+    {
+        var attempts = 0;
+        var handler = new CapturingHttpMessageHandler(_ =>
+        {
+            Interlocked.Increment(ref attempts);
+            var response = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+            response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMinutes(2));
+            return response;
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var connection = new ConnectionInfo("http://retry-after.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 3, 0, TimeSpan.FromSeconds(5)),
+        };
+
+        await FluentActions.Awaiting(() => client.GetLiveCategoryAsync(connection, CancellationToken.None))
+            .Should().ThrowAsync<HttpRequestException>()
+            .Where(ex => ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests);
+        attempts.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task RetryAfter_ExcessiveDelayBlocksSameHostButNotAnotherHost()
+    {
+        var host = $"retry-after-{Guid.NewGuid():N}.test";
+        var attempts = 0;
+        var handler = new CapturingHttpMessageHandler(request =>
+        {
+            if (request.RequestUri!.Host == host)
+            {
+                Interlocked.Increment(ref attempts);
+                var response = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+                response.Headers.TryAddWithoutValidation("Retry-After", "120");
+                return response;
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(OneCategoryJson) };
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var connection = new ConnectionInfo($"http://{host}", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 3, 0, TimeSpan.FromSeconds(5)),
+        };
+        await FluentActions.Awaiting(() => client.GetLiveCategoryAsync(connection, CancellationToken.None))
+            .Should().ThrowAsync<HttpRequestException>();
+        attempts.Should().Be(1);
+
+        var paused = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        RequestGate.SleepOverride.Value = (wait, ct) =>
+        {
+            paused.TrySetResult(wait);
+            return Task.Delay(Timeout.Infinite, ct);
+        };
+        try
+        {
+            var waiting = client.GetLiveCategoryAsync(connection, cancellation.Token);
+            (await paused.Task.WaitAsync(TimeSpan.FromSeconds(5))).Should().BeGreaterThan(TimeSpan.FromSeconds(110));
+            var other = new ConnectionInfo($"http://other-{Guid.NewGuid():N}.test", "u", "p");
+            (await client.GetLiveCategoryAsync(other, CancellationToken.None)).Should().ContainSingle();
+            attempts.Should().Be(1);
+            cancellation.Cancel();
+            await FluentActions.Awaiting(() => waiting).Should().ThrowAsync<OperationCanceledException>();
+        }
+        finally
+        {
+            RequestGate.SleepOverride.Value = null;
+        }
+    }
+
+    [Fact]
+    public async Task RetryAfter_NormalDelayPausesBeforeRetryingOnce()
+    {
+        var attempts = 0;
+        var handler = new CapturingHttpMessageHandler(_ =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                var response = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+                response.Headers.TryAddWithoutValidation("Retry-After", "1");
+                return response;
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(OneCategoryJson) };
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var connection = new ConnectionInfo($"http://normal-{Guid.NewGuid():N}.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 1, 0, TimeSpan.FromSeconds(5)),
+        };
+        var paused = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        RequestGate.SleepOverride.Value = async (wait, ct) =>
+        {
+            paused.TrySetResult(wait);
+            await release.Task.WaitAsync(ct);
+            await Task.Delay(wait, ct);
+        };
+        try
+        {
+            var request = client.GetLiveCategoryAsync(connection, CancellationToken.None);
+            (await paused.Task.WaitAsync(TimeSpan.FromSeconds(5))).Should().BeGreaterThan(TimeSpan.FromMilliseconds(800));
+            attempts.Should().Be(1);
+            release.TrySetResult();
+            (await request.WaitAsync(TimeSpan.FromSeconds(5))).Should().ContainSingle();
+            attempts.Should().Be(2);
+        }
+        finally
+        {
+            release.TrySetResult();
+            RequestGate.SleepOverride.Value = null;
+        }
+    }
+
+    [Theory]
+    [InlineData("invalid")]
+    [InlineData("-1")]
+    [InlineData("999999999999999999999999")]
+    [InlineData("Wed, 01 Jan 2020 00:00:00 GMT")]
+    public async Task RetryAfter_InvalidOrExpiredValueUsesTerminalFallback(string header)
+    {
+        var wait = await GetTerminalPauseAsync(header, 3000);
+        wait.Should().BeGreaterThan(TimeSpan.FromSeconds(2)).And.BeLessThanOrEqualTo(TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task RetryAfter_HttpDateIsHonoredAndBounded()
+    {
+        var date = DateTimeOffset.UtcNow.AddSeconds(120).ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        var wait = await GetTerminalPauseAsync(date, 0);
+        wait.Should().BeGreaterThan(TimeSpan.FromSeconds(110)).And.BeLessThanOrEqualTo(TimeSpan.FromSeconds(120));
+
+        var distant = DateTimeOffset.UtcNow.AddYears(10).ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        var bounded = await GetTerminalPauseAsync(distant, 0);
+        bounded.Should().BeGreaterThan(TimeSpan.FromMinutes(59)).And.BeLessThanOrEqualTo(TimeSpan.FromHours(1));
+    }
+
+    [Fact]
+    public async Task RetryAfter_TerminalValidDelayAndHugeDeltaAreBounded()
+    {
+        var terminal = await GetTerminalPauseAsync("2", 0);
+        terminal.Should().BeGreaterThan(TimeSpan.FromSeconds(1)).And.BeLessThanOrEqualTo(TimeSpan.FromSeconds(2));
+
+        var huge = await GetTerminalPauseAsync("2147483647", 0);
+        huge.Should().BeGreaterThan(TimeSpan.FromMinutes(59)).And.BeLessThanOrEqualTo(TimeSpan.FromHours(1));
+    }
+
+    [Fact]
+    public async Task RetryAfter_TerminalResponseBlocksConcurrentWaitersUntilCancelled()
+    {
+        var attempts = 0;
+        var handler = new CapturingHttpMessageHandler(_ =>
+        {
+            Interlocked.Increment(ref attempts);
+            var response = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+            response.Headers.TryAddWithoutValidation("Retry-After", "120");
+            return response;
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var connection = new ConnectionInfo($"http://concurrent-{Guid.NewGuid():N}.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromSeconds(5), Guid.NewGuid().ToString("N"), 4),
+        };
+        await FluentActions.Awaiting(() => client.GetLiveCategoryAsync(connection, CancellationToken.None))
+            .Should().ThrowAsync<HttpRequestException>();
+
+        var fourPaused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sleepers = 0;
+        using var cancellation = new CancellationTokenSource();
+        RequestGate.SleepOverride.Value = (_, ct) =>
+        {
+            if (Interlocked.Increment(ref sleepers) == 4)
+            {
+                fourPaused.TrySetResult();
+            }
+
+            return Task.Delay(Timeout.Infinite, ct);
+        };
+        try
+        {
+            var waiting = Enumerable.Range(0, 404)
+                .Select(_ => client.GetLiveCategoryAsync(connection, cancellation.Token))
+                .ToArray();
+            await fourPaused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await FluentActions.Awaiting(() => client.GetLiveCategoryAsync(connection, cancellation.Token))
+                .Should().ThrowAsync<HttpRequestException>()
+                .WithMessage("*queue is full*");
+            attempts.Should().Be(1);
+            cancellation.Cancel();
+            foreach (var request in waiting)
+            {
+                await FluentActions.Awaiting(() => request).Should().ThrowAsync<OperationCanceledException>();
+            }
+
+            attempts.Should().Be(1);
+        }
+        finally
+        {
+            RequestGate.SleepOverride.Value = null;
+        }
+    }
+
+    private async Task<TimeSpan> GetTerminalPauseAsync(string header, int fallbackMs)
+    {
+        var handler = new CapturingHttpMessageHandler(_ =>
+        {
+            var response = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+            response.Headers.TryAddWithoutValidation("Retry-After", header);
+            return response;
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var connection = new ConnectionInfo($"http://terminal-{Guid.NewGuid():N}.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, fallbackMs, TimeSpan.FromSeconds(5)),
+        };
+        await FluentActions.Awaiting(() => client.GetLiveCategoryAsync(connection, CancellationToken.None))
+            .Should().ThrowAsync<HttpRequestException>();
+        var paused = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        RequestGate.SleepOverride.Value = (wait, ct) =>
+        {
+            paused.TrySetResult(wait);
+            return Task.Delay(Timeout.Infinite, ct);
+        };
+        try
+        {
+            var waiting = client.GetLiveCategoryAsync(connection, cancellation.Token);
+            var wait = await paused.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            await FluentActions.Awaiting(() => waiting).Should().ThrowAsync<OperationCanceledException>();
+            return wait;
+        }
+        finally
+        {
+            RequestGate.SleepOverride.Value = null;
+        }
+    }
+
+    [Fact]
+    public async Task ProviderConcurrencyLimit_IsolatedAndRespectsChangedPolicy()
+    {
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var otherStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+        var handler = new DelayingHttpMessageHandler(
+            _ => TimeSpan.FromMilliseconds(500),
+            () =>
+            {
+                var count = Interlocked.Increment(ref attempts);
+                if (count == 1)
+                {
+                    firstStarted.TrySetResult();
+                }
+                else if (count == 2)
+                {
+                    otherStarted.TrySetResult();
+                }
+            },
+            "[{\"category_id\":\"1\",\"category_name\":\"Test\"}]");
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var identity = Guid.NewGuid().ToString("N");
+        var original = new ConnectionInfo("http://concurrency.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromSeconds(5), identity, 2),
+        };
+        var reduced = new ConnectionInfo("http://concurrency.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromSeconds(5), identity, 1),
+        };
+        var otherProvider = new ConnectionInfo("http://concurrency.test", "other", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromSeconds(5), identity + "-other", 1),
+        };
+
+        var first = client.GetLiveCategoryAsync(original, CancellationToken.None);
+        await firstStarted.Task;
+        using var cancellation = new CancellationTokenSource();
+        var waiting = client.GetLiveCategoryAsync(reduced, cancellation.Token);
+        var other = client.GetLiveCategoryAsync(otherProvider, CancellationToken.None);
+        await otherStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await FluentActions.Awaiting(() => waiting).Should().ThrowAsync<OperationCanceledException>();
+        await Task.WhenAll(first, other);
+
+        attempts.Should().Be(2, "the reduced limit must include requests already in flight for that provider");
+    }
+
+    [Fact]
+    public async Task ProviderConcurrencyLimit_QueueWaitUsesProviderTimeout()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new DelayingHttpMessageHandler(
+            _ => TimeSpan.FromMilliseconds(500),
+            () => started.TrySetResult(),
+            "[{\"category_id\":\"1\",\"category_name\":\"Test\"}]");
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var identity = Guid.NewGuid().ToString("N");
+        var firstConnection = new ConnectionInfo("http://queue-timeout.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromSeconds(5), identity, 1),
+        };
+        var queuedConnection = new ConnectionInfo("http://queue-timeout.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromMilliseconds(50), identity, 1),
+        };
+
+        var first = client.GetLiveCategoryAsync(firstConnection, CancellationToken.None);
+        await started.Task;
+        await FluentActions.Awaiting(() => client.GetLiveCategoryAsync(queuedConnection, CancellationToken.None))
+            .Should().ThrowAsync<TimeoutException>();
+        await first;
+
+        handler.Attempts.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task ProviderConcurrencyLimit_TimeoutBackoffDoesNotHoldSlot()
+    {
+        var handler = new TimeoutThenSuccessHandler();
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var identity = Guid.NewGuid().ToString("N");
+        var slow = new ConnectionInfo($"http://timeout-slot-{Guid.NewGuid():N}.invalid", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 1, 2000, TimeSpan.FromMilliseconds(100), identity, 1),
+        };
+        var fast = new ConnectionInfo(slow.BaseUrl, "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromMilliseconds(500), identity, 1),
+        };
+        using var cancellation = new CancellationTokenSource();
+        var retrying = client.GetLiveCategoryAsync(slow, cancellation.Token);
+        try
+        {
+            await handler.FirstTimedOut.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            (await client.GetLiveCategoryAsync(fast, CancellationToken.None)).Should().ContainSingle();
+            handler.Attempts.Should().Be(2);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            await FluentActions.Awaiting(() => retrying).Should().ThrowAsync<OperationCanceledException>();
+        }
+    }
+
+    [Fact]
+    public async Task ProviderConcurrencyLimit_BoundsSimultaneousHttpAttempts()
+    {
+        var handler = new BlockingHttpMessageHandler();
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var connection = new ConnectionInfo("http://bounded-concurrency.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromSeconds(5), Guid.NewGuid().ToString("N"), 2),
+        };
+
+        var requests = Enumerable.Range(0, 3)
+            .Select(_ => client.GetLiveCategoryAsync(connection, CancellationToken.None))
+            .ToArray();
+        await handler.TwoStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        handler.Attempts.Should().Be(2);
+        handler.Release.TrySetResult();
+        await Task.WhenAll(requests);
+
+        handler.Attempts.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task ProviderConcurrencyLimit_DoesNotExceedLowerInFlightPolicy()
+    {
+        var handler = new BlockingHttpMessageHandler();
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object);
+        client.UpdateUserAgent();
+        var identity = Guid.NewGuid().ToString("N");
+        var low = new ConnectionInfo("http://concurrency-change.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromSeconds(5), identity, 1),
+        };
+        var high = new ConnectionInfo("http://concurrency-change.test", "u", "p")
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromMilliseconds(50), identity, 2),
+        };
+
+        var first = client.GetLiveCategoryAsync(low, CancellationToken.None);
+        await handler.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await FluentActions.Awaiting(() => client.GetLiveCategoryAsync(high, CancellationToken.None))
+            .Should().ThrowAsync<TimeoutException>();
+        handler.Attempts.Should().Be(1);
+        handler.Release.TrySetResult();
+        await first;
+    }
+
+    [Fact]
+    public async Task ProviderConcurrencyLimit_IsSharedBetweenSyncAndLiveTv()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new DelayingHttpMessageHandler(
+            _ => TimeSpan.FromMilliseconds(500),
+            () => started.TrySetResult(),
+            OneCategoryJson);
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object) { Timeout = TimeSpan.FromSeconds(5), MaxRetries = 0 };
+        client.UpdateUserAgent();
+        var provider = new ProviderConfig
+        {
+            BaseUrl = "http://shared-budget.test",
+            Username = Guid.NewGuid().ToString("N"),
+            Password = "fake-password",
+            SyncParallelism = 1,
+        };
+        var sync = Plugin.CreateProviderConnection(provider);
+        var live = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password)
+        {
+            RequestPolicy = new XtreamRequestPolicy(0, 0, 0, TimeSpan.FromMilliseconds(50), sync.RequestPolicy!.ProviderKey, 1),
+        };
+
+        var syncRequest = client.GetVodCategoryAsync(sync, CancellationToken.None);
+        await started.Task;
+        await FluentActions.Awaiting(() => client.GetLiveCategoryAsync(live, CancellationToken.None))
+            .Should().ThrowAsync<TimeoutException>();
+        await syncRequest;
+
+        handler.Attempts.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task SyncBudget_ExcessiveRetryAfterDoesNotRetryEarly()
+    {
+        var attempts = 0;
+        var handler = new CapturingHttpMessageHandler(_ =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                var rateLimited = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests);
+                rateLimited.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromMinutes(2));
+                return rateLimited;
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(OneCategoryJson),
+            };
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new XtreamClient(httpClient, _mockLogger.Object) { MaxRetries = 1, RetryDelayMs = 0 };
+        client.UpdateUserAgent();
+        var sync = Plugin.CreateProviderConnection(new ProviderConfig
+        {
+            BaseUrl = "http://sync-retry.test",
+            Username = "fake-user",
+            Password = "fake-password",
+            SyncParallelism = 1,
+            MaxRetries = 1,
+            RetryDelayMs = 0,
+            RequestDelayMs = 0,
+        });
+
+        await FluentActions.Awaiting(() => client.GetVodCategoryAsync(sync, CancellationToken.None))
+            .Should().ThrowAsync<HttpRequestException>();
+        attempts.Should().Be(1);
+    }
+
+    [Fact]
     public async Task EpgMethods_TransportTaskCancellationWithLiveCallerToken_RetainsFailureDegradation()
     {
         var handler = new ThrowingHttpMessageHandler(() => new TaskCanceledException("transport went away"));
@@ -447,10 +996,63 @@ public class XtreamClientTests : IDisposable
 
     #endregion
 
+    private sealed class TimeoutThenSuccessHandler : HttpMessageHandler
+    {
+        public TaskCompletionSource FirstTimedOut { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int Attempts;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref Attempts) == 1)
+            {
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+                finally
+                {
+                    FirstTimedOut.TrySetResult();
+                }
+            }
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(OneCategoryJson) };
+        }
+    }
+
     private sealed class CapturingHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             => Task.FromResult(respond(request));
+    }
+
+    private sealed class BlockingHttpMessageHandler : HttpMessageHandler
+    {
+        private int _attempts;
+
+        public int Attempts => Volatile.Read(ref _attempts);
+
+        public TaskCompletionSource FirstStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource TwoStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var count = Interlocked.Increment(ref _attempts);
+            if (count == 1)
+            {
+                FirstStarted.TrySetResult();
+            }
+            else if (count == 2)
+            {
+                TwoStarted.TrySetResult();
+            }
+
+            await Release.Task.WaitAsync(cancellationToken);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(OneCategoryJson) };
+        }
     }
 
     private sealed class ThrowingHttpMessageHandler(Func<Exception> makeException) : HttpMessageHandler

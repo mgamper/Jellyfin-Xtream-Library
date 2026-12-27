@@ -1440,6 +1440,13 @@ SOC -"
                             <div class="fieldDescription" id="liveChannelModeHint" style="margin-bottom: 10px;"></div>
 
                             <div id="liveCustomSection" style="display: none;">
+                                <div class="inputContainer">
+                                    <label class="inputLabel" for="selLiveDiscoveryProvider">Provider for category and channel discovery</label>
+                                    <select is="emby-select" id="selLiveDiscoveryProvider"></select>
+                                    <div class="fieldDescription" id="liveDiscoveryWarning" role="status">
+                                        Category selections and stream exclusions use global numeric IDs. An ID shared by providers affects all of them; overlaps may be unknown until their lists are loaded.
+                                    </div>
+                                </div>
                                 <div>
                                     <button is="emby-button" type="button" id="btnLoadLiveCategories" class="raised button-submit">
                                         <span>Load Categories</span>
@@ -1452,13 +1459,13 @@ SOC -"
                                         <div id="liveCategoryCounter" style="margin-bottom: 8px; font-weight: 500;">0 of 0 categories selected</div>
                                         <div class="category-actions" style="margin-bottom: 8px;">
                                             <button is="emby-button" type="button" class="raised" onclick="XtreamLibraryConfig.selectAllCategories('live')">
-                                                <span id="btnLiveSelectAllLabel">Select all</span>
+                                                <span id="btnLiveSelectAllLabel">Select visible</span>
                                             </button>
                                             <button is="emby-button" type="button" class="raised" onclick="XtreamLibraryConfig.deselectAllCategories('live')">
-                                                <span id="btnLiveDeselectAllLabel">Deselect all</span>
+                                                <span id="btnLiveDeselectAllLabel">Deselect visible</span>
                                             </button>
                                             <button is="emby-button" type="button" class="raised" onclick="XtreamLibraryConfig.clearChannelExclusions()">
-                                                <span>Clear channel exclusions</span>
+                                                <span>Clear all channel exclusions...</span>
                                             </button>
                                         </div>
                                         <input type="text" is="emby-input" id="liveCategorySearch" placeholder="Search categories..." style="width: 100%;" />

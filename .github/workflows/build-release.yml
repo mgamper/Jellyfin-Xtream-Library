@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       existing_tag:
-        description: 'Rebuild and upload assets for an existing release tag (e.g. v1.42.0.0)'
+        description: 'Validate or resume a draft for an existing tag (published releases are immutable)'
         required: false
         type: string
 
 jobs:
-  build:
+  build-and-release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -20,9 +20,6 @@ jobs:
       run:
         shell: bash
     steps:
-      # The dispatch input is attacker-controlled text as far as this shell is concerned, so
-      # it arrives through env rather than ${{ }} interpolation, and its shape is validated
-      # before it can reach GITHUB_OUTPUT or actions/checkout's ref.
       - name: Determine tag
         id: tag
         env:
@@ -34,6 +31,7 @@ jobs:
           else
             TAG="$GITHUB_REF_NAME"
           fi
+
           if [[ $TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+)$ ]]; then
             VER="${BASH_REMATCH[1]}"
             PRERELEASE=true
@@ -44,94 +42,149 @@ jobs:
             echo "::error::Tag '$TAG' is not of the form vX.Y.Z.W or vX.Y.Z.W-beta.N"
             exit 1
           fi
-          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "numeric_version=$VER" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout
+      - name: Checkout exact release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.tag.outputs.version }}
+          ref: ${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
 
-      - name: Determine assembly version
-        id: asmver
+      - name: Verify exact checkout SHA
+        id: sha
         env:
-          TAG: ${{ steps.tag.outputs.version }}
-          NUMERIC_VERSION: ${{ steps.tag.outputs.numeric_version }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          VER="$NUMERIC_VERSION"
-          if [[ ! $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Could not derive a numeric assembly version from tag '$TAG'"
+
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "::error::Checkout is dirty or contains untracked files"
+            git status --porcelain --untracked-files=all
             exit 1
           fi
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "Assembly version: ${VER}"
 
-      # The tag is the source of truth for the shipped version, but csproj is what a
-      # local `dotnet build` stamps. Fail loudly when they disagree instead of silently
-      # shipping a DLL that misreports itself (v1.42.0.0 and v1.42.1.0 both shipped
-      # reporting 1.41.0.0 because nothing checked). Skipped when rebuilding an existing
-      # tag, since older commits legitimately predate this check.
-      - name: Verify csproj version matches tag
-        if: github.event.inputs.existing_tag == ''
+          TAG_COMMIT=$(git rev-parse "${TAG}^{commit}")
+          CHECKOUT_HEAD=$(git rev-parse HEAD)
+          GITHUB_COMMIT="$GITHUB_SHA"
+
+          if [ "$TAG_COMMIT" != "$CHECKOUT_HEAD" ]; then
+            echo "::error::Checkout HEAD $CHECKOUT_HEAD differs from tag commit $TAG_COMMIT"
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_COMMIT" != "$CHECKOUT_HEAD" ]; then
+            echo "::error::GITHUB_SHA $GITHUB_COMMIT differs from checkout HEAD $CHECKOUT_HEAD"
+            exit 1
+          fi
+
+          echo "tag_commit=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "checkout_head=$CHECKOUT_HEAD" >> "$GITHUB_OUTPUT"
+          echo "tested_sha=$CHECKOUT_HEAD" >> "$GITHUB_OUTPUT"
+          echo "Tag: $TAG"
+          echo "Tag commit: $TAG_COMMIT"
+          echo "GITHUB_SHA: $GITHUB_COMMIT"
+          echo "Checkout HEAD: $CHECKOUT_HEAD"
+
+      - name: Verify release version metadata
         env:
-          VER: ${{ steps.asmver.outputs.version }}
+          VERSION: ${{ steps.tag.outputs.numeric_version }}
         run: |
           set -euo pipefail
           CSPROJ="Jellyfin.Xtream.Library/Jellyfin.Xtream.Library.csproj"
-          CSPROJ_VER=$(sed -n 's:.*<AssemblyVersion>\(.*\)</AssemblyVersion>.*:\1:p' "$CSPROJ" | head -1)
-          if [ "$CSPROJ_VER" != "$VER" ]; then
-            echo "::error::AssemblyVersion in $CSPROJ is '$CSPROJ_VER' but the tag says '$VER'. Bump the csproj and re-tag."
-            exit 1
-          fi
-          echo "csproj matches tag: $VER"
+          ASSEMBLY_VERSION=$(sed -n 's:.*<AssemblyVersion>\(.*\)</AssemblyVersion>.*:\1:p' "$CSPROJ" | head -1)
+          FILE_VERSION=$(sed -n 's:.*<FileVersion>\(.*\)</FileVersion>.*:\1:p' "$CSPROJ" | head -1)
+
+          [ -n "$ASSEMBLY_VERSION" ] || { echo "::error::AssemblyVersion is missing"; exit 1; }
+          [ -n "$FILE_VERSION" ] || { echo "::error::FileVersion is missing"; exit 1; }
+          [ "$ASSEMBLY_VERSION" = "$VERSION" ] ||
+            { echo "::error::AssemblyVersion $ASSEMBLY_VERSION differs from tag version $VERSION"; exit 1; }
+          [ "$FILE_VERSION" = "$VERSION" ] ||
+            { echo "::error::FileVersion $FILE_VERSION differs from tag version $VERSION"; exit 1; }
+          echo "AssemblyVersion: $ASSEMBLY_VERSION"
+          echo "FileVersion: $FILE_VERSION"
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
 
-      - name: Restore dependencies
-        run: dotnet restore
+      - name: Restore .NET
+        run: dotnet restore Jellyfin.Xtream.Library.slnx
 
-      # Version properties must be passed here: publish runs with --no-build, so
-      # stamping at publish time alone would be a no-op.
-      - name: Build
+      - name: Build release
         env:
-          VERSION: ${{ steps.asmver.outputs.version }}
+          VERSION: ${{ steps.tag.outputs.numeric_version }}
         run: |
           set -euo pipefail
-          dotnet build -c Release --no-restore \
-            -p:Version="${VERSION}" \
-            -p:AssemblyVersion="${VERSION}" \
-            -p:FileVersion="${VERSION}"
+          dotnet build Jellyfin.Xtream.Library.slnx \
+            -c Release \
+            --no-restore \
+            -p:Version="$VERSION" \
+            -p:AssemblyVersion="$VERSION" \
+            -p:FileVersion="$VERSION" \
+            -p:InformationalVersion="$VERSION"
 
-      - name: Publish
+      - name: Test .NET
+        run: |
+          set -euo pipefail
+          dotnet test \
+            Jellyfin.Xtream.Library.Tests/Jellyfin.Xtream.Library.Tests.csproj \
+            -c Release \
+            --no-build \
+            --no-restore
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check config JavaScript syntax
+        run: node --check Jellyfin.Xtream.Library/Configuration/Web/config.js
+
+      - name: Test JavaScript
+        run: node --test 'tests/js/**/*.test.js'
+
+      - name: Publish plugin
         env:
-          VERSION: ${{ steps.asmver.outputs.version }}
+          VERSION: ${{ steps.tag.outputs.numeric_version }}
         run: |
           set -euo pipefail
           mkdir -p output
           dotnet publish Jellyfin.Xtream.Library/Jellyfin.Xtream.Library.csproj \
             -c Release \
             --no-build \
-            -p:Version="${VERSION}" \
-            -p:AssemblyVersion="${VERSION}" \
-            -p:FileVersion="${VERSION}" \
+            --no-restore \
+            -p:Version="$VERSION" \
+            -p:AssemblyVersion="$VERSION" \
+            -p:FileVersion="$VERSION" \
+            -p:InformationalVersion="$VERSION" \
             -o output/plugin
 
-      # Smoke check: FileVersion is stored as a UTF-8 string in the assembly metadata,
-      # so a stamped DLL literally contains the version. Catches a silently un-stamped
-      # build before it is uploaded as a release asset.
-      - name: Verify stamped DLL version
+      - name: Verify DLL and package
         env:
-          EXPECTED: ${{ steps.asmver.outputs.version }}
+          EXPECTED_VERSION: ${{ steps.tag.outputs.numeric_version }}
+          TESTED_SHA: ${{ steps.sha.outputs.tested_sha }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
+          set -euo pipefail
+          TAG_COMMIT=$(git rev-parse "${TAG}^{commit}")
+          HEAD_BEFORE_PACKAGE=$(git rev-parse HEAD)
+          [ "$TAG_COMMIT" = "$TESTED_SHA" ] ||
+            { echo "::error::Tag commit $TAG_COMMIT differs from tested SHA $TESTED_SHA"; exit 1; }
+          [ "$HEAD_BEFORE_PACKAGE" = "$TESTED_SHA" ] ||
+            { echo "::error::Packaging HEAD $HEAD_BEFORE_PACKAGE differs from tested SHA $TESTED_SHA"; exit 1; }
+          echo "Packaging HEAD: $HEAD_BEFORE_PACKAGE"
+          echo "Packaging tag commit: $TAG_COMMIT"
+
+          DLL="output/plugin/Jellyfin.Xtream.Library.dll"
+          [ -f "$DLL" ] || { echo "::error::Required DLL is missing"; exit 1; }
+
           python3 - <<'PY'
           import os, pathlib, re, sys
-
-          expected = os.environ["EXPECTED"]
+          expected = os.environ["EXPECTED_VERSION"]
           data = pathlib.Path("output/plugin/Jellyfin.Xtream.Library.dll").read_bytes()
           found = sorted({m.decode() for m in re.findall(rb"\d+\.\d+\.\d+\.\d+", data)})
           print("Version strings in DLL:", " ".join(found))
@@ -140,40 +193,85 @@ jobs:
           print(f"DLL carries {expected}")
           PY
 
-      # Asset name uses the numeric version (no leading "v"), because that is what the
-      # sourceUrl in manifest.json / manifest-dev.json points at. Naming it after the
-      # tag would 404 for every user installing from the plugin catalog.
-      - name: Package
+          cd output/plugin
+          zip -j "../jellyfin-xtream-library_${EXPECTED_VERSION}.zip" Jellyfin.Xtream.Library.dll
+          cd ../..
+
+          ASSET="output/jellyfin-xtream-library_${EXPECTED_VERSION}.zip"
+          [ -f "$ASSET" ] || { echo "::error::Release ZIP is missing"; exit 1; }
+          ENTRIES=$(unzip -Z1 "$ASSET")
+          [ "$ENTRIES" = "Jellyfin.Xtream.Library.dll" ] ||
+            { echo "::error::Unexpected ZIP contents: $ENTRIES"; exit 1; }
+
+      - name: Compute packaged SHA and checksum
+        id: package
         env:
-          VERSION: ${{ steps.asmver.outputs.version }}
+          VERSION: ${{ steps.tag.outputs.numeric_version }}
+          TESTED_SHA: ${{ steps.sha.outputs.tested_sha }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          # Only publish plugin DLL, not framework deps (Jellyfin ships those)
-          cd output/plugin
-          zip -j "../jellyfin-xtream-library_${VERSION}.zip" Jellyfin.Xtream.Library.dll
-          cd ../..
-          echo "Package size:"
-          ls -lh output/*.zip
+          TAG_COMMIT=$(git rev-parse "${TAG}^{commit}")
+          HEAD_AFTER_PACKAGE=$(git rev-parse HEAD)
+          [ "$TAG_COMMIT" = "$TESTED_SHA" ] ||
+            { echo "::error::Tag commit changed from $TESTED_SHA to $TAG_COMMIT"; exit 1; }
+          [ "$HEAD_AFTER_PACKAGE" = "$TESTED_SHA" ] ||
+            { echo "::error::HEAD changed during packaging: $HEAD_AFTER_PACKAGE"; exit 1; }
 
-      # Every API call is status-checked. GitHub rejects a duplicate asset name, so replacing
-      # means delete-then-upload, and a silently failed upload would leave a release with no
-      # plugin ZIP while the job reported success. Users installing from the catalog would get
-      # a 404 and nobody would know.
-      - name: Upload Release Asset
+          ASSET="jellyfin-xtream-library_${VERSION}.zip"
+          ZIP="output/$ASSET"
+          SHA256=$(sha256sum "$ZIP" | awk '{print $1}')
+          PACKAGED_SHA="$HEAD_AFTER_PACKAGE"
+
+          [ "$PACKAGED_SHA" = "$TESTED_SHA" ] ||
+            { echo "::error::Packaged SHA differs from tested SHA"; exit 1; }
+
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "packaged_sha=$PACKAGED_SHA" >> "$GITHUB_OUTPUT"
+          echo "Tested SHA: $TESTED_SHA"
+          echo "Packaged SHA: $PACKAGED_SHA"
+          echo "SHA-256: $SHA256"
+
+      - name: Upload verified draft release asset
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.tag.outputs.version }}
-          VERSION: ${{ steps.asmver.outputs.version }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          ASSET: ${{ steps.package.outputs.asset }}
+          ZIP: ${{ steps.package.outputs.zip }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+          TESTED_SHA: ${{ steps.sha.outputs.tested_sha }}
+          PACKAGED_SHA: ${{ steps.package.outputs.packaged_sha }}
           PRERELEASE: ${{ steps.tag.outputs.prerelease }}
         run: |
           set -euo pipefail
-          export ASSET="jellyfin-xtream-library_${VERSION}.zip"
-          ZIP="output/${ASSET}"
           API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          DRAFT_RELEASE_ID=""
+          DRAFT_CREATED=false
+          PUBLISH_ATTEMPTED=false
+          PUBLISHED_CONFIRMED=false
+          MANUAL_RECONCILIATION_REQUIRED=false
+          PUBLISHED=false
 
-          [ -f "$ZIP" ] || { echo "::error::Package $ZIP is missing"; exit 1; }
+          reconcile() {
+            ORIGINAL_EXIT=$?
+            if [ "$PUBLISHED_CONFIRMED" = true ]; then
+              return
+            fi
+            if [ -n "$DRAFT_RELEASE_ID" ]; then
+              MANUAL_RECONCILIATION_REQUIRED=true
+              if [ "$PUBLISH_ATTEMPTED" = true ]; then
+                echo "::warning::A release publication was attempted; release $DRAFT_RELEASE_ID for tag $TAG requires manual reconciliation (workflow exit status $ORIGINAL_EXIT)"
+              elif [ "$DRAFT_CREATED" = true ]; then
+                echo "::warning::Draft release $DRAFT_RELEASE_ID for tag $TAG was preserved; manual reconciliation required (workflow exit status $ORIGINAL_EXIT)"
+              else
+                echo "::warning::Existing draft release $DRAFT_RELEASE_ID for tag $TAG requires manual reconciliation (workflow exit status $ORIGINAL_EXIT)"
+              fi
+            fi
+          }
+          trap reconcile EXIT
 
-          # api <method> <url> [curl args...] -> body on stdout, non-2xx fails the step
           api() {
             local method="$1" url="$2"; shift 2
             local out status
@@ -192,57 +290,128 @@ jobs:
             rm -f "$out"
           }
 
-          # Releases are keyed by tag, assets by numeric version. A 404 here is expected the
-          # first time, so that one call tolerates a non-2xx.
-          RELEASE_ID=$(curl -sS -H "Authorization: token ${GITHUB_TOKEN}" \
-            "${API}/releases/tags/${TAG}" \
-            | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('id',''))")
+          # A tag with an existing public release or asset is never modified.
+          LOOKUP_STATUS=$(curl -sS -o /tmp/release-response.json -w '%{http_code}' \
+            -H "Authorization: token ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${API}/releases/tags/${TAG}")
 
-          if [ -z "$RELEASE_ID" ]; then
-            echo "Release $TAG not found. Creating..."
+          if [ "$LOOKUP_STATUS" = "200" ]; then
+            RELEASE_ID=$(python3 -c "import json; d=json.load(open('/tmp/release-response.json')); print(d.get('id',''))")
+            IS_DRAFT=$(python3 -c "import json; d=json.load(open('/tmp/release-response.json')); print('true' if d.get('draft') else 'false')")
+            if [ "$IS_DRAFT" = "false" ]; then
+              echo "::error::Published release $TAG already exists; published releases are immutable"
+              exit 1
+            fi
+            DRAFT_RELEASE_ID="$RELEASE_ID"
+            echo "Resuming existing draft release $TAG"
+          elif [ "$LOOKUP_STATUS" = "404" ]; then
             if [ "$PRERELEASE" = true ]; then
               RELEASE_NAME="${TAG} — Integration Beta / Real-World Validation Pending"
-              RELEASE_BODY='Integration Beta / Real-World Validation Pending. Automated C# build/test validation has passed. Real-provider EPG, Live-TV/Catch-up, real Jellyfin UI/JS, and Movie/Series smoke validation remain pending. Back up Jellyfin configuration and plugin data before testing.'
+              RELEASE_BODY='Integration Beta / Real-World Validation Pending. Automated C# build/test/JavaScript validation has passed for this exact tag commit. Real-provider and real-Jellyfin runtime validation remain pending.'
             else
               RELEASE_NAME="$TAG"
               RELEASE_BODY=''
             fi
             export TAG RELEASE_NAME RELEASE_BODY PRERELEASE
-            RELEASE_ID=$(api POST "${API}/releases" \
+            DRAFT_RELEASE_ID=$(api POST "${API}/releases" \
               -H "Content-Type: application/json" \
-              -d "$(python3 -c 'import json,os; print(json.dumps({"tag_name":os.environ["TAG"],"name":os.environ["RELEASE_NAME"],"body":os.environ["RELEASE_BODY"],"draft":False,"prerelease":os.environ["PRERELEASE"] == "true"}))')" \
-              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('id',''))")
+              -d "$(python3 -c 'import json,os; print(json.dumps({"tag_name":os.environ["TAG"],"name":os.environ["RELEASE_NAME"],"body":os.environ["RELEASE_BODY"],"draft":True,"prerelease":os.environ["PRERELEASE"] == "true"}))')" \
+              | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('id',''))")
+            [ -n "$DRAFT_RELEASE_ID" ] || { echo "::error::Draft release creation returned no ID"; exit 1; }
+            DRAFT_CREATED=true
+            echo "Created draft release $TAG ($DRAFT_RELEASE_ID)"
           else
-            api PATCH "${API}/releases/${RELEASE_ID}" \
-              -H "Content-Type: application/json" \
-              -d "{\"prerelease\":${PRERELEASE}}" > /dev/null
+            echo "::error::Release lookup returned HTTP $LOOKUP_STATUS"
+            exit 1
           fi
 
-          [ -n "$RELEASE_ID" ] || { echo "::error::Could not resolve a release id for $TAG"; exit 1; }
-          echo "Release ID: $RELEASE_ID"
+          ASSETS=$(api GET "${API}/releases/${DRAFT_RELEASE_ID}/assets")
+          EXISTING_ASSET_ID=$(ASSETS="$ASSETS" ASSET="$ASSET" python3 -c 'import json,os; a=json.loads(os.environ["ASSETS"]); print(next((str(x["id"]) for x in a if x["name"] == os.environ["ASSET"]), ""))')
 
-          EXISTING_ASSET_ID=$(api GET "${API}/releases/${RELEASE_ID}/assets" \
-            | python3 -c "import sys,json,os; a=json.load(sys.stdin); n=os.environ['ASSET']; print(next((x['id'] for x in a if x['name']==n), ''))")
           if [ -n "$EXISTING_ASSET_ID" ]; then
-            echo "Deleting existing asset $EXISTING_ASSET_ID ($ASSET)"
-            api DELETE "${API}/releases/assets/${EXISTING_ASSET_ID}" > /dev/null
+            download_status=$(curl -sS -L -o /tmp/existing-asset -w '%{http_code}' \
+              -H "Authorization: token ${GITHUB_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              "${API}/releases/assets/${EXISTING_ASSET_ID}")
+            [ "$download_status" = "200" ] ||
+              { echo "::error::Existing draft asset download returned HTTP $download_status"; exit 1; }
+            [ -s /tmp/existing-asset ] ||
+              { echo "::error::Existing draft asset download was empty"; exit 1; }
+            EXISTING_SHA=$(sha256sum /tmp/existing-asset | awk '{print $1}')
+            if [ "$EXISTING_SHA" != "$SHA256" ]; then
+              echo "::error::Existing draft asset differs from the newly built artifact"
+              exit 1
+            fi
+            echo "Existing draft asset checksum matches $SHA256"
+          else
+            api POST "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${DRAFT_RELEASE_ID}/assets?name=${ASSET}" \
+              -H "Content-Type: application/zip" \
+              --data-binary @"${ZIP}" >/dev/null
           fi
 
-          echo "Uploading $ASSET"
-          api POST "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${ASSET}" \
-            -H "Content-Type: application/zip" \
-            --data-binary @"${ZIP}" > /dev/null
+          ASSETS=$(api GET "${API}/releases/${DRAFT_RELEASE_ID}/assets")
+          ASSET_ID=$(ASSETS="$ASSETS" ASSET="$ASSET" python3 -c 'import json,os; a=json.loads(os.environ["ASSETS"]); print(next((str(x["id"]) for x in a if x["name"] == os.environ["ASSET"]), ""))')
+          [ -n "$ASSET_ID" ] || { echo "::error::Required asset is not attached to draft"; exit 1; }
 
-          # Confirm it is actually attached, so a release can never be published assetless.
-          api GET "${API}/releases/${RELEASE_ID}/assets" \
-            | python3 -c "
-          import sys, json, os
-          assets = json.load(sys.stdin)
-          name = os.environ['ASSET']
-          match = next((a for a in assets if a['name'] == name), None)
-          if match is None:
-              sys.exit(f'::error::{name} is not attached to the release after upload')
-          if match.get('state') != 'uploaded':
-              sys.exit(f\"::error::{name} is in state {match.get('state')}, not 'uploaded'\")
-          print(f\"{name} attached, {match['size']} bytes\")
-          "
+          download_status=$(curl -sS -L -o /tmp/uploaded-asset -w '%{http_code}' \
+            -H "Authorization: token ${GITHUB_TOKEN}" \
+            -H "Accept: application/octet-stream" \
+            "${API}/releases/assets/${ASSET_ID}")
+          [ "$download_status" = "200" ] ||
+            { echo "::error::Uploaded asset download returned HTTP $download_status"; exit 1; }
+          [ -s /tmp/uploaded-asset ] ||
+            { echo "::error::Uploaded asset download was empty"; exit 1; }
+          UPLOADED_SHA=$(sha256sum /tmp/uploaded-asset | awk '{print $1}')
+          if [ "$UPLOADED_SHA" != "$SHA256" ]; then
+            echo "::error::Uploaded asset SHA-256 $UPLOADED_SHA differs from local $SHA256"
+            exit 1
+          fi
+
+          PRE_PATCH_STATUS=$(curl -sS -o /tmp/pre-patch-release.json -w '%{http_code}' \
+            -H "Authorization: token ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${API}/releases/${DRAFT_RELEASE_ID}")
+          [ "$PRE_PATCH_STATUS" = "200" ] ||
+            { echo "::error::Pre-PATCH release lookup returned HTTP $PRE_PATCH_STATUS"; exit 1; }
+          PRE_PATCH_TAG=$(python3 -c "import json; d=json.load(open('/tmp/pre-patch-release.json')); print(d.get('tag_name',''))")
+          PRE_PATCH_DRAFT=$(python3 -c "import json; d=json.load(open('/tmp/pre-patch-release.json')); print('true' if d.get('draft') else 'false')")
+          [ "$PRE_PATCH_TAG" = "$TAG" ] ||
+            { echo "::error::Pre-PATCH release tag $PRE_PATCH_TAG differs from $TAG"; exit 1; }
+          [ "$PRE_PATCH_DRAFT" = "true" ] ||
+            { echo "::error::Pre-PATCH release is not a draft"; exit 1; }
+
+          PUBLISH_ATTEMPTED=true
+          api PATCH "${API}/releases/${DRAFT_RELEASE_ID}" \
+            -H "Content-Type: application/json" \
+            -d "{\"draft\":false,\"prerelease\":${PRERELEASE}}" >/dev/null
+
+          release_status=$(curl -sS -o /tmp/published-release.json -w '%{http_code}' \
+            -H "Authorization: token ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${API}/releases/${DRAFT_RELEASE_ID}")
+          [ "$release_status" = "200" ] ||
+            { echo "::error::Published release metadata lookup returned HTTP $release_status"; exit 1; }
+
+          RELEASED_TAG=$(python3 -c "import json; d=json.load(open('/tmp/published-release.json')); print(d.get('tag_name',''))")
+          RELEASE_DRAFT=$(python3 -c "import json; d=json.load(open('/tmp/published-release.json')); print('true' if d.get('draft') else 'false')")
+          RELEASE_PRERELEASE=$(python3 -c "import json; d=json.load(open('/tmp/published-release.json')); print('true' if d.get('prerelease') else 'false')")
+          [ "$RELEASED_TAG" = "$TAG" ] ||
+            { echo "::error::Published release tag $RELEASED_TAG differs from $TAG"; exit 1; }
+          [ "$RELEASE_DRAFT" = "false" ] ||
+            { echo "::error::Published release remains a draft"; exit 1; }
+          [ "$RELEASE_PRERELEASE" = "$PRERELEASE" ] ||
+            { echo "::error::Published prerelease classification differs from $PRERELEASE"; exit 1; }
+
+          ASSETS=$(api GET "${API}/releases/${DRAFT_RELEASE_ID}/assets")
+          ASSET_ID=$(ASSETS="$ASSETS" ASSET="$ASSET" python3 -c 'import json,os; a=json.loads(os.environ["ASSETS"]); print(next((str(x["id"]) for x in a if x["name"] == os.environ["ASSET"]), ""))')
+          [ -n "$ASSET_ID" ] ||
+            { echo "::error::Published release does not contain required asset $ASSET"; exit 1; }
+
+          PUBLISHED_CONFIRMED=true
+          PUBLISHED=true
+
+          echo "Released SHA: $TESTED_SHA"
+          echo "Packaged SHA: $PACKAGED_SHA"
+          echo "SHA-256: $SHA256"
+          echo "Published draft release $TAG"

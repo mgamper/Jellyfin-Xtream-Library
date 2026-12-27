@@ -15,6 +15,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -36,6 +37,9 @@ namespace Jellyfin.Xtream.Library.Client;
 /// </summary>
 internal static class RequestGate
 {
+    internal const int MaxRetryDelayMs = 60000;
+    internal const int MaxHostCooldownMs = 3600000;
+
     private static readonly ConcurrentDictionary<string, Slot> Slots = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -46,34 +50,56 @@ internal static class RequestGate
     internal static AsyncLocal<Func<TimeSpan, CancellationToken, Task>?> SleepOverride { get; } = new();
 
     /// <summary>
-    /// Waits until a request to <paramref name="uri"/>'s host may start, and reserves that start.
+    /// Starts a request when its host is ready, then awaits its response outside the host lock.
     /// </summary>
     /// <param name="uri">The request address; only its host and port are used.</param>
     /// <param name="delayMs">Minimum gap between request starts to this host.</param>
+    /// <param name="start">Starts the request without waiting for its response.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A task that completes when the request may be sent.</returns>
-    public static async Task WaitTurnAsync(Uri uri, int delayMs, CancellationToken cancellationToken)
+    /// <typeparam name="T">The response type.</typeparam>
+    /// <returns>The response from the started request.</returns>
+    public static async Task<T> SendAsync<T>(Uri uri, int delayMs, Func<Task<T>> start, CancellationToken cancellationToken)
     {
         var slot = Slots.GetOrAdd(uri.Authority, _ => new Slot());
 
-        // The turn is claimed on waking, against the clock, not reserved in advance. Reserving
-        // start times up front and sleeping until them looked equivalent, but timers fire late
-        // on a busy machine, and every sleeper whose slot had passed then woke together and sent
-        // at once: CI measured two starts 0.03 ms apart. Claiming on waking turns a late timer
-        // into a later start instead of a burst.
         while (true)
         {
-            TimeSpan wait;
+            cancellationToken.ThrowIfCancellationRequested();
+            TimeSpan wait = default;
+            Task<T>? pending = null;
             lock (slot)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var now = DateTime.UtcNow;
-                if (slot.NextStartUtc <= now)
+                var policyStart = slot.LastStartUtc.AddMilliseconds(Math.Max(delayMs, 0));
+                var nextStart = slot.NextStartUtc > policyStart ? slot.NextStartUtc : policyStart;
+                if (nextStart <= now)
                 {
-                    slot.NextStartUtc = now.AddMilliseconds(Math.Max(delayMs, 0));
-                    return;
+                    try
+                    {
+                        pending = start();
+                    }
+                    finally
+                    {
+                        // Measure from dispatch, not admission: the caller can be descheduled
+                        // between claiming a turn and entering HttpClient.
+                        slot.LastStartUtc = DateTime.UtcNow;
+                        var next = slot.LastStartUtc.AddMilliseconds(Math.Max(delayMs, 0));
+                        if (next > slot.NextStartUtc)
+                        {
+                            slot.NextStartUtc = next;
+                        }
+                    }
                 }
+                else
+                {
+                    wait = nextStart - now;
+                }
+            }
 
-                wait = slot.NextStartUtc - now;
+            if (pending != null)
+            {
+                return await pending.ConfigureAwait(false);
             }
 
             var sleep = SleepOverride.Value ?? Task.Delay;
@@ -101,8 +127,22 @@ internal static class RequestGate
         }
     }
 
+    internal static TimeSpan? GetRetryAfterDelay(HttpResponseMessage response)
+    {
+        var retryAfter = response.Headers.RetryAfter;
+        return retryAfter?.Delta ?? (retryAfter?.Date - DateTimeOffset.UtcNow);
+    }
+
+    internal static int GetRetryDelayMilliseconds(TimeSpan? retryAfter, int fallbackMs)
+    {
+        var requestedMs = Math.Ceiling(Math.Max(0, retryAfter?.TotalMilliseconds ?? 0));
+        return Math.Max(fallbackMs, (int)Math.Min(requestedMs, MaxHostCooldownMs));
+    }
+
     private sealed class Slot
     {
         public DateTime NextStartUtc { get; set; }
+
+        public DateTime LastStartUtc { get; set; }
     }
 }

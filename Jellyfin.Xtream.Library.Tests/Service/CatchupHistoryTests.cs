@@ -12,6 +12,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
@@ -192,6 +194,21 @@ public sealed class CatchupHistoryStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task QualifiedHistoryDoesNotReadOrMigrateLegacyHistory()
+    {
+        var oldEntry = HoursAgo(3, 2, "legacy");
+        await _store.RecordAsync([Pull(7, oldEntry)], DateTimeOffset.UtcNow, false, CancellationToken.None);
+        var newKey = "h2-" + new string('a', 64);
+        var newEntry = HoursAgo(1, 0, "new");
+        var merged = await _store.RecordAndLoadAsync(
+            new CatchupHistoryPull(newKey, 7, 3, [newEntry]), DateTimeOffset.UtcNow, CancellationToken.None);
+
+        merged.Select(entry => entry.Title).Should().Equal("new");
+        (await _store.LoadAsync(Key, 7, CancellationToken.None)).Select(entry => entry.Title).Should().Equal("legacy");
+        (await _store.LoadAsync(newKey, 7, CancellationToken.None)).Select(entry => entry.Title).Should().Equal("new");
+    }
+
+    [Fact]
     public async Task AnUnchangedGuideIsNotRewritten()
     {
         var pull = Pull(7, HoursAgo(3, 2, "a"));
@@ -246,17 +263,17 @@ public sealed class CatchupHistoryStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task StaleFilesAreSweptOnlyWhenAsked()
+    public async Task RecordingDoesNotDeleteRecentHistoryBasedOnFileAge()
     {
         await _store.RecordAsync(new[] { Pull(9, HoursAgo(3, 2, "a")) }, DateTimeOffset.UtcNow, false, CancellationToken.None);
         var path = Path.Combine(_root, CatchupHistoryStore.FileName(Key, 9));
-        File.SetLastWriteTimeUtc(path, DateTime.UtcNow - CatchupHistoryStore.StaleFileAge - TimeSpan.FromDays(1));
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-40));
 
         await _store.RecordAsync(Array.Empty<CatchupHistoryPull>(), DateTimeOffset.UtcNow, false, CancellationToken.None);
         File.Exists(path).Should().BeTrue();
 
         await _store.RecordAsync(Array.Empty<CatchupHistoryPull>(), DateTimeOffset.UtcNow, true, CancellationToken.None);
-        File.Exists(path).Should().BeFalse();
+        File.Exists(path).Should().BeTrue();
     }
 
     [Fact]
@@ -304,7 +321,77 @@ public sealed class CatchupHistoryStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task ATemporaryFileLeftBehindIsSwept()
+    public async Task CancellationDuringHistoryWriteRemovesOnlyItsOwnedTemporaryFile()
+    {
+        var stored = HoursAgo(2, 1, "stored");
+        var incoming = stored with { Title = "incoming" };
+        await WriteHistoryAsync(Key, 7, stored);
+        var historyPath = Path.Combine(_root, CatchupHistoryStore.FileName(Key, 7));
+        var originalHistory = await File.ReadAllTextAsync(historyPath);
+        var unrelatedTemporary = Path.Combine(_root, CatchupHistoryStore.FileName(Key, 8) + ".tmp");
+        await File.WriteAllTextAsync(unrelatedTemporary, "not owned by this write");
+
+        var writeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var store = new CatchupHistoryStore(
+            _root,
+            NullLogger.Instance,
+            async (stream, contents, cancellationToken) =>
+            {
+                await stream.WriteAsync(Encoding.UTF8.GetBytes(contents), cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+                writeStarted.TrySetResult();
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            });
+        using var cancellation = new CancellationTokenSource();
+
+        var recording = store.RecordAndLoadAsync(
+            new CatchupHistoryPull(Key, 7, 3, [incoming]),
+            DateTimeOffset.UtcNow,
+            cancellation.Token);
+        await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        (await File.ReadAllTextAsync(historyPath)).Should().Be(originalHistory, "the current history remains intact before the atomic replacement");
+        cancellation.Cancel();
+        await FluentActions.Awaiting(() => recording).Should().ThrowAsync<OperationCanceledException>();
+
+        (await File.ReadAllTextAsync(historyPath)).Should().Be(originalHistory, "cancellation must not replace the last valid history");
+        Directory.GetFiles(_root, "*.tmp").Select(Path.GetFileName)
+            .Should().ContainSingle().Which.Should().Be(Path.GetFileName(unrelatedTemporary));
+    }
+
+    [Fact]
+    public async Task FailedHistoryWriteRemovesOnlyItsOwnedTemporaryFileAndPreservesPreviousHistory()
+    {
+        var stored = HoursAgo(2, 1, "stored");
+        var incoming = stored with { Title = "incoming" };
+        await WriteHistoryAsync(Key, 7, stored);
+        var historyPath = Path.Combine(_root, CatchupHistoryStore.FileName(Key, 7));
+        var originalHistory = await File.ReadAllTextAsync(historyPath);
+        var unrelatedTemporary = Path.Combine(_root, CatchupHistoryStore.FileName(Key, 8) + ".tmp");
+        await File.WriteAllTextAsync(unrelatedTemporary, "not owned by this write");
+
+        using var store = new CatchupHistoryStore(
+            _root,
+            NullLogger.Instance,
+            async (stream, contents, cancellationToken) =>
+            {
+                await stream.WriteAsync(Encoding.UTF8.GetBytes(contents), cancellationToken);
+                await stream.FlushAsync(cancellationToken);
+                throw new IOException("Synthetic write failure.");
+            });
+
+        await store.RecordAndLoadAsync(
+            new CatchupHistoryPull(Key, 7, 3, [incoming]),
+            DateTimeOffset.UtcNow,
+            CancellationToken.None);
+
+        (await File.ReadAllTextAsync(historyPath)).Should().Be(originalHistory);
+        Directory.GetFiles(_root, "*.tmp").Select(Path.GetFileName)
+            .Should().ContainSingle().Which.Should().Be(Path.GetFileName(unrelatedTemporary));
+    }
+
+    [Fact]
+    public async Task ATemporaryFileLeftBehindIsNotSweptByRecording()
     {
         await _store.RecordAsync(new[] { Pull(9, HoursAgo(3, 2, "a")) }, DateTimeOffset.UtcNow, false, CancellationToken.None);
         var tmp = Path.Combine(_root, CatchupHistoryStore.FileName(Key, 10) + ".tmp");
@@ -313,9 +400,210 @@ public sealed class CatchupHistoryStoreTests : IDisposable
 
         await _store.RecordAsync(Array.Empty<CatchupHistoryPull>(), DateTimeOffset.UtcNow, true, CancellationToken.None);
 
-        File.Exists(tmp).Should().BeFalse();
+        File.Exists(tmp).Should().BeTrue();
         File.Exists(Path.Combine(_root, CatchupHistoryStore.FileName(Key, 9))).Should().BeTrue("a recent history file is not stale");
     }
+
+    [Theory]
+    [InlineData(2025, 3, 31)]
+    [InlineData(2025, 10, 27)]
+    public async Task CleanupUsesActiveHorizonAndPreservesFutureAndSpanningProgrammes(int year, int month, int day)
+    {
+        var now = new DateTimeOffset(year, month, day, 12, 0, 0, TimeSpan.Zero);
+        var zone = TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin");
+        long horizon = CatchupPlanner.ArchiveHorizonUtc(2, zone, now).ToUnixTimeSeconds();
+        var key = "h2-" + new string('a', 64);
+        var expired = new CatchupHistoryEntry(horizon - 100, horizon, "expired", string.Empty);
+        var spanning = new CatchupHistoryEntry(horizon - 100, horizon + 1, "spanning", string.Empty);
+        var future = new CatchupHistoryEntry(now.AddDays(1).ToUnixTimeSeconds(), now.AddDays(1).AddHours(1).ToUnixTimeSeconds(), "future", string.Empty);
+        await WriteHistoryAsync(key, 7, expired, spanning, future);
+        var active = Active(key, 7, 2);
+
+        await _store.CleanupAsync(active, now, zone, change => change(), CancellationToken.None);
+
+        (await _store.LoadAsync(key, 7, CancellationToken.None)).Select(entry => entry.Title)
+            .Should().Equal("spanning", "future");
+    }
+
+    [Fact]
+    public async Task CleanupUsesThirtyDayFallbackForLegacyAndOrphanedHistory()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var horizon = CatchupPlanner.ArchiveHorizonUtc(30, TimeZoneInfo.Local, now).ToUnixTimeSeconds();
+        var orphan = "h2-" + new string('b', 64);
+        var old = new CatchupHistoryEntry(horizon - 10, horizon, "old", string.Empty);
+        var recent = new CatchupHistoryEntry(horizon, horizon + 10, "recent", string.Empty);
+        await WriteHistoryAsync(Key, 1, old);
+        await WriteHistoryAsync(orphan, 2, old, recent);
+        await WriteHistoryAsync(orphan, 3, old);
+
+        await _store.CleanupAsync(new Dictionary<string, IReadOnlyDictionary<int, int>?>(), now, TimeZoneInfo.Local, change => change(), CancellationToken.None);
+
+        File.Exists(Path.Combine(_root, CatchupHistoryStore.FileName(Key, 1))).Should().BeFalse();
+        File.Exists(Path.Combine(_root, CatchupHistoryStore.FileName(orphan, 3))).Should().BeFalse();
+        (await _store.LoadAsync(orphan, 2, CancellationToken.None)).Should().Equal(recent);
+    }
+
+    [Fact]
+    public async Task CleanupPreservesActiveProviderWhenCatalogIsUnavailable()
+    {
+        var key = "h2-" + new string('a', 64);
+        var now = DateTimeOffset.UtcNow;
+        var old = new CatchupHistoryEntry(now.AddDays(-40).ToUnixTimeSeconds(), now.AddDays(-39).ToUnixTimeSeconds(), "old", string.Empty);
+        await WriteHistoryAsync(key, 7, old);
+        var active = new Dictionary<string, IReadOnlyDictionary<int, int>?> { [key] = null };
+
+        await _store.CleanupAsync(active, now, TimeZoneInfo.Local, change => change(), CancellationToken.None);
+
+        (await _store.LoadAsync(key, 7, CancellationToken.None)).Should().Equal(old);
+    }
+
+    [Fact]
+    public async Task CleanupPreservesMalformedUnsupportedUnrelatedAndLinkedFiles()
+    {
+        Directory.CreateDirectory(_root);
+        var key = "h2-" + new string('c', 64);
+        var files = new Dictionary<string, string>
+        {
+            [CatchupHistoryStore.FileName(key, 1)] = "{broken",
+            [CatchupHistoryStore.FileName(key, 2)] = "{\"Version\":2,\"Programmes\":[]}",
+            [CatchupHistoryStore.FileName(key, 3)] = "{\"Version\":1,\"Programmes\":[{\"Start\":2,\"Stop\":1,\"Title\":\"x\",\"Description\":\"\"}]}",
+            [CatchupHistoryStore.FileName(key, 4)] = "{\"Version\":1,\"Programmes\":[{\"Start\":\"1\",\"Stop\":2,\"Title\":\"x\",\"Description\":\"\"}]}",
+            [CatchupHistoryStore.FileName(key, 5)] = "{\"Version\":1,\"Programmes\":[],\"Extra\":true}",
+            [CatchupHistoryStore.FileName(key, 6)] = "{\"Version\":1,\"Programmes\":[{\"Start\":-9223372036854775808,\"Stop\":2,\"Title\":\"x\",\"Description\":\"\"}]}",
+            [key + "_07.json"] = "{\"Version\":1,\"Programmes\":[]}",
+            ["unrelated.json"] = "{\"Version\":1,\"Programmes\":[]}",
+            [CatchupHistoryStore.FileName(key, 8) + ".tmp"] = "{}",
+        };
+        foreach (var (name, contents) in files)
+        {
+            await File.WriteAllTextAsync(Path.Combine(_root, name), contents);
+        }
+
+        var target = Path.Combine(_root, "target.txt");
+        await File.WriteAllTextAsync(target, "{\"Version\":1,\"Programmes\":[]}");
+        var link = Path.Combine(_root, CatchupHistoryStore.FileName(key, 9));
+        File.CreateSymbolicLink(link, target);
+
+        await _store.CleanupAsync(new Dictionary<string, IReadOnlyDictionary<int, int>?>(), DateTimeOffset.UtcNow, TimeZoneInfo.Local, change => change(), CancellationToken.None);
+
+        foreach (var (name, contents) in files)
+        {
+            (await File.ReadAllTextAsync(Path.Combine(_root, name))).Should().Be(contents);
+        }
+
+        File.Exists(link).Should().BeTrue();
+        (await File.ReadAllTextAsync(target)).Should().Be("{\"Version\":1,\"Programmes\":[]}");
+    }
+
+    [Fact]
+    public async Task CleanupDoesNotTraverseLinkedHistoryDirectory()
+    {
+        Directory.CreateDirectory(_root);
+        var target = Path.Combine(_root, "target");
+        Directory.CreateDirectory(target);
+        var linked = Path.Combine(_root, "linked");
+        Directory.CreateSymbolicLink(linked, target);
+        var path = Path.Combine(target, CatchupHistoryStore.FileName(Key, 1));
+        await File.WriteAllTextAsync(path, "{\"Version\":1,\"Programmes\":[]}");
+        using var store = new CatchupHistoryStore(linked, NullLogger.Instance);
+
+        await store.CleanupAsync(new Dictionary<string, IReadOnlyDictionary<int, int>?>(), DateTimeOffset.UtcNow, TimeZoneInfo.Local, change => change(), CancellationToken.None);
+
+        File.Exists(path).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task CleanupExaminesAtMostOneHundredCandidatesPerPassAndContinues()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var expired = new CatchupHistoryEntry(now.AddDays(-40).ToUnixTimeSeconds(), now.AddDays(-39).ToUnixTimeSeconds(), "old", string.Empty);
+        for (int i = 0; i < 105; i++)
+        {
+            await WriteHistoryAsync(Key, i, expired);
+        }
+
+        var active = new Dictionary<string, IReadOnlyDictionary<int, int>?>();
+        await _store.CleanupAsync(active, now, TimeZoneInfo.Local, change => change(), CancellationToken.None);
+        Directory.GetFiles(_root, "*.json").Should().HaveCount(5);
+        await _store.CleanupAsync(active, now, TimeZoneInfo.Local, change => change(), CancellationToken.None);
+        Directory.GetFiles(_root, "*.json").Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task CleanupAndWriterSerializeAndWaitingCleanupCanBeCancelled()
+    {
+        var key = "h2-" + new string('d', 64);
+        var now = DateTimeOffset.UtcNow;
+        var old = new CatchupHistoryEntry(now.AddDays(-10).ToUnixTimeSeconds(), now.AddDays(-9).ToUnixTimeSeconds(), "old", string.Empty);
+        var recent = new CatchupHistoryEntry(now.AddHours(-2).ToUnixTimeSeconds(), now.AddHours(-1).ToUnixTimeSeconds(), "recent", string.Empty);
+        await WriteHistoryAsync(key, 7, old, recent);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var cleanup = Task.Run(() => _store.CleanupAsync(Active(key, 7, 3), now, TimeZoneInfo.Local, change =>
+        {
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10)))
+            {
+                throw new TimeoutException("Cleanup barrier timed out.");
+            }
+
+            change();
+        }, CancellationToken.None));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var fresh = new CatchupHistoryEntry(now.ToUnixTimeSeconds(), now.AddHours(1).ToUnixTimeSeconds(), "fresh", string.Empty);
+            var writer = _store.RecordAndLoadAsync(new CatchupHistoryPull(key, 7, 3, [fresh]), now, CancellationToken.None);
+            writer.IsCompleted.Should().BeFalse();
+            using var cancelled = new CancellationTokenSource();
+            var waiting = _store.CleanupAsync(Active(key, 7, 3), now, TimeZoneInfo.Local, change => change(), cancelled.Token);
+            cancelled.Cancel();
+            await FluentActions.Awaiting(() => waiting).Should().ThrowAsync<OperationCanceledException>();
+            release.Set();
+            await cleanup;
+            (await writer).Select(entry => entry.Title).Should().Equal("recent", "fresh");
+            (await _store.LoadAsync(key, 7, CancellationToken.None)).Select(entry => entry.Title).Should().Equal("recent", "fresh");
+        }
+        finally
+        {
+            release.Set();
+        }
+    }
+
+    [Fact]
+    public async Task CleanupDoesNotPublishAfterCancellationAndRemovesItsTemporaryFile()
+    {
+        var key = "h2-" + new string('e', 64);
+        var now = DateTimeOffset.UtcNow;
+        var old = new CatchupHistoryEntry(now.AddDays(-10).ToUnixTimeSeconds(), now.AddDays(-9).ToUnixTimeSeconds(), "old", string.Empty);
+        var recent = new CatchupHistoryEntry(now.AddHours(-2).ToUnixTimeSeconds(), now.AddHours(-1).ToUnixTimeSeconds(), "recent", string.Empty);
+        await WriteHistoryAsync(key, 7, old, recent);
+        var path = Path.Combine(_root, CatchupHistoryStore.FileName(key, 7));
+        var original = await File.ReadAllTextAsync(path);
+        using var cancellation = new CancellationTokenSource();
+
+        await FluentActions.Awaiting(() => _store.CleanupAsync(
+            Active(key, 7, 3), now, TimeZoneInfo.Local, change =>
+            {
+                cancellation.Cancel();
+                cancellation.Token.ThrowIfCancellationRequested();
+                change();
+            }, cancellation.Token)).Should().ThrowAsync<OperationCanceledException>();
+
+        (await File.ReadAllTextAsync(path)).Should().Be(original);
+        Directory.GetFiles(_root, "*.tmp").Should().BeEmpty();
+    }
+
+    private async Task WriteHistoryAsync(string providerKey, int streamId, params CatchupHistoryEntry[] entries)
+    {
+        Directory.CreateDirectory(_root);
+        var path = Path.Combine(_root, CatchupHistoryStore.FileName(providerKey, streamId));
+        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new CatchupHistoryFile { Version = 1, Programmes = entries.ToList() }));
+    }
+
+    private static Dictionary<string, IReadOnlyDictionary<int, int>?> Active(string providerKey, int streamId, int days)
+        => new() { [providerKey] = new Dictionary<int, int> { [streamId] = days } };
 
     [Theory]
     [InlineData("Test")]
@@ -355,6 +643,34 @@ public class CatchupHistoryCollectorTests
         TvArchive = archive,
         TvArchiveDuration = duration,
     };
+
+    [Fact]
+    public void IdentityIncludesProviderIdAndCredentialsAndSurvivesReorder()
+    {
+        var config = Config();
+        var first = config.Providers[0];
+        var second = TestDataBuilder.CreateProviderConfig(baseUrl: first.BaseUrl, username: first.Username, password: first.Password);
+        config.Providers.Add(second);
+        var initial = LiveTvService.BuildCatchupProviderIdentities(config);
+        initial[0].Should().NotBe(initial[1]);
+        config.Providers.Reverse();
+        var reversed = LiveTvService.BuildCatchupProviderIdentities(config);
+        reversed[0].Should().Be(initial[1]);
+        reversed[1].Should().Be(initial[0]);
+        first.Password = "different-password";
+        LiveTvService.BuildCatchupProviderIdentities(config)[1].Should().NotBe(initial[0]);
+    }
+
+    [Fact]
+    public void DuplicateProviderIdsCannotCreateCatchupIdentity()
+    {
+        var config = Config();
+        var second = TestDataBuilder.CreateProviderConfig();
+        second.ProviderId = config.Providers[0].ProviderId;
+        config.Providers.Add(second);
+        FluentActions.Invoking(() => LiveTvService.BuildCatchupProviderIdentities(config))
+            .Should().Throw<InvalidOperationException>();
+    }
 
     [Fact]
     public void NothingIsRecordedWhileCatchupBrowsingIsOff()
@@ -517,7 +833,7 @@ public sealed class CatchupHistoryXmltvTests : IDisposable
         }
     }
 
-    private static string ProviderKey => LiveTvService.BuildProviderFingerprints(Plugin.Instance.Configuration)[0];
+    private static string ProviderKey => LiveTvService.BuildCatchupProviderIdentities(Plugin.Instance.Configuration)[0];
 
     private static string XmltvTime(DateTimeOffset t) => t.UtcDateTime.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture) + " +0000";
 
@@ -666,7 +982,7 @@ public sealed class CatchupHistoryXmltvTests : IDisposable
         Plugin.Instance.Configuration.Providers.Add(providerB);
         var baseUrlA = providerA.BaseUrl;
         var baseUrlB = providerB.BaseUrl;
-        var providerKeyB = LiveTvService.BuildProviderFingerprints(Plugin.Instance.Configuration)[1];
+        var providerKeyB = LiveTvService.BuildCatchupProviderIdentities(Plugin.Instance.Configuration)[1];
 
         _client
             .Setup(c => c.GetAllLiveStreamsAsync(It.Is<ConnectionInfo>(conn => conn.BaseUrl == baseUrlA), It.IsAny<CancellationToken>()))

@@ -167,6 +167,99 @@ public class RequestGateTests
         GapsBetween(starts).Should().OnlyContain(gap => gap >= 50 - Slack);
     }
 
+    [Fact]
+    public async Task DelayedCallerBeforeDispatch_DoesNotCompressRequestStarts()
+    {
+        var host = UniqueHost();
+        var starts = new ConcurrentBag<double>();
+        var clock = Stopwatch.StartNew();
+        using var release = new ManualResetEventSlim();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new RecordingHandler(_ =>
+        {
+            starts.Add(clock.Elapsed.TotalMilliseconds);
+            release.Set();
+            return (HttpStatusCode.OK, "{}");
+        });
+        var client = new XtreamClient(new HttpClient(handler), new BlockingAttemptLogger(blocked, release))
+        {
+            RequestDelayMs = 250,
+        };
+        client.UpdateUserAgent(null);
+        var connection = new ConnectionInfo(host, "u", "p");
+
+        var first = Task.Run(() => client.GetVodInfoAsync(connection, 1, CancellationToken.None));
+        try
+        {
+            await blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await client.GetVodInfoAsync(connection, 2, CancellationToken.None);
+            await first.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        starts.Should().HaveCount(2);
+        GapsBetween(starts).Should().OnlyContain(gap => gap >= 250 - Slack);
+    }
+
+    [Fact]
+    public async Task PendingResponse_DoesNotBlockAnotherStart()
+    {
+        var uri = new Uri(UniqueHost());
+        var response = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = RequestGate.SendAsync(uri, 0, () => response.Task, CancellationToken.None);
+        var second = RequestGate.SendAsync(uri, 0, () => Task.FromResult(2), CancellationToken.None);
+
+        (await second.WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(2);
+        first.IsCompleted.Should().BeFalse();
+        response.SetResult(1);
+        (await first).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task MixedPolicies_ArrivingRequestRespectsItsOwnDelay()
+    {
+        var uri = new Uri(UniqueHost());
+        var sleeping = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        await RequestGate.SendAsync(uri, 50, () => Task.FromResult(1), CancellationToken.None);
+        RequestGate.SleepOverride.Value = (wait, ct) =>
+        {
+            sleeping.TrySetResult(wait);
+            return Task.Delay(Timeout.Infinite, ct);
+        };
+        try
+        {
+            var request = RequestGate.SendAsync(uri, 1000, () => Task.FromResult(2), cancellation.Token);
+            var wait = await sleeping.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            await FluentActions.Awaiting(() => request).Should().ThrowAsync<OperationCanceledException>();
+            wait.Should().BeGreaterThan(TimeSpan.FromMilliseconds(800));
+        }
+        finally
+        {
+            RequestGate.SleepOverride.Value = null;
+        }
+    }
+
+    [Fact]
+    public async Task AlreadyCancelledTurn_DoesNotStartRequest()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var starts = 0;
+        var send = () => RequestGate.SendAsync(new Uri(UniqueHost()), 0, () =>
+        {
+            starts++;
+            return Task.FromResult(1);
+        }, cts.Token);
+
+        await FluentActions.Awaiting(send).Should().ThrowAsync<OperationCanceledException>();
+        starts.Should().Be(0);
+    }
+
     private static string UniqueHost() => $"http://gate-{Guid.NewGuid():N}.test";
 
     private static IEnumerable<double> GapsBetween(IEnumerable<double> starts)
@@ -199,6 +292,28 @@ public class RequestGateTests
             {
                 Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json"),
             });
+        }
+    }
+
+    private sealed class BlockingAttemptLogger(TaskCompletionSource blocked, ManualResetEventSlim release) : ILogger<XtreamClient>
+    {
+        private int _attempts;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (formatter(state, exception).StartsWith("Waiting to send Xtream provider HTTP attempt", StringComparison.Ordinal)
+                && Interlocked.Increment(ref _attempts) == 1)
+            {
+                blocked.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(5)))
+                {
+                    throw new TimeoutException("The first request was not released.");
+                }
+            }
         }
     }
 }

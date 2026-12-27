@@ -15,8 +15,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Xtream.Library.Client.Models;
@@ -131,10 +134,10 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
     /// <returns>The cache key. Never null, since Jellyfin concatenates it unguarded.</returns>
     public string GetCacheKey(string? userId)
     {
-        var config = Plugin.Instance.Configuration;
+        var config = LiveTvService.CloneProjectionConfiguration(Plugin.Instance.Configuration);
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{DateTime.UtcNow:yyyyMMdd}-{config.CatchupDays}");
+            $"{DateTime.UtcNow:yyyyMMdd}-{CatchupScope(config)}");
     }
 
     /// <inheritdoc />
@@ -158,6 +161,7 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
     public async Task<ChannelItemResult> GetChannelItems(InternalChannelItemQuery query, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(query);
+        await _liveTvService.CleanupCatchupHistoryAsync(cancellationToken).ConfigureAwait(false);
 
         if (string.IsNullOrEmpty(query.FolderId))
         {
@@ -200,19 +204,27 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
             return Array.Empty<MediaSourceInfo>();
         }
 
-        var config = Plugin.Instance.Configuration;
+        await _liveTvService.CleanupCatchupHistoryAsync(cancellationToken).ConfigureAwait(false);
+        var (config, channels, generation) = await GetProjectionAsync(cancellationToken, reference.ProviderKey).ConfigureAwait(false);
+        if (!TryResolveChannel(config, channels, reference, out var providerIndex, out _))
+        {
+            return Array.Empty<MediaSourceInfo>();
+        }
+
+        var connection = Plugin.CreateProviderConnection(config.Providers[providerIndex]);
         var startUtc = DateTimeOffset.FromUnixTimeSeconds(reference.StartUnix);
         var clock = await _epgCache.GetClockAsync(
-            reference.ProviderIndex,
-            GetProviderKey(config, reference.ProviderIndex),
+            providerIndex,
+            reference.ProviderKey,
+            connection,
             startUtc,
             config.CatchupTimeShiftMinutes,
             cancellationToken).ConfigureAwait(false);
 
-        var (baseUrl, username, password) = LiveTvService.ResolveLiveTvProvider(config, reference.ProviderIndex);
+        EnsureCurrent(config, generation, cancellationToken);
         int minutes = CatchupPlanner.DurationMinutes(reference.StartUnix, reference.StopUnix);
         var url = CatchupUrlBuilder.BuildPlaybackUrl(
-            baseUrl, username, password, reference.StreamId, startUtc, minutes, clock.Offset);
+            connection.BaseUrl, connection.UserName, connection.Password, reference.StreamId, startUtc, minutes, clock.Offset);
 
         return new[] { BuildMediaSource(id, url, reference) };
     }
@@ -226,13 +238,12 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
     /// is cheap to probe properly.
     /// </para>
     /// </summary>
-    /// <param name="id">The programme's item id, reused as the source id.</param>
+    /// <param name="id">The programme's item id; Jellyfin assigns the media source ID.</param>
     /// <param name="url">The resolved timeshift URL.</param>
     /// <param name="reference">The decoded programme reference.</param>
     /// <returns>The media source.</returns>
     internal static MediaSourceInfo BuildMediaSource(string id, string url, CatchupItemRef reference) => new()
     {
-        Id = id,
         Path = url,
         Protocol = MediaProtocol.Http,
         Container = "mpegts",
@@ -253,7 +264,7 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
         string? overview) => new()
     {
         Id = CatchupItemId.ForProgramme(
-            reference.ProviderIndex,
+            reference.ProviderKey,
             reference.StreamId,
             startUtc.ToUnixTimeSeconds(),
             stopUtc.ToUnixTimeSeconds()),
@@ -276,12 +287,12 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
 
     private async Task<ChannelItemResult> GetChannelsAsync(CancellationToken cancellationToken)
     {
-        var channels = await _liveTvService.GetCatchupCapableChannelsAsync(cancellationToken).ConfigureAwait(false);
-        var config = Plugin.Instance.Configuration;
+        var (config, channels, generation) = await GetProjectionAsync(cancellationToken).ConfigureAwait(false);
+        var identities = LiveTvService.BuildCatchupProviderIdentities(config);
 
         var items = channels.Select(channel => new ChannelItemInfo
         {
-            Id = CatchupItemId.ForChannel(channel.ProviderIndex, channel.StreamId),
+            Id = CatchupItemId.ForChannel(identities[channel.ProviderIndex], channel.StreamId),
             Name = ChannelNameCleaner.CleanChannelName(
                 channel.Name,
                 config.ChannelRemoveTerms,
@@ -290,23 +301,19 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
             Type = ChannelItemType.Folder,
         }).ToList();
 
+        EnsureCurrent(config, generation, cancellationToken);
         _logger.LogDebug("Catch-up root listed {Count} channels", items.Count);
         return new ChannelItemResult { Items = items, TotalRecordCount = items.Count };
     }
 
     private async Task<ChannelItemResult> GetDaysAsync(CatchupItemRef reference, CancellationToken cancellationToken)
     {
-        var config = Plugin.Instance.Configuration;
-        var channels = await _liveTvService.GetCatchupCapableChannelsAsync(cancellationToken).ConfigureAwait(false);
-        var channel = channels.FirstOrDefault(c =>
-            c.ProviderIndex == reference.ProviderIndex && c.StreamId == reference.StreamId);
-
-        if (channel == null)
+        var (config, channels, generation) = await GetProjectionAsync(cancellationToken).ConfigureAwait(false);
+        if (!TryResolveChannel(config, channels, reference, out _, out var channel))
         {
             _logger.LogInformation(
-                "Catch-up channel {StreamId} on provider {Provider} is no longer offered by the provider",
-                reference.StreamId,
-                reference.ProviderIndex);
+                "Catch-up channel {StreamId} is no longer offered by its provider",
+                reference.StreamId);
             return Empty();
         }
 
@@ -322,34 +329,34 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
 
             items.Add(new ChannelItemInfo
             {
-                Id = CatchupItemId.ForDay(reference.ProviderIndex, reference.StreamId, daysAgo),
+                Id = CatchupItemId.ForDay(reference.ProviderKey, reference.StreamId, daysAgo),
                 Name = daysAgo == 0 ? $"Today, {label}" : label,
                 Type = ChannelItemType.Folder,
             });
         }
 
+        EnsureCurrent(config, generation, cancellationToken);
         return new ChannelItemResult { Items = items, TotalRecordCount = items.Count };
     }
 
     private async Task<ChannelItemResult> GetProgrammesAsync(CatchupItemRef reference, CancellationToken cancellationToken)
     {
-        var config = Plugin.Instance.Configuration;
-        var channels = await _liveTvService.GetCatchupCapableChannelsAsync(cancellationToken).ConfigureAwait(false);
-        var channel = channels.FirstOrDefault(c =>
-            c.ProviderIndex == reference.ProviderIndex && c.StreamId == reference.StreamId);
-
-        if (channel == null)
+        var (config, channels, generation) = await GetProjectionAsync(cancellationToken).ConfigureAwait(false);
+        if (!TryResolveChannel(config, channels, reference, out var providerIndex, out var channel))
         {
             return Empty();
         }
 
+        var connection = Plugin.CreateProviderConnection(config.Providers[providerIndex]);
         var fresh = await _epgCache.GetProgrammesAsync(
-            reference.ProviderIndex,
-            GetProviderKey(config, reference.ProviderIndex),
+            providerIndex,
+            reference.ProviderKey,
+            connection,
             reference.StreamId,
             config.EpgCacheMinutes,
             cancellationToken).ConfigureAwait(false);
 
+        EnsureCurrent(config, generation, cancellationToken);
         var zone = TimeZoneInfo.Local;
         var now = DateTimeOffset.UtcNow;
         int days = CatchupPlanner.DayCount(config.CatchupDays, channel.TvArchiveDuration);
@@ -396,6 +403,7 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
         }
 
         var items = entries.OrderBy(e => e.Start).Select(e => e.Item).ToList();
+        EnsureCurrent(config, generation, cancellationToken);
 
         _logger.LogDebug(
             "Catch-up channel {StreamId} day -{DaysAgo}: {Count} programmes of {Total} known, {Blocks} blocks of {Minutes} min for the gaps",
@@ -409,14 +417,80 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
         return new ChannelItemResult { Items = items, TotalRecordCount = items.Count };
     }
 
-    private static string GetProviderKey(PluginConfiguration config, int providerIndex)
+    private async Task<(PluginConfiguration Config, IReadOnlyList<LiveStreamInfo> Channels, long Generation)> GetProjectionAsync(
+        CancellationToken cancellationToken,
+        string? providerKey = null)
     {
-        if (LiveTvService.BuildProviderFingerprints(config).TryGetValue(providerIndex, out var providerKey))
+        cancellationToken.ThrowIfCancellationRequested();
+        var config = LiveTvService.CloneProjectionConfiguration(Plugin.Instance.Configuration);
+        if (!config.EnableLiveTv || !config.EnableCatchup || !config.ShowCatchupInJellyfin)
         {
-            return providerKey;
+            throw new InvalidOperationException("Catch-up browsing is disabled.");
         }
 
-        throw new InvalidOperationException($"Live TV provider {providerIndex} is no longer configured.");
+        int? providerIndex = null;
+        if (providerKey != null)
+        {
+            if (!TryResolveProviderIndex(config, providerKey, out var index))
+            {
+                var currentGeneration = _liveTvService.CatalogGeneration;
+                EnsureCurrent(config, currentGeneration, cancellationToken);
+                return (config, Array.Empty<LiveStreamInfo>(), currentGeneration);
+            }
+
+            providerIndex = index;
+        }
+
+        var (channels, generation) = await _liveTvService.GetFilteredChannelsWithGenerationAsync(cancellationToken, config, providerIndex).ConfigureAwait(false);
+        EnsureCurrent(config, generation, cancellationToken);
+        return (config, CatchupPlanner.CatchupChannels(channels), generation);
+    }
+
+    private static bool TryResolveChannel(
+        PluginConfiguration config,
+        IReadOnlyList<LiveStreamInfo> channels,
+        CatchupItemRef reference,
+        out int providerIndex,
+        [NotNullWhen(true)] out LiveStreamInfo? channel)
+    {
+        TryResolveProviderIndex(config, reference.ProviderKey, out providerIndex);
+        var index = providerIndex;
+        channel = channels.FirstOrDefault(c => c.ProviderIndex == index && c.StreamId == reference.StreamId);
+        return channel != null;
+    }
+
+    private static bool TryResolveProviderIndex(PluginConfiguration config, string providerKey, out int providerIndex)
+    {
+        var matches = LiveTvService.BuildCatchupProviderIdentities(config)
+            .Where(pair => string.Equals(pair.Value, providerKey, StringComparison.Ordinal))
+            .Select(pair => pair.Key)
+            .ToList();
+        providerIndex = matches.Count == 1 ? matches[0] : -1;
+        return providerIndex >= 0;
+    }
+
+    private static string CatchupScope(PluginConfiguration config)
+    {
+        var scope = string.Create(
+            CultureInfo.InvariantCulture,
+            $"xcu2-{LiveChannelScopeSignature.CreateTunerCacheSignature(config)}-{config.EnableLiveTv}-{config.EnableCatchup}-{config.ShowCatchupInJellyfin}-{config.CatchupDays}-{config.CatchupBlockMinutes}-{config.CatchupTimeShiftMinutes}-{config.EpgCacheMinutes}-{string.Join(",", LiveTvService.BuildCatchupProviderIdentities(config).Select(pair => pair.Value))}");
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(scope))).ToLowerInvariant();
+    }
+
+    private void EnsureCurrent(PluginConfiguration config, long generation, CancellationToken cancellationToken)
+    {
+        var scope = CatchupScope(config);
+        _liveTvService.PublishTunerProjection(
+            config,
+            generation,
+            () =>
+            {
+                if (!string.Equals(scope, CatchupScope(Plugin.Instance.Configuration), StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Catch-up configuration changed during the operation.");
+                }
+            },
+            cancellationToken);
     }
 
     /// <summary>
@@ -436,13 +510,8 @@ public class XtreamCatchupChannel : IChannel, IDisableMediaSourceDisplay, IRequi
     {
         try
         {
-            if (!LiveTvService.BuildProviderFingerprints(Plugin.Instance.Configuration).TryGetValue(reference.ProviderIndex, out var providerKey))
-            {
-                return fresh;
-            }
-
             var pull = new CatchupHistoryPull(
-                providerKey,
+                reference.ProviderKey,
                 reference.StreamId,
                 days,
                 fresh.Select(CatchupHistoryStore.FromEpg).ToList());

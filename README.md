@@ -32,6 +32,7 @@ A Jellyfin plugin that syncs Xtream VOD, Series, and Live TV content to native J
 - **Per-Item Selection**: Expand any Movie or Series category (Single folder mode) to enable or disable individual titles, the same way Live TV lets you pick individual channels
 - **Shift+Click Selection**: Quickly select ranges of categories
 - **Incremental Sync**: Only fetches changed content after the first full sync (delta-based with checksums)
+  - Dispatcharr-mode movies are skipped only when recorded provider, movie and output identities still match every expected STRM. Older snapshots without this evidence are reported as unverified, and existing files are preserved; an incremental sync does not issue extra detail requests or repair missing files. Evidence can be recorded when normal changed-item or full-sync processing has the necessary Dispatcharr results. A full sync still makes its usual provider requests.
 - **Parallel Sync**: Configurable parallelism (1-20 concurrent requests)
 - **Category Batching**: Process categories in configurable batch sizes to control memory usage
 - **Smart Skip**: Skip API calls for series that already have STRM files
@@ -65,6 +66,8 @@ A Jellyfin plugin that syncs Xtream VOD, Series, and Live TV content to native J
 - **Orphan Cleanup**: Removes STRM files for content no longer on the provider
 - **Safety Protection**: Skips cleanup if >20% would be deleted (provider glitch protection)
 - **Separate Clean Buttons**: Delete Movies or Series library content independently
+  - Provider-specific cleaning is refused for overlapping provider paths, symbolic links, or STRM files whose provider ownership cannot be verified (including unrecognized Dispatcharr URLs). Resolve these conflicts before cleaning.
+  - Snapshots are cleared before deletion; a partial deletion is reported and the next sync starts without that provider's snapshot.
 - **Sync History**: View last 10 sync runs with timestamps and stats
 - **Library Scan Trigger**: Automatically triggers Jellyfin scan after sync
 
@@ -216,7 +219,7 @@ For automatic TMDb/TVDb ID lookup:
 
 1. Go to the **Live TV** tab in plugin settings
 2. Enable **Live TV**
-3. Click **Load Categories** and select the Live TV categories you want
+3. Choose an eligible provider for discovery, click **Load Categories**, and select the Live TV categories you want
    - Optionally, expand any category with the ▸ toggle to enable or disable individual channels (all enabled by default). After editing per-channel selections, hit **Refresh Live TV cache** for the M3U/EPG to pick up the change.
 4. Under **How does Jellyfin get the channels?** pick the **Native tuner** (the plugin lists itself under Tuner Devices and publishes no playlist) or **My own M3U tuner** (you add an M3U Tuner with the plugin's playlist URL, which carries your provider password; it can stream without transcoding)
 5. Enable **EPG** for programme guide data (fetches XMLTV automatically)
@@ -226,6 +229,8 @@ For automatic TMDb/TVDb ID lookup:
 **Program images and disk space.** During **Refresh Guide** Jellyfin downloads the image of every program in the next two days and keeps a separate copy per program under `metadata/livetv`, even when many programs share one image. It removes them only when Refresh Guide runs to the end. If that task keeps getting cancelled or hits its time limit (for example because the library scan or a sync runs at the same time), the folder only grows. Schedule Refresh Guide away from other heavy nightly tasks, or turn off **Include program images in the guide** to leave program images out of `Epg.xml` (channel logos stay).
 
 Once enabled, go to **Dashboard → Live TV** in Jellyfin — the Xtream Library tuner and guide data will appear automatically. Channels are grouped by their Xtream category in the guide. To trim a large channel list down, set the Live channel mode to **Custom** and select only the categories you want — by default every channel the provider exposes is included.
+
+The provider selector changes only which categories and channels are displayed. Category selections and stream exclusions remain global numeric IDs: an ID shared by providers affects each provider. Switching providers preserves hidden selections; category bulk buttons affect only visible rows. Collision warnings cover loaded data only.
 
 **External XMLTV sources.** In the Live TV settings, enable external XMLTV sources, add an HTTP(S) source, and save. Sources are considered in list order and default to a 24-hour refresh; supported intervals are 1 to 8760 hours. Out-of-range saved values use the nearest supported interval until corrected. Provider programme data takes precedence; external sources supplement visible channels without provider programmes. Use the searchable mapping review to resolve ambiguous matches or enter an external channel ID, provider and stream ID manually. A mapping does not bypass channel selection. Downloads are limited to 50 MiB compressed and 256 MiB decompressed. For channels without a provider or override logo, external icons are checked at the source refresh interval when the guide is requested. Changed image bytes get a new local URL without changing the channel ID; the previous image is retained if refresh fails. Jellyfin picks up the new URL on its next guide refresh.
 
@@ -285,8 +290,8 @@ Source URLs can contain credentials. Restrict access to plugin settings and back
 | `/XtreamLibrary/TestDispatcharr` | POST | Test Dispatcharr API connection |
 | `/XtreamLibrary/Categories/Vod` | GET | Fetch VOD categories |
 | `/XtreamLibrary/Categories/Series` | GET | Fetch Series categories |
-| `/XtreamLibrary/Categories/Live` | GET | Fetch Live TV categories |
-| `/XtreamLibrary/Channels/Live` | GET | Fetch channels in a Live TV category (`?categoryId=`) |
+| `/XtreamLibrary/Categories/Live` | GET | Fetch categories for an eligible provider (`?providerId=`) |
+| `/XtreamLibrary/Channels/Live` | GET | Fetch channels for an eligible provider and category (`?providerId=&categoryId=`) |
 | `/XtreamLibrary/Streams/Vod` | GET | Fetch movies in a VOD category (`?categoryId=&providerIndex=`) |
 | `/XtreamLibrary/Series/List` | GET | Fetch series in a Series category (`?categoryId=&providerIndex=`) |
 | `/XtreamLibrary/CleanMovies` | POST | Delete all Movies library content |

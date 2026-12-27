@@ -23,9 +23,8 @@ namespace Jellyfin.Xtream.Library.Service;
 /// <para>
 /// Providers number channels from 1 within each category, so the raw number is not unique across a
 /// multi-category selection. Two things follow. The guide interleaves categories, because Jellyfin
-/// sorts on the number rather than on the group. And the number is the key
-/// <see cref="XtreamTunerHost"/> resolves <c>hdhr_&lt;number&gt;</c> back to a stream with, so a
-/// duplicate silently makes one of the two channels unreachable.
+/// sorts on the number rather than on the group. Duplicate numbers are allowed; Native Tuner
+/// playback no longer uses the guide number as channel identity.
 /// </para>
 /// <para>
 /// Prefixing the category id fixes both. The category id is used rather than a running index so the

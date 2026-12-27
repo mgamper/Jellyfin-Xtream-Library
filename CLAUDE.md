@@ -131,8 +131,9 @@ gh release download vX.Y.Z.0 -D /tmp/claude/rel -p 'jellyfin-xtream-library_*.zi
 openssl md5 /tmp/claude/rel/jellyfin-xtream-library_X.Y.Z.0.zip | awk '{print $NF}'  # portable: macOS + Linux
 ```
 
-To re-stamp an already-published tag, run the workflow manually with the `existing_tag` input.
-It replaces the asset of the same name, so remember to update the checksum in the manifest.
+To validate or resume a draft for an existing tag, run the workflow manually with the `existing_tag` input.
+Published releases and assets are immutable and will make the workflow fail safely; it never deletes or
+overwrites them. A new asset requires a new tag and release.
 
 <details>
 <summary>Manual fallback (only if CI is unavailable)</summary>

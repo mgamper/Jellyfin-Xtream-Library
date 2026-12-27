@@ -17,6 +17,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Xtream.Library.Client;
@@ -49,7 +50,13 @@ public sealed class CatchupEpgCache
     private readonly ILogger<CatchupEpgCache> _logger;
     private readonly ConcurrentDictionary<(string ProviderKey, int StreamId), CacheEntry> _programmes = new();
     private readonly ConcurrentDictionary<string, ClockCacheEntry> _clocks = new(StringComparer.Ordinal);
+    private readonly object _programmeFlightsLock = new();
+    private readonly Dictionary<(string ProviderKey, int StreamId), CatchupFlight<IReadOnlyList<EpgProgram>>> _programmeFlights = new();
+    private readonly object _clockFlightsLock = new();
+    private readonly Dictionary<string, CatchupFlight<ProviderClock>> _clockFlights = new(StringComparer.Ordinal);
+    private readonly object _cacheGenerationLock = new();
     private readonly TimeProvider _timeProvider;
+    private long _generation;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CatchupEpgCache"/> class.
@@ -103,6 +110,7 @@ public sealed class CatchupEpgCache
     /// </summary>
     /// <param name="providerIndex">Index into the configured providers.</param>
     /// <param name="providerKey">Stable identity of the provider at that index.</param>
+    /// <param name="connection">The captured provider connection.</param>
     /// <param name="streamId">Xtream live stream id.</param>
     /// <param name="ttlMinutes">How long an entry stays usable.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -110,6 +118,7 @@ public sealed class CatchupEpgCache
     public async Task<IReadOnlyList<EpgProgram>> GetProgrammesAsync(
         int providerIndex,
         string providerKey,
+        ConnectionInfo connection,
         int streamId,
         int ttlMinutes,
         CancellationToken cancellationToken)
@@ -126,13 +135,88 @@ public sealed class CatchupEpgCache
             return cached.Programmes;
         }
 
-        IReadOnlyList<EpgProgram> programmes;
+        CatchupFlight<IReadOnlyList<EpgProgram>> flight;
+        bool startFlight = false;
+        lock (_cacheGenerationLock)
+        {
+            lock (_programmeFlightsLock)
+            {
+                if (_programmeFlights.TryGetValue(key, out flight!)
+                    && flight.Generation == Volatile.Read(ref _generation)
+                    && !flight.Task.IsCompleted)
+                {
+                    flight.Waiters++;
+                }
+                else
+                {
+                    if (flight != null)
+                    {
+                        _programmeFlights.Remove(key);
+                    }
+
+                    var operation = new CancellationTokenSource();
+                    flight = new CatchupFlight<IReadOnlyList<EpgProgram>>(operation);
+                    flight.Generation = Volatile.Read(ref _generation);
+                    _programmeFlights.Add(key, flight);
+                    flight.Waiters++;
+                    startFlight = true;
+                }
+            }
+        }
+
+        if (startFlight)
+        {
+            _ = RunFlightAsync(
+                flight,
+                () => FetchProgrammesAsync(providerIndex, key, connection, streamId, flight, flight.Cancellation.Token));
+        }
+
         try
         {
-            var connection = Plugin.Instance.GetCreds(providerIndex);
+            var programmes = await flight.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            Evict();
+            cancellationToken.ThrowIfCancellationRequested();
+            return programmes;
+        }
+        finally
+        {
+            await ReleaseFlightAsync(
+                _programmeFlightsLock,
+                key,
+                flight,
+                _programmeFlights).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<IReadOnlyList<EpgProgram>> FetchProgrammesAsync(
+        int providerIndex,
+        (string ProviderKey, int StreamId) key,
+        ConnectionInfo connection,
+        int streamId,
+        CatchupFlight<IReadOnlyList<EpgProgram>> flight,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
             var listings = await _client.GetSimpleDataTableAsync(connection, streamId, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            programmes = listings?.Listings ?? new List<EpgProgram>();
+            if (listings == null)
+            {
+                throw new HttpRequestException("Provider catch-up EPG returned no usable response.");
+            }
+
+            var programmes = listings.Listings ?? new List<EpgProgram>();
+            flight.Successful = true;
+            Evict();
+            lock (_cacheGenerationLock)
+            {
+                if (flight.Generation == Volatile.Read(ref _generation))
+                {
+                    _programmes[key] = new CacheEntry(programmes, _timeProvider.GetUtcNow().UtcDateTime);
+                }
+            }
+
+            return programmes;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -147,13 +231,8 @@ public sealed class CatchupEpgCache
                 "No catch-up guide for provider {Provider} channel {StreamId}; its folders will be empty",
                 providerIndex,
                 streamId);
-            programmes = new List<EpgProgram>();
+            return new List<EpgProgram>();
         }
-
-        Evict();
-        cancellationToken.ThrowIfCancellationRequested();
-        _programmes[key] = new CacheEntry(programmes, _timeProvider.GetUtcNow().UtcDateTime);
-        return programmes;
     }
 
     /// <summary>
@@ -161,6 +240,7 @@ public sealed class CatchupEpgCache
     /// </summary>
     /// <param name="providerIndex">Index into the configured providers.</param>
     /// <param name="providerKey">Stable identity of the provider at that index.</param>
+    /// <param name="connection">The captured provider connection.</param>
     /// <param name="atUtc">The instant the offset is wanted for.</param>
     /// <param name="manualShiftMinutes">User correction.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -168,11 +248,13 @@ public sealed class CatchupEpgCache
     public async Task<ProviderClock> GetClockAsync(
         int providerIndex,
         string providerKey,
+        ConnectionInfo connection,
         DateTimeOffset atUtc,
         int manualShiftMinutes,
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(providerKey);
+        cancellationToken.ThrowIfCancellationRequested();
         var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
         if (_clocks.TryGetValue(providerKey, out var held)
             && held.ManualShiftMinutes == manualShiftMinutes
@@ -181,39 +263,108 @@ public sealed class CatchupEpgCache
             return held.Clock;
         }
 
-        ProviderClock clock;
+        CatchupFlight<ProviderClock> flight;
+        bool startFlight = false;
+        lock (_cacheGenerationLock)
+        {
+            lock (_clockFlightsLock)
+            {
+                if (_clockFlights.TryGetValue(providerKey, out flight!)
+                    && flight.Generation == Volatile.Read(ref _generation)
+                    && !flight.Task.IsCompleted)
+                {
+                    flight.Waiters++;
+                }
+                else
+                {
+                    if (flight != null)
+                    {
+                        _clockFlights.Remove(providerKey);
+                    }
+
+                    var operation = new CancellationTokenSource();
+                    flight = new CatchupFlight<ProviderClock>(operation);
+                    flight.Generation = Volatile.Read(ref _generation);
+                    _clockFlights.Add(providerKey, flight);
+                    flight.Waiters++;
+                    startFlight = true;
+                }
+            }
+        }
+
+        if (startFlight)
+        {
+            _ = RunFlightAsync(
+                flight,
+                () => FetchClockAsync(providerIndex, providerKey, connection, atUtc, manualShiftMinutes, flight, flight.Cancellation.Token));
+        }
+
         try
         {
-            var connection = Plugin.Instance.GetCreds(providerIndex);
+            var clock = await flight.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return clock;
+        }
+        finally
+        {
+            await ReleaseFlightAsync(
+                _clockFlightsLock,
+                providerKey,
+                flight,
+                _clockFlights).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<ProviderClock> FetchClockAsync(
+        int providerIndex,
+        string providerKey,
+        ConnectionInfo connection,
+        DateTimeOffset atUtc,
+        int manualShiftMinutes,
+        CatchupFlight<ProviderClock> flight,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
             var info = await _client.GetUserAndServerInfoAsync(connection, cancellationToken).ConfigureAwait(false);
-            clock = CatchupClock.Resolve(
+            var clock = CatchupClock.Resolve(
                 info.ServerInfo.ServerTimeUtc,
                 info.ServerInfo.ServerTimeLocalRaw,
                 info.ServerInfo.Timezone,
                 atUtc,
                 manualShiftMinutes);
+            flight.Successful = true;
+            lock (_cacheGenerationLock)
+            {
+                if (flight.Generation == Volatile.Read(ref _generation))
+                {
+                    _clocks[providerKey] = new ClockCacheEntry(clock, _timeProvider.GetUtcNow().UtcDateTime, manualShiftMinutes);
+                }
+            }
+
+            _logger.LogInformation(
+                "Catch-up: provider {Provider} clock is UTC{Offset} (source: {Source}, manual correction {Shift} min)",
+                providerIndex,
+                clock.Offset,
+                clock.Source,
+                manualShiftMinutes);
+            return clock;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Could not read the clock of provider {Provider}; assuming UTC for catch-up", providerIndex);
-            clock = CatchupClock.Resolve(default, null, null, atUtc, manualShiftMinutes);
+            var clock = CatchupClock.Resolve(default, null, null, atUtc, manualShiftMinutes);
+            _logger.LogInformation(
+                "Catch-up: provider {Provider} clock is UTC{Offset} (source: {Source}, manual correction {Shift} min)",
+                providerIndex,
+                clock.Offset,
+                clock.Source,
+                manualShiftMinutes);
+            return clock;
         }
-
-        // Once per provider per six hours, and it is the line that turns "catch-up plays the wrong
-        // programme" into a five-minute diagnosis.
-        _logger.LogInformation(
-            "Catch-up: provider {Provider} clock is UTC{Offset} (source: {Source}, manual correction {Shift} min)",
-            providerIndex,
-            clock.Offset,
-            clock.Source,
-            manualShiftMinutes);
-
-        _clocks[providerKey] = new ClockCacheEntry(clock, _timeProvider.GetUtcNow().UtcDateTime, manualShiftMinutes);
-        return clock;
     }
 
     /// <summary>
@@ -221,8 +372,36 @@ public sealed class CatchupEpgCache
     /// </summary>
     public void Invalidate()
     {
-        _programmes.Clear();
-        _clocks.Clear();
+        CatchupFlight<IReadOnlyList<EpgProgram>>[] programmeFlights;
+        CatchupFlight<ProviderClock>[] clockFlights;
+        lock (_cacheGenerationLock)
+        {
+            Interlocked.Increment(ref _generation);
+            _programmes.Clear();
+            _clocks.Clear();
+
+            lock (_programmeFlightsLock)
+            {
+                programmeFlights = _programmeFlights.Values.ToArray();
+                _programmeFlights.Clear();
+            }
+
+            lock (_clockFlightsLock)
+            {
+                clockFlights = _clockFlights.Values.ToArray();
+                _clockFlights.Clear();
+            }
+        }
+
+        foreach (var flight in programmeFlights)
+        {
+            _ = flight.Cancellation.CancelAsync();
+        }
+
+        foreach (var flight in clockFlights)
+        {
+            _ = flight.Cancellation.CancelAsync();
+        }
     }
 
     private void Evict()
@@ -238,7 +417,99 @@ public sealed class CatchupEpgCache
         }
     }
 
+    private static async Task RunFlightAsync<T>(
+        CatchupFlight<T> flight,
+        Func<Task<T>> operation)
+    {
+        try
+        {
+            var result = await operation().ConfigureAwait(false);
+            flight.SetResult(result);
+        }
+        catch (OperationCanceledException ex)
+        {
+            flight.SetCanceled(ex.CancellationToken);
+        }
+        catch (Exception ex)
+        {
+            flight.SetException(ex);
+        }
+    }
+
+    private static async Task ReleaseFlightAsync<TKey, T>(
+        object lockObject,
+        TKey key,
+        CatchupFlight<T> flight,
+        Dictionary<TKey, CatchupFlight<T>> flights)
+        where TKey : notnull
+    {
+        bool lastWaiter;
+        lock (lockObject)
+        {
+            flight.Waiters--;
+            lastWaiter = flight.Waiters == 0;
+            if (lastWaiter && flights.TryGetValue(key, out var current) && ReferenceEquals(current, flight))
+            {
+                flights.Remove(key);
+            }
+        }
+
+        if (lastWaiter && !flight.Task.IsCompleted)
+        {
+            await flight.Cancellation.CancelAsync().ConfigureAwait(false);
+        }
+
+        if (lastWaiter)
+        {
+            flight.Cancellation.Dispose();
+        }
+    }
+
     private readonly record struct CacheEntry(IReadOnlyList<EpgProgram> Programmes, DateTime FetchedUtc);
 
     private readonly record struct ClockCacheEntry(ProviderClock Clock, DateTime FetchedUtc, int ManualShiftMinutes);
+
+    private sealed class CatchupFlight<T>
+    {
+        private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private int _waiters;
+
+        private bool _successful;
+        private long _generation;
+
+        internal CatchupFlight(CancellationTokenSource cancellation)
+        {
+            Cancellation = cancellation;
+        }
+
+        internal CancellationTokenSource Cancellation { get; }
+
+        internal Task<T> Task => _completion.Task;
+
+        internal int Waiters
+        {
+            get => _waiters;
+            set => _waiters = value;
+        }
+
+        internal bool Successful
+        {
+            get => _successful;
+            set => _successful = value;
+        }
+
+        internal long Generation
+        {
+            get => _generation;
+            set => _generation = value;
+        }
+
+        internal void SetResult(T result) => _completion.TrySetResult(result);
+
+        internal void SetCanceled(CancellationToken cancellationToken)
+            => _completion.TrySetCanceled(cancellationToken);
+
+        internal void SetException(Exception exception) => _completion.TrySetException(exception);
+    }
 }

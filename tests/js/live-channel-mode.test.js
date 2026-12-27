@@ -65,27 +65,28 @@ test('saving does not wipe the category selection before the list has loaded', a
         }
     });
 
-    await t.test('a rendered list wins over the loaded config, so unticking still saves', () => {
+    await t.test('an explicit untick updates the draft without removing hidden IDs', () => {
         const config = loadConfig();
-        config.selectedLiveCategoryIds = [10, 20];
+        config.selectedLiveCategoryIds = [10, 20, 30];
         const checkboxes = [categoryCheckbox(10, true), categoryCheckbox(20, false)];
         const restore = withDocument({}, liveDom('ExcludeSelected', checkboxes));
 
         try {
-            assert.deepStrictEqual(config.getLiveCategoryIdsForSave(), [10]);
+            config.setLiveCategorySelected(20, false);
+            assert.deepStrictEqual(config.getLiveCategoryIdsForSave(), [10, 30]);
         } finally {
             restore();
         }
     });
 
-    await t.test('a rendered list with nothing ticked genuinely saves an empty selection', () => {
+    await t.test('explicitly unticking the last selected ID saves an empty selection', () => {
         const config = loadConfig();
         config.selectedLiveCategoryIds = [10];
         const checkboxes = [categoryCheckbox(10, false), categoryCheckbox(20, false)];
         const restore = withDocument({}, liveDom('Custom', checkboxes));
 
         try {
-            // The guard must only cover "not loaded", never "loaded and deliberately cleared".
+            config.setLiveCategorySelected(10, false);
             assert.deepStrictEqual(config.getLiveCategoryIdsForSave(), []);
         } finally {
             restore();
@@ -131,10 +132,7 @@ test('the category list is shown in both modes that read it', async (t) => {
     });
 });
 
-test('bulk category toggles do not destroy per-channel exclusions in exclude mode', async (t) => {
-    // In exclude mode, "Exclude none" means sync everything, and the per-channel exclusions are
-    // then the only filter left. The Custom-mode reasoning - that they are stale leftovers of a
-    // selection just replaced wholesale - does not hold, so they have to survive.
+test('bulk category toggles do not destroy per-channel exclusions', async (t) => {
     await t.test('deselect all keeps them in ExcludeSelected mode', () => {
         const config = loadConfig();
         config.excludedLiveStreamIds = [101, 102];
@@ -163,7 +161,7 @@ test('bulk category toggles do not destroy per-channel exclusions in exclude mod
         }
     });
 
-    await t.test('Custom mode still clears them, as before', () => {
+    await t.test('Custom mode also preserves them', () => {
         const config = loadConfig();
         config.excludedLiveStreamIds = [101, 102];
         config.redrawExpandedLiveChannelPanels = () => {};
@@ -171,7 +169,7 @@ test('bulk category toggles do not destroy per-channel exclusions in exclude mod
 
         try {
             config.deselectAllCategories('live');
-            assert.deepStrictEqual(config.excludedLiveStreamIds, []);
+            assert.deepStrictEqual(config.excludedLiveStreamIds, [101, 102]);
         } finally {
             restore();
         }
@@ -189,14 +187,14 @@ test('the bulk toggle buttons say what they actually do', async (t) => {
 
         try {
             config.updateLiveChannelModeVisibility();
-            assert.strictEqual(selectAll.textContent, 'Exclude all');
-            assert.strictEqual(deselectAll.textContent, 'Exclude none');
+            assert.strictEqual(selectAll.textContent, 'Exclude visible');
+            assert.strictEqual(deselectAll.textContent, 'Clear visible exclusions');
         } finally {
             restore();
         }
     });
 
-    await t.test('custom mode keeps the original labels', () => {
+    await t.test('custom mode labels the visible scope', () => {
         const config = loadConfig();
         const selectAll = element({ textContent: '' });
         const deselectAll = element({ textContent: '' });
@@ -206,8 +204,8 @@ test('the bulk toggle buttons say what they actually do', async (t) => {
 
         try {
             config.updateLiveChannelModeVisibility();
-            assert.strictEqual(selectAll.textContent, 'Select all');
-            assert.strictEqual(deselectAll.textContent, 'Deselect all');
+            assert.strictEqual(selectAll.textContent, 'Select visible');
+            assert.strictEqual(deselectAll.textContent, 'Deselect visible');
         } finally {
             restore();
         }

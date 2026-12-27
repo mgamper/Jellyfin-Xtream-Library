@@ -13,6 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using System;
+
 namespace Jellyfin.Xtream.Library.Client;
 
 /// <summary>
@@ -44,6 +46,16 @@ public class ConnectionInfo(string baseUrl, string username, string password)
     /// </summary>
     public string Password { get; set; } = (password ?? string.Empty).Trim();
 
+    internal XtreamRequestPolicy? RequestPolicy { get; init; }
+
     /// <inheritdoc />
     public override string ToString() => $"{BaseUrl} {UserName}:***";
 }
+
+internal sealed record XtreamRequestPolicy(
+    int RequestDelayMs,
+    int MaxRetries,
+    int RetryDelayMs,
+    TimeSpan Timeout,
+    string? ProviderKey = null,
+    int MaxConcurrency = 0);

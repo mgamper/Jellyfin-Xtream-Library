@@ -263,6 +263,51 @@ public class SnapshotService : IDisposable
     }
 
     /// <summary>
+    /// Loads the newest snapshot for carry-forward even when it is marked incomplete.
+    /// Callers must not use this result as a valid incremental snapshot.
+    /// </summary>
+    /// <param name="providerKey">Provider-specific directory key.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The newest readable snapshot, including one marked incomplete, or null.</returns>
+    public async Task<ContentSnapshot?> LoadLatestSnapshotIncludingIncompleteAsync(
+        string providerKey = "0-legacy",
+        CancellationToken cancellationToken = default)
+    {
+        var snapshotDirectory = GetSnapshotDirectory(providerKey);
+        if (!Directory.Exists(snapshotDirectory))
+        {
+            return null;
+        }
+
+        foreach (string file in Directory.GetFiles(snapshotDirectory, "snapshot_*.json").OrderByDescending(file => file))
+        {
+            try
+            {
+                await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    string json = await File.ReadAllTextAsync(file, cancellationToken).ConfigureAwait(false);
+                    var snapshot = JsonConvert.DeserializeObject<ContentSnapshot>(json);
+                    if (snapshot is not null)
+                    {
+                        return snapshot;
+                    }
+                }
+                finally
+                {
+                    _fileLock.Release();
+                }
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Could not read carry-forward snapshot {File}", Path.GetFileName(file));
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Saves a snapshot atomically and cleans up old snapshots.
     /// Writes to a temporary file first, then renames to prevent corruption from process crashes.
     /// </summary>
@@ -270,7 +315,7 @@ public class SnapshotService : IDisposable
     /// <param name="providerKey">Provider-specific directory key (format: "{index}-{urlHash8}"). Defaults to "0-legacy".</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
-    public async Task SaveSnapshotAsync(ContentSnapshot snapshot, string providerKey = "0-legacy", CancellationToken cancellationToken = default)
+    public async Task<bool> SaveSnapshotAsync(ContentSnapshot snapshot, string providerKey = "0-legacy", CancellationToken cancellationToken = default)
     {
         var snapshotDirectory = GetSnapshotDirectory(providerKey);
 
@@ -287,6 +332,40 @@ public class SnapshotService : IDisposable
             await _fileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                foreach (string previousFile in Directory.GetFiles(snapshotDirectory, "snapshot_*.json").OrderByDescending(file => file))
+                {
+                    try
+                    {
+                        string previousJson = await File.ReadAllTextAsync(previousFile, cancellationToken).ConfigureAwait(false);
+                        var previous = JsonConvert.DeserializeObject<ContentSnapshot>(previousJson);
+                        if (previous is null)
+                        {
+                            continue;
+                        }
+
+                        if (snapshot.Metadata.IsComplete)
+                        {
+                            break;
+                        }
+
+                        foreach (var (categoryId, since) in previous.UnreadMovieCategoriesSince)
+                        {
+                            snapshot.UnreadMovieCategoriesSince.TryAdd(categoryId, since);
+                        }
+
+                        foreach (var (categoryId, since) in previous.UnreadSeriesCategoriesSince)
+                        {
+                            snapshot.UnreadSeriesCategoriesSince.TryAdd(categoryId, since);
+                        }
+
+                        break;
+                    }
+                    catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+                    {
+                        continue;
+                    }
+                }
+
                 var json = JsonConvert.SerializeObject(snapshot, Formatting.Indented);
 
                 // Atomic write: write to .tmp file, then rename
@@ -323,11 +402,12 @@ public class SnapshotService : IDisposable
 
             // Cleanup old snapshots
             await CleanupOldSnapshotsAsync(providerKey, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Error saving snapshot");
-            throw;
+            return false;
         }
     }
 
@@ -377,14 +457,7 @@ public class SnapshotService : IDisposable
         {
             foreach (var file in Directory.GetFiles(snapshotDirectory, "snapshot_*.json"))
             {
-                try
-                {
-                    File.Delete(file);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to delete snapshot: {File}", file);
-                }
+                File.Delete(file);
             }
 
             _logger.LogInformation("Cleared all snapshots");

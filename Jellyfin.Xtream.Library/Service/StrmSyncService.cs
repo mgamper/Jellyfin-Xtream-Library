@@ -179,6 +179,12 @@ public partial class StrmSyncService
         }
     }
 
+    internal bool TryEnterCleanup()
+        => Interlocked.CompareExchange(ref _syncActive, 2, 0) == 0;
+
+    internal void ExitCleanup()
+        => Interlocked.CompareExchange(ref _syncActive, 0, 2);
+
     /// <summary>
     /// Cancels the currently running sync operation, if any.
     /// </summary>
@@ -187,7 +193,7 @@ public partial class StrmSyncService
     {
         lock (_ctsLock)
         {
-            if (_currentSyncCts != null && !_currentSyncCts.IsCancellationRequested && CurrentProgress.IsRunning)
+            if (_currentSyncCts != null && !_currentSyncCts.IsCancellationRequested)
             {
                 _logger.LogInformation("Cancelling sync operation...");
                 _currentSyncCts.Cancel();
@@ -257,7 +263,10 @@ public partial class StrmSyncService
     {
         if (enableDispatcharrMode)
         {
-            var restInfo = await _dispatcharrClient.GetMovieProviderInfoAsync(provider.EffectiveDispatcharrBaseUrl, streamId, cancellationToken).ConfigureAwait(false);
+            var dispatcharrBaseUrl = provider.EffectiveDispatcharrBaseUrl;
+            var dispatcharr = _dispatcharrClient.ForConnection(dispatcharrBaseUrl, provider.DispatcharrApiUser, provider.DispatcharrApiPass);
+            dispatcharr.RequestDelayMs = provider.RequestDelayMs;
+            var restInfo = await dispatcharr.GetMovieProviderInfoAsync(dispatcharrBaseUrl, streamId, cancellationToken).ConfigureAwait(false);
             if (restInfo != null)
             {
                 return restInfo;
@@ -285,6 +294,22 @@ public partial class StrmSyncService
 
         try
         {
+            try
+            {
+                await _liveTvService.CleanupCatchupHistoryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogInformation("Sync was cancelled during catch-up history cleanup");
+                return new SyncResult
+                {
+                    StartTime = DateTime.UtcNow,
+                    EndTime = DateTime.UtcNow,
+                    Error = "Sync was cancelled by user",
+                    Success = false,
+                };
+            }
+
             return await SyncOnceAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -311,6 +336,7 @@ public partial class StrmSyncService
         // them would hand out two claims and let the second silently overwrite the first, which
         // is the exact bug this guard exists to stop.
         var claimedPaths = new ConcurrentDictionary<string, byte>(PathClaimComparer);
+        var reportedOwnershipSkips = new ConcurrentDictionary<string, byte>(PathClaimComparer);
 
         // Check if sync is suppressed (e.g., after CleanLibraries)
         if (_syncSuppressed)
@@ -328,6 +354,35 @@ public partial class StrmSyncService
             _currentSyncCts?.Dispose();
             _currentSyncCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             linkedToken = _currentSyncCts.Token;
+        }
+
+        var knownProviderRoots = config.Providers
+            .Where(provider => Guid.TryParse(provider.ProviderId, out var id) && id != Guid.Empty)
+            .GroupBy(provider => provider.ProviderId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                group => group.Key,
+                group => (IReadOnlyCollection<string>)group.Select(provider =>
+                {
+                    string libraryRoot = provider.LibraryPath ?? string.Empty;
+                    return new[] { Path.Combine(libraryRoot, "Movies"), Path.Combine(libraryRoot, "Series") };
+                }).SelectMany(roots => roots).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                StringComparer.OrdinalIgnoreCase);
+        var recoveryAssessment = await RecoverableSyncJournal.AssessAndRecoverAsync(
+            _appPaths.DataPath,
+            _logger,
+            linkedToken,
+            knownProviderRoots).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(recoveryAssessment.GlobalBlockReason))
+        {
+            globalResult.Error = "Provider recovery is unresolved; manual intervention is required. " + recoveryAssessment.GlobalBlockReason;
+            globalResult.EndTime = DateTime.UtcNow;
+            globalResult.Success = false;
+            globalResult.ManualRecoveryRequired = true;
+            CurrentProgress.Phase = "Recovery blocked";
+            CurrentProgress.IsRunning = false;
+            LastSyncResult = globalResult;
+            RecordSyncHistory(globalResult);
+            return globalResult;
         }
 
         // Initialize progress tracking
@@ -373,25 +428,56 @@ public partial class StrmSyncService
             return globalResult;
         }
 
+        var catalogStore = new CatalogCompletenessStore(_appPaths.DataPath);
+        string? baselineLoadError = catalogStore.Load();
+        if (baselineLoadError is not null)
+        {
+            _logger.LogWarning("Catalog safety: {Reason}", baselineLoadError);
+        }
+
         try
         {
+            globalResult.Success = true;
             for (int i = 0; i < enabledProviders.Count; i++)
             {
                 linkedToken.ThrowIfCancellationRequested();
                 var (providerIndex, provider) = enabledProviders[i];
+                if (recoveryAssessment.IsProviderBlocked(provider.ProviderId))
+                {
+                    _logger.LogWarning(
+                        "Skipping provider {ProviderName} ({ProviderId}) because recovery is unresolved: {Reason}",
+                        provider.Name,
+                        provider.ProviderId,
+                        recoveryAssessment.ProviderReasons[provider.ProviderId]);
+                    globalResult.ManualRecoveryRequired = true;
+                    globalResult.Success = false;
+                    globalResult.BlockedProviderRecoveryReasons[provider.ProviderId] =
+                        recoveryAssessment.ProviderReasons[provider.ProviderId];
+                    globalResult.Error = string.IsNullOrEmpty(globalResult.Error)
+                        ? $"Provider {provider.Name} ({provider.ProviderId}) requires manual recovery: " + recoveryAssessment.ProviderReasons[provider.ProviderId]
+                        : globalResult.Error + $"; Provider {provider.Name} ({provider.ProviderId}) requires manual recovery: " + recoveryAssessment.ProviderReasons[provider.ProviderId];
+                    continue;
+                }
+
                 if (enabledProviders.Count > 1)
                 {
                     CurrentProgress.Phase = $"Provider {i + 1}/{enabledProviders.Count}: {provider.Name}";
                 }
 
-                var providerResult = await SyncProviderAsync(providerIndex, provider, claimedPaths, linkedToken).ConfigureAwait(false);
+                var providerResult = await SyncProviderAsync(providerIndex, provider, claimedPaths, reportedOwnershipSkips, catalogStore, linkedToken).ConfigureAwait(false);
                 MergeResult(globalResult, providerResult);
             }
 
-            await RefreshLiveTvChannelsAsync(config, globalResult, linkedToken).ConfigureAwait(false);
+            if (recoveryAssessment.BlockedProviderIds.Count == 0)
+            {
+                await RefreshLiveTvChannelsAsync(config, globalResult, linkedToken).ConfigureAwait(false);
+            }
+            else
+            {
+                _logger.LogWarning("Skipping Live TV refresh while provider-specific recovery is unresolved");
+            }
 
             globalResult.EndTime = DateTime.UtcNow;
-            globalResult.Success = true;
 
             _logger.LogInformation(
                 "All providers synced: Movies({MoviesCreated} added, {MoviesUpdated} updated, {MoviesSkipped} skipped, {MoviesDeleted} deleted), Series({SeriesCreated} added, {SeriesSkipped} skipped), Episodes({EpisodesCreated} added, {EpisodesUpdated} updated, {EpisodesSkipped} skipped, {EpisodesDeleted} deleted), Channels({ChannelsCreated} added, {ChannelsUpdated} updated, {ChannelsSkipped} skipped, {ChannelsDeleted} deleted)",
@@ -419,13 +505,32 @@ public partial class StrmSyncService
                 // safety threshold is right when a provider glitch tripped it, and is the worst
                 // possible advice when the block was an empty category selection: raising it would
                 // let the next sync delete the library this guard just saved (GitHub #78).
-                if (globalResult.OrphanCleanupBlockedByEmptySelection)
+                if (globalResult.OrphanCleanupBlockedByIncompleteCatalog)
+                {
+                    _logger.LogWarning(
+                        "Sync finished with orphan cleanup blocked: {Total} orphaned STRM files were left on disk because the provider sync was incomplete or reported errors.",
+                        globalResult.OrphansSkipped);
+                }
+                else if (globalResult.OrphanCleanupBlockedByOwnership)
+                {
+                    _logger.LogWarning(
+                        "Sync finished with orphan cleanup blocked: {Total} orphaned STRM files were left on disk, including files with unverified provider ownership or paths.",
+                        globalResult.OrphansSkipped);
+                }
+                else if (globalResult.OrphanCleanupBlockedByEmptySelection)
                 {
                     _logger.LogWarning(
                         "Sync finished with orphan cleanup blocked: {Total} orphaned STRM files ({Movies} movies, {Episodes} episodes) were left on disk because a category selection resolves to nothing, so the sync had nothing to compare them against. Check the folder configuration - in Multiple folder mode only categories assigned to a folder are synced. Do not raise Orphan Safety Threshold to work around this.",
                         globalResult.OrphansSkipped,
                         globalResult.MovieOrphansSkipped,
                         globalResult.EpisodeOrphansSkipped);
+                }
+                else if (globalResult.CatalogCleanupReasons.Count > 0)
+                {
+                    _logger.LogWarning(
+                        "Sync finished with orphan cleanup blocked: {Total} orphaned STRM files were left on disk. Catalog safety: {Reasons}",
+                        globalResult.OrphansSkipped,
+                        string.Join("; ", globalResult.CatalogCleanupReasons));
                 }
                 else
                 {
@@ -450,9 +555,15 @@ public partial class StrmSyncService
                 _logger.LogWarning("Triggering full Jellyfin library scan ({Movies} movies, {Episodes} episodes created, {MoviesUpdated} movies, {EpisodesUpdated} episodes updated, {Deleted} deleted). This may use significant memory with large libraries. Consider disabling this option and relying on Jellyfin's file monitor instead.", globalResult.MoviesCreated, globalResult.EpisodesCreated, globalResult.MoviesUpdated, globalResult.EpisodesUpdated, globalResult.FilesDeleted);
                 await TriggerLibraryScanAsync().ConfigureAwait(false);
             }
+
+            if (globalResult.Success && globalResult.Errors == 0)
+            {
+                // Provider baselines and journals are committed independently in SyncProviderAsync.
+            }
         }
         catch (OperationCanceledException)
         {
+            await RecoverableSyncJournal.RecoverIncompleteAsync(_appPaths.DataPath, _logger, CancellationToken.None).ConfigureAwait(false);
             _logger.LogInformation("Sync was cancelled");
             globalResult.Error = "Sync was cancelled by user";
             globalResult.EndTime = DateTime.UtcNow;
@@ -461,6 +572,7 @@ public partial class StrmSyncService
         }
         catch (OutOfMemoryException ex)
         {
+            await RecoverableSyncJournal.RecoverIncompleteAsync(_appPaths.DataPath, _logger, CancellationToken.None).ConfigureAwait(false);
             _logger.LogError(ex, "Sync failed due to out of memory - try reducing Category Batch Size");
             globalResult.Error = "Out of memory - reduce Category Batch Size in settings (current batches may be too large for available memory)";
             globalResult.EndTime = DateTime.UtcNow;
@@ -469,6 +581,7 @@ public partial class StrmSyncService
         }
         catch (ObjectDisposedException ex)
         {
+            await RecoverableSyncJournal.RecoverIncompleteAsync(_appPaths.DataPath, _logger, CancellationToken.None).ConfigureAwait(false);
             _logger.LogError(ex, "Sync failed - server may have restarted due to memory pressure");
             globalResult.Error = "Server restarted during sync - possible memory issue. Try reducing Category Batch Size.";
             globalResult.EndTime = DateTime.UtcNow;
@@ -477,6 +590,7 @@ public partial class StrmSyncService
         }
         catch (Exception ex)
         {
+            await RecoverableSyncJournal.RecoverIncompleteAsync(_appPaths.DataPath, _logger, CancellationToken.None).ConfigureAwait(false);
             _logger.LogError(ex, "Sync failed with error");
             globalResult.Error = ex.Message;
             globalResult.EndTime = DateTime.UtcNow;
@@ -537,15 +651,19 @@ public partial class StrmSyncService
 
         try
         {
-            var delta = await _liveTvService.RefreshChannelsAsync(cancellationToken).ConfigureAwait(false);
+            var delta = await _liveTvService.RefreshDueChannelsAsync(cancellationToken).ConfigureAwait(false);
 
-            globalResult.ChannelsCreated = delta.AddedCount;
-            globalResult.ChannelsUpdated = delta.UpdatedCount;
-            globalResult.ChannelsDeleted = delta.RemovedCount;
-            globalResult.ChannelsSkipped = delta.UnchangedCount;
+            if (delta != null)
+            {
+                globalResult.ChannelsCreated = delta.AddedCount;
+                globalResult.ChannelsUpdated = delta.UpdatedCount;
+                globalResult.ChannelsDeleted = delta.RemovedCount;
+                globalResult.ChannelsSkipped = delta.UnchangedCount;
 
-            CurrentProgress.ChannelsCreated = delta.AddedCount;
-            CurrentProgress.ChannelsUpdated = delta.UpdatedCount;
+                CurrentProgress.ChannelsCreated = delta.AddedCount;
+                CurrentProgress.ChannelsUpdated = delta.UpdatedCount;
+            }
+
             CurrentProgress.LiveTvPhase = string.Empty;
         }
         catch (OperationCanceledException)
@@ -562,6 +680,28 @@ public partial class StrmSyncService
             globalResult.Error = string.IsNullOrEmpty(globalResult.Error)
                 ? liveTvError
                 : globalResult.Error + "; " + liveTvError;
+            globalResult.Success = false;
+        }
+
+        try
+        {
+            CurrentProgress.LiveTvPhase = "Refreshing Live TV EPG";
+            await _liveTvService.RefreshDueEpgAsync(cancellationToken).ConfigureAwait(false);
+            CurrentProgress.LiveTvPhase = string.Empty;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Live TV EPG refresh failed");
+            CurrentProgress.LiveTvPhase = "Live TV EPG refresh failed";
+            var epgError = "Live TV EPG refresh failed: " + ex.Message;
+            globalResult.Error = string.IsNullOrEmpty(globalResult.Error)
+                ? epgError
+                : globalResult.Error + "; " + epgError;
+            globalResult.Success = false;
         }
     }
 
@@ -573,6 +713,8 @@ public partial class StrmSyncService
     /// <param name="claimedPaths">File paths already written during this sync run, shared across providers.
 /// Covers STRM files and the NFO next to them: both are written from the parallel movie and episode
 /// loops, and both can be targeted by more than one stream (GitHub #80, #90).</param>
+    /// <param name="reportedOwnershipSkips">Shared paths already counted as ownership skips.</param>
+    /// <param name="catalogStore">Accepted catalog baseline for this sync.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The sync result for this provider.</returns>
 #pragma warning disable CA5351
@@ -580,6 +722,8 @@ public partial class StrmSyncService
         int providerIndex,
         ProviderConfig provider,
         ConcurrentDictionary<string, byte> claimedPaths,
+        ConcurrentDictionary<string, byte> reportedOwnershipSkips,
+        CatalogCompletenessStore catalogStore,
         CancellationToken cancellationToken)
     {
         var result = new SyncResult { StartTime = DateTime.UtcNow };
@@ -606,7 +750,9 @@ public partial class StrmSyncService
         {
             CurrentProgress.Phase = "Loading snapshot";
             var loadedSnapshot = await _snapshotService.LoadLatestSnapshotAsync(providerKey, cancellationToken).ConfigureAwait(false);
-            categorySnapshot = loadedSnapshot;
+            categorySnapshot = await _snapshotService.LoadLatestSnapshotIncludingIncompleteAsync(providerKey, cancellationToken).ConfigureAwait(false)
+                ?? loadedSnapshot;
+            hintSnapshot = categorySnapshot;
             if (!provider.EnableIncrementalSync && !provider.GroupMoviesByTmdbId)
             {
                 loadedSnapshot = null;
@@ -616,7 +762,10 @@ public partial class StrmSyncService
             // also the grouping map, which is why it is loaded even with incremental sync off: a
             // full run that started from nothing would scatter a group that already exists on disk
             // and then leave the old folder behind as an orphan (codex review).
-            hintSnapshot = loadedSnapshot;
+            // An incomplete snapshot is not trusted for incremental entries, but its repair and
+            // unread-state hints must remain visible to the next run. The complete snapshot remains
+            // the incremental trust source while this separate hint is allowed to carry pending work.
+            hintSnapshot = categorySnapshot ?? loadedSnapshot;
             previousSnapshot = provider.EnableIncrementalSync ? loadedSnapshot : null;
 
             if (previousSnapshot != null)
@@ -676,12 +825,17 @@ public partial class StrmSyncService
         var allCollectedMovies = new ConcurrentBag<StreamInfo>();
         var allCollectedSeries = new ConcurrentBag<Series>();
         var allSeriesInfoDict = new ConcurrentDictionary<int, SeriesStreamInfo>();
+        var movieCatalog = new CatalogObservation(provider, true, Plugin.Instance.Configuration.EnableMetadataLookup);
+        var seriesCatalog = new CatalogObservation(provider, false, Plugin.Instance.Configuration.EnableMetadataLookup);
+        var deferredMovieSuppression = new ConcurrentBag<Action>();
 
         // What each stream resolved to on disk this run (GitHub #88). Recorded into the snapshot at
         // the end so a later sync can group by metadata id without re-deriving it from folder names.
         // Nothing reads it yet.
         var movieIdentities = new ConcurrentDictionary<int, ItemIdentity>();
         var seriesIdentities = new ConcurrentDictionary<int, ItemIdentity>();
+        var dispatcharrCandidates = new ConcurrentDictionary<int, DispatcharrMovieProvenanceVerifier.Candidate>();
+        var deferredDispatcharrMovies = new ConcurrentDictionary<int, byte>();
 
         // Ensure base directories exist
         string moviesPath = Path.Combine(provider.LibraryPath, "Movies");
@@ -689,6 +843,20 @@ public partial class StrmSyncService
 
         Directory.CreateDirectory(moviesPath);
         Directory.CreateDirectory(seriesPath);
+        var providerConnectionForJournal = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        var recoveryJournal = new RecoverableSyncJournal(
+            _appPaths.DataPath,
+            provider.ProviderId,
+            DateTime.UtcNow.Ticks,
+            [moviesPath, seriesPath],
+            path =>
+            {
+                string? url = ReadStrmUrl(path);
+                return !string.IsNullOrEmpty(url)
+                    && MovieFolderIndex.HasProviderRoute(url, providerConnectionForJournal.BaseUrl, providerConnectionForJournal.UserName);
+            },
+            _logger);
+        await recoveryJournal.StartAsync(cancellationToken).ConfigureAwait(false);
 
         // Collect existing STRM files for orphan cleanup
         bool movieInventoryComplete = true;
@@ -719,7 +887,8 @@ public partial class StrmSyncService
         bool movieRouteIsUnique = IsMovieRouteUnique(Plugin.Instance.Configuration.Providers, provider);
         var roleLedger = new MovieRoleLedger(
             path => movieOwners.OwnerOf(ReadStrmUrl(path)),
-            (folder, plainFileName, streamId) => AlternativePath(folder, plainFileName, streamId, movieOwners));
+            (folder, plainFileName, streamId) => AlternativePath(folder, plainFileName, streamId, movieOwners),
+            recoveryJournal);
 
         // Movie files orphan cleanup deleted this run, with the stream each one's URL named before
         // it went. Stays empty when cleanup is off or blocked, which is what keeps promotion from
@@ -753,10 +922,15 @@ public partial class StrmSyncService
                             previousSnapshot,
                             allCollectedMovies,
                             movieIdentities,
+                            dispatcharrCandidates,
+                            deferredDispatcharrMovies,
                             hintSnapshot,
                             roleLedger,
                             unread,
                             supersededFiles,
+                            movieCatalog,
+                            deferredMovieSuppression,
+                            recoveryJournal,
                             cancellationToken).ConfigureAwait(false);
                     },
                     cancellationToken));
@@ -782,6 +956,8 @@ public partial class StrmSyncService
                             allSeriesInfoDict,
                             seriesIdentities,
                             unread,
+                            seriesCatalog,
+                            recoveryJournal,
                             cancellationToken).ConfigureAwait(false);
                     },
                     cancellationToken));
@@ -804,10 +980,15 @@ public partial class StrmSyncService
                     previousSnapshot,
                     allCollectedMovies,
                     movieIdentities,
+                    dispatcharrCandidates,
+                    deferredDispatcharrMovies,
                     hintSnapshot,
                     roleLedger,
                     unread,
                     supersededFiles,
+                    movieCatalog,
+                    deferredMovieSuppression,
+                    recoveryJournal,
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -828,13 +1009,178 @@ public partial class StrmSyncService
                     allSeriesInfoDict,
                     seriesIdentities,
                     unread,
+                    seriesCatalog,
+                    recoveryJournal,
                     cancellationToken).ConfigureAwait(false);
             }
+        }
+
+        bool incompleteCatalog = result.Errors > 0
+            || !unread.MovieCategoryIds.IsEmpty
+            || !unread.SeriesCategoryIds.IsEmpty;
+        var movieDecision = new CatalogDecision(true, string.Empty);
+        var seriesDecision = new CatalogDecision(true, string.Empty);
+        var configuration = Plugin.Instance.Configuration;
+        if (provider.SyncMovies)
+        {
+            movieDecision = await catalogStore.PrepareAsync(
+                provider,
+                configuration.Providers,
+                true,
+                configuration.EnableMetadataLookup,
+                movieCatalog,
+                allCollectedMovies.Select(movie => movie.StreamId),
+                allSeriesInfoDict,
+                !incompleteCatalog,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        if (catalogStore.Failed)
+        {
+            result.AddErrors(1);
+            incompleteCatalog = true;
+        }
+
+        if (provider.SyncSeries)
+        {
+            seriesDecision = await catalogStore.PrepareAsync(
+                provider,
+                configuration.Providers,
+                false,
+                configuration.EnableMetadataLookup,
+                seriesCatalog,
+                allCollectedSeries.Select(series => series.SeriesId),
+                allSeriesInfoDict,
+                !incompleteCatalog,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!movieDecision.CleanupAllowed)
+        {
+            result.CatalogCleanupReasons.Add("Movies: " + movieDecision.Reason);
+            _logger.LogWarning("Movie catalog safety: {Reason}", movieDecision.Reason);
+        }
+
+        if (!seriesDecision.CleanupAllowed)
+        {
+            result.CatalogCleanupReasons.Add("Series: " + seriesDecision.Reason);
+            _logger.LogWarning("Series catalog safety: {Reason}", seriesDecision.Reason);
+        }
+
+        var roleChanges = Plugin.WithExternalXmltvConfigurationLock(() =>
+        {
+            var current = Plugin.Instance.Configuration;
+            if (provider.SyncMovies
+                && (!CatalogCompletenessStore.ConfigurationMatches(movieCatalog, current.Providers, current.EnableMetadataLookup)
+                    || !IsMovieRouteUnique(current.Providers, provider)))
+            {
+                const string reason = "The provider configuration changed or its movie route is ambiguous before role settlement.";
+                result.CatalogCleanupReasons.Add("Movies: " + reason);
+                result.AddErrors(1);
+                incompleteCatalog = true;
+                _logger.LogWarning("{Reason}", reason);
+            }
+
+            roleLedger.SetCatalogue(
+                movieCatalog.ProcessedIds.Keys.Concat(unread.KeptMovies.Keys),
+                unread.MovieListingComplete && !incompleteCatalog);
+            return roleLedger.SettleNewStreams(syncedFiles, claimedPaths, !incompleteCatalog);
+        });
+        foreach (var change in roleChanges)
+        {
+            _logger.LogInformation(
+                "Movie STRM role settled ({Kind}): stream {StreamId} holds {Primary}, moved from {Previous}",
+                change.Kind,
+                change.StreamId,
+                Path.GetFileName(change.PrimaryPath),
+                Path.GetFileName(change.PreviousPath));
+            ReassignGroupOwner(change.StreamId, allCollectedMovies, movieIdentities, hintSnapshot);
+            if (change.Kind == "takeover" && result.MoviesCreated > 0)
+            {
+                result.MoviesCreated--;
+                result.MoviesUpdated++;
+            }
+        }
+
+        var dispatcharrProofs = new Dictionary<int, DispatcharrMovieProvenance>();
+        void CaptureDispatcharrProofs()
+        {
+            dispatcharrProofs.Clear();
+            var existingFailures = result.FailedItems.Where(f => f.ItemType == "Movie").Select(f => f.ItemId).ToHashSet();
+            foreach (var (movieId, candidate) in dispatcharrCandidates)
+            {
+                if (existingFailures.Contains(movieId))
+                {
+                    continue;
+                }
+
+                var proof = DispatcharrMovieProvenanceVerifier.Capture(
+                    provider, Plugin.Instance.Configuration.Providers, movieId, moviesPath, candidate);
+                bool duplicateUuid = proof is { IsXtreamFallback: false }
+                    && (dispatcharrCandidates.Any(other => other.Key != movieId
+                            && !other.Value.IsFallback
+                            && Guid.TryParse(other.Value.Uuid, out var otherUuid)
+                            && Guid.TryParse(proof.MovieUuid, out var uuid)
+                            && otherUuid == uuid)
+                        || (hintSnapshot?.Movies.Any(other => other.Key != movieId
+                            && !dispatcharrCandidates.ContainsKey(other.Key)
+                            && SameDispatcharrUuid(proof, other.Value.DispatcharrProvenance)) ?? false));
+                if (proof is null || duplicateUuid)
+                {
+                    deferredDispatcharrMovies.TryAdd(movieId, 0);
+                    result.AddErrors(1);
+                    result.AddFailedItem(new FailedItem
+                    {
+                        ItemType = "Movie",
+                        ItemId = movieId,
+                        Name = allCollectedMovies.FirstOrDefault(m => m.StreamId == movieId)?.Name ?? string.Empty,
+                        ErrorMessage = "Dispatcharr movie output ownership or destination could not be verified; existing files were preserved.",
+                    });
+                    _logger.LogWarning("Dispatcharr movie {MovieId} has no unambiguous output provenance; existing files were preserved", movieId);
+                    continue;
+                }
+
+                dispatcharrProofs[movieId] = proof;
+            }
+        }
+
+        if (UsesSnapshot(provider) && !cancellationToken.IsCancellationRequested)
+        {
+            CaptureDispatcharrProofs();
         }
 
         // Clear concurrent sub-phases so subsequent sequential phases show via Phase
         CurrentProgress.MoviePhase = string.Empty;
         CurrentProgress.SeriesPhase = string.Empty;
+        incompleteCatalog |= result.Errors > 0;
+        if (!incompleteCatalog && movieDecision.CleanupAllowed)
+        {
+            foreach (var suppress in deferredMovieSuppression)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                bool applied = Plugin.WithExternalXmltvConfigurationLock(() =>
+                {
+                    var current = Plugin.Instance.Configuration;
+                    if (!CatalogCompletenessStore.ConfigurationMatches(movieCatalog, current.Providers, current.EnableMetadataLookup)
+                        || !IsMovieRouteUnique(current.Providers, provider))
+                    {
+                        return false;
+                    }
+
+                    suppress();
+                    return true;
+                });
+                if (!applied)
+                {
+                    const string reason = "The provider configuration changed before movie suppression finished.";
+                    result.CatalogCleanupReasons.Add("Movies: " + reason);
+                    result.AddErrors(1);
+                    incompleteCatalog = true;
+                    _logger.LogWarning("{Reason}", reason);
+                    break;
+                }
+            }
+        }
 
         // Cleanup orphaned files - works for both full and incremental syncs because
         // incrementally-skipped items have their existing STRM paths added to syncedFiles
@@ -856,6 +1202,23 @@ public partial class StrmSyncService
                     return new StrmOwnerResolver(otherConnection.BaseUrl, true, null, otherConnection.UserName);
                 })
                 .ToList();
+            bool IsOwnedMovieStream(string file)
+            {
+                if (!movieRouteIsUnique || MovieFolderIndex.ContainsReparsePoint(moviesPath, file))
+                {
+                    return false;
+                }
+
+                string? url = ReadStrmUrl(file);
+                return MovieFolderIndex.HasProviderRoute(url, providerConnection.BaseUrl, providerConnection.UserName)
+                    && ParseMovieStreamId(url) is >= 0;
+            }
+
+            bool IsOwnedEpisodeStream(string file)
+                => movieRouteIsUnique
+                    && !MovieFolderIndex.ContainsReparsePoint(seriesPath, file)
+                    && movieOwners.OwnsEpisodeUrl(ReadStrmUrl(file));
+
             bool BelongsToSiblingProvider(string file)
             {
                 if (siblingOwners.Count == 0)
@@ -891,18 +1254,29 @@ public partial class StrmSyncService
                 .Except(syncedFiles.Keys, StringComparer.OrdinalIgnoreCase)
                 .Where(file =>
                     !BelongsToSiblingProvider(file) &&
-                    (!movieRouteIsUnique ||
-                     !MovieFolderIndex.HasProviderRoute(
-                        ReadStrmUrl(file),
-                        providerConnection.BaseUrl,
-                        providerConnection.UserName)))
+                    !IsOwnedMovieStream(file))
                 .ToList();
             if (unknownMovieOrphans.Count > 0)
             {
-                result.MovieOrphansSkipped += unknownMovieOrphans.Count;
+                result.MovieOrphansSkipped += unknownMovieOrphans.Count(file => reportedOwnershipSkips.TryAdd(file, 0));
+                result.OrphanCleanupBlockedByOwnership = true;
                 _logger.LogWarning(
                     "Preserving {Count} orphaned Movie STRM file(s) with unknown provider ownership",
                     unknownMovieOrphans.Count);
+            }
+
+            var unknownEpisodeOrphans = existingStrmFiles
+                .Where(file => file.StartsWith(seriesPath, StringComparison.OrdinalIgnoreCase))
+                .Except(syncedFiles.Keys, StringComparer.OrdinalIgnoreCase)
+                .Where(file => !BelongsToSiblingProvider(file) && !IsOwnedEpisodeStream(file))
+                .ToList();
+            if (unknownEpisodeOrphans.Count > 0)
+            {
+                result.EpisodeOrphansSkipped += unknownEpisodeOrphans.Count(file => reportedOwnershipSkips.TryAdd(file, 0));
+                result.OrphanCleanupBlockedByOwnership = true;
+                _logger.LogWarning(
+                    "Preserving {Count} orphaned episode STRM file(s) with unknown provider ownership",
+                    unknownEpisodeOrphans.Count);
             }
 
             var orphanedFiles = existingStrmFiles
@@ -910,12 +1284,8 @@ public partial class StrmSyncService
                 .Except(syncedFiles.Keys, StringComparer.OrdinalIgnoreCase)
                 .Where(f =>
                     !BelongsToSiblingProvider(f) &&
-                    (!f.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase) ||
-                     (movieRouteIsUnique &&
-                      MovieFolderIndex.HasProviderRoute(
-                          ReadStrmUrl(f),
-                          providerConnection.BaseUrl,
-                          providerConnection.UserName))))
+                    (!f.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase) || IsOwnedMovieStream(f)) &&
+                    (!f.StartsWith(seriesPath, StringComparison.OrdinalIgnoreCase) || IsOwnedEpisodeStream(f)))
                 .ToList();
 
             // Protection: Check if deletion would exceed safety threshold (provider glitch protection)
@@ -952,10 +1322,25 @@ public partial class StrmSyncService
                     cancellationToken)
                 : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+            // A previous non-destructive bootstrap may have left both the old and new copies in
+            // the starting inventory. Counting both would dilute the ratio of genuine losses.
+            int priorMovieCopies = FindRelocatedOrphans(
+                relocatedMovies,
+                syncedFiles.Keys.Where(existingStrmFiles.Contains),
+                MovieItemPathDepth,
+                cancellationToken).Count;
+            int priorEpisodeCopies = FindRelocatedOrphans(
+                relocatedEpisodes,
+                syncedFiles.Keys.Where(existingStrmFiles.Contains),
+                EpisodeItemPathDepth,
+                cancellationToken).Count;
+            int movieThresholdCount = existingMovieCount - priorMovieCopies;
+            int episodeThresholdCount = existingEpisodeCount - priorEpisodeCopies;
+
             orphanedMovies -= relocatedMovies.Count;
             orphanedEpisodes -= relocatedEpisodes.Count;
-            movieDeletionRatio = existingMovieCount > 0 ? (double)orphanedMovies / existingMovieCount : 0;
-            episodeDeletionRatio = existingEpisodeCount > 0 ? (double)orphanedEpisodes / existingEpisodeCount : 0;
+            movieDeletionRatio = movieThresholdCount > 0 ? (double)orphanedMovies / movieThresholdCount : 0;
+            episodeDeletionRatio = episodeThresholdCount > 0 ? (double)orphanedEpisodes / episodeThresholdCount : 0;
 
             // Protection: a selection that resolves to nothing syncs no files, which would make
             // the entire existing library an orphan. That is a misconfiguration to be corrected,
@@ -979,8 +1364,11 @@ public partial class StrmSyncService
             bool skipEpisodeForThreshold = existingEpisodeCount > 10 && episodeDeletionRatio > safetyThreshold;
 
             bool skipMovieForInventory = !movieInventoryComplete;
-            bool skipMovieCleanup = skipMovieForEmptySelection || skipMovieForThreshold || skipMovieForInventory;
-            bool skipEpisodeCleanup = skipEpisodeForEmptySelection || skipEpisodeForThreshold;
+            bool skipMovieCatalog = !movieDecision.CleanupAllowed;
+            bool skipEpisodeCatalog = !seriesDecision.CleanupAllowed;
+            bool skipMovieCleanup = skipMovieForEmptySelection || skipMovieForThreshold || skipMovieForInventory || incompleteCatalog || skipMovieCatalog;
+            bool skipEpisodeCleanup = skipEpisodeForEmptySelection || skipEpisodeForThreshold || incompleteCatalog || skipEpisodeCatalog;
+            result.OrphanCleanupBlockedByIncompleteCatalog = incompleteCatalog;
 
             if (skipMovieCleanup)
             {
@@ -989,10 +1377,14 @@ public partial class StrmSyncService
                 // a run that refused to delete half the library reported Success/0 deleted/0 errors
                 // - identical to a clean run, and the only trace was one log line that scrolls away
                 // (GitHub #77). The reason decides the wording below, never whether it is reported.
-                result.MovieOrphansSkipped += orphanedMovies;
-                result.MovieOrphansExamined += existingMovieCount;
+                result.MovieOrphansSkipped += orphanedMovies + (incompleteCatalog || skipMovieCatalog ? relocatedMovies.Count : 0);
+                result.MovieOrphansExamined += movieThresholdCount;
 
-                if (skipMovieForInventory)
+                if (incompleteCatalog)
+                {
+                    _logger.LogWarning("Skipping movie orphan cleanup because the provider sync is incomplete or reported errors");
+                }
+                else if (skipMovieForInventory)
                 {
                     _logger.LogWarning(
                         "Skipping movie orphan cleanup because the existing Movie file inventory was incomplete");
@@ -1003,12 +1395,16 @@ public partial class StrmSyncService
                         "Skipping movie orphan cleanup: the movie category selection resolves to nothing, so all {OrphanCount} existing movie files would be deleted. Fix the folder configuration first.",
                         orphanedMovies);
                 }
+                else if (skipMovieCatalog)
+                {
+                    _logger.LogWarning("Skipping movie orphan cleanup: {Reason}", movieDecision.Reason);
+                }
                 else
                 {
                     _logger.LogWarning(
                         "Skipping movie orphan cleanup: {OrphanCount}/{ExistingCount} ({Percent:P0}) exceeds {Threshold:P0} safety threshold - possible provider issue",
                         orphanedMovies,
-                        existingMovieCount,
+                        movieThresholdCount,
                         movieDeletionRatio,
                         safetyThreshold);
                 }
@@ -1016,21 +1412,29 @@ public partial class StrmSyncService
 
             if (skipEpisodeCleanup)
             {
-                result.EpisodeOrphansSkipped += orphanedEpisodes;
-                result.EpisodeOrphansExamined += existingEpisodeCount;
+                result.EpisodeOrphansSkipped += orphanedEpisodes + (incompleteCatalog || skipEpisodeCatalog ? relocatedEpisodes.Count : 0);
+                result.EpisodeOrphansExamined += episodeThresholdCount;
 
-                if (skipEpisodeForEmptySelection)
+                if (incompleteCatalog)
+                {
+                    _logger.LogWarning("Skipping episode orphan cleanup because the provider sync is incomplete or reported errors");
+                }
+                else if (skipEpisodeForEmptySelection)
                 {
                     _logger.LogWarning(
                         "Skipping episode orphan cleanup: the series category selection resolves to nothing, so all {OrphanCount} existing episode files would be deleted. Fix the folder configuration first.",
                         orphanedEpisodes);
+                }
+                else if (skipEpisodeCatalog)
+                {
+                    _logger.LogWarning("Skipping episode orphan cleanup: {Reason}", seriesDecision.Reason);
                 }
                 else
                 {
                     _logger.LogWarning(
                         "Skipping episode orphan cleanup: {OrphanCount}/{ExistingCount} ({Percent:P0}) exceeds {Threshold:P0} safety threshold - possible provider issue",
                         orphanedEpisodes,
-                        existingEpisodeCount,
+                        episodeThresholdCount,
                         episodeDeletionRatio,
                         safetyThreshold);
                 }
@@ -1055,20 +1459,10 @@ public partial class StrmSyncService
             // Filter orphans based on safety checks
             // A relocated copy is removed past the threshold, but not past an empty selection of
             // its own type: that one means the configuration is broken, not that items moved.
-            int relocatedRemoved = (skipMovieForEmptySelection ? 0 : relocatedMovies.Count) +
-                                   (skipEpisodeForEmptySelection ? 0 : relocatedEpisodes.Count);
-            if (relocatedRemoved > 0)
-            {
-                result.OrphansRelocated += relocatedRemoved;
-                _logger.LogInformation(
-                    "Removing {Count} STRM files left in their old folder by a folder layout change, regardless of the safety threshold: this sync wrote the same streams under the new layout",
-                    relocatedRemoved);
-            }
-
             var safeOrphans = orphanedFiles
                 .Where(f =>
-                    (relocatedMovies.Contains(f) && !skipMovieForEmptySelection && !skipMovieForInventory) ||
-                    (relocatedEpisodes.Contains(f) && !skipEpisodeForEmptySelection) ||
+                    (relocatedMovies.Contains(f) && !skipMovieForEmptySelection && !skipMovieForInventory && !incompleteCatalog && !skipMovieCatalog) ||
+                    (relocatedEpisodes.Contains(f) && !skipEpisodeForEmptySelection && !incompleteCatalog && !skipEpisodeCatalog) ||
                     (!(skipMovieCleanup && f.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase)) &&
                      !(skipEpisodeCleanup && f.StartsWith(seriesPath, StringComparison.OrdinalIgnoreCase))))
                 .ToList();
@@ -1086,9 +1480,64 @@ public partial class StrmSyncService
 
                     // Read before the file goes: a promotion needs to know which stream held it.
                     bool movieOrphan = orphan.StartsWith(moviesPath, StringComparison.OrdinalIgnoreCase);
-                    int? orphanOwner = movieOrphan ? movieOwners.OwnerOf(ReadStrmUrl(orphan)) : null;
-                    File.Delete(orphan);
+                    bool configurationChanged = false;
+                    int? orphanOwner = null;
+                    bool deleted = Plugin.WithExternalXmltvConfigurationLock(() =>
+                    {
+                        var current = Plugin.Instance.Configuration;
+                        if (!CatalogCompletenessStore.ConfigurationMatches(
+                            movieOrphan ? movieCatalog : seriesCatalog,
+                            current.Providers,
+                            current.EnableMetadataLookup))
+                        {
+                            configurationChanged = true;
+                            return false;
+                        }
+
+                        if (!IsMovieRouteUnique(current.Providers, provider)
+                            || !(movieOrphan ? IsOwnedMovieStream(orphan) : IsOwnedEpisodeStream(orphan)))
+                        {
+                            return false;
+                        }
+
+                        orphanOwner = movieOrphan ? movieOwners.OwnerOf(ReadStrmUrl(orphan)) : null;
+                        recoveryJournal.Delete(orphan);
+                        return true;
+                    });
+                    if (configurationChanged)
+                    {
+                        const string changedReason = "The provider configuration changed before orphan cleanup finished.";
+                        _logger.LogWarning("{Reason}", changedReason);
+                        result.CatalogCleanupReasons.Add(changedReason);
+                        result.AddErrors(1);
+                        incompleteCatalog = true;
+                        break;
+                    }
+
+                    if (!deleted)
+                    {
+                        if (reportedOwnershipSkips.TryAdd(orphan, 0))
+                        {
+                            if (movieOrphan)
+                            {
+                                result.MovieOrphansSkipped++;
+                            }
+                            else
+                            {
+                                result.EpisodeOrphansSkipped++;
+                            }
+                        }
+
+                        result.OrphanCleanupBlockedByOwnership = true;
+                        _logger.LogWarning("Preserving orphaned STRM because provider ownership or path safety could not be verified: {Path}", orphan);
+                        continue;
+                    }
+
                     result.FilesDeleted++;
+                    if (relocatedMovies.Contains(orphan) || relocatedEpisodes.Contains(orphan))
+                    {
+                        result.OrphansRelocated++;
+                    }
 
                     // Track movie vs episode deletions separately
                     if (movieOrphan)
@@ -1107,15 +1556,18 @@ public partial class StrmSyncService
                     // shared by all of its versions, so it is left to the folder check below.
                     if (orphan.StartsWith(seriesPath, StringComparison.OrdinalIgnoreCase))
                     {
-                        DeleteEpisodeSidecars(orphan);
+                        DeleteEpisodeSidecars(orphan, recoveryJournal, provider.ProviderId);
                     }
 
                     // Try to clean up empty parent directories
-                    CleanupEmptyDirectories(Path.GetDirectoryName(orphan)!, provider.LibraryPath, seriesPath, result);
+                    CleanupEmptyDirectories(Path.GetDirectoryName(orphan)!, provider.LibraryPath, seriesPath, result, recoveryJournal, provider.ProviderId);
                 }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Failed to delete orphaned file: {FilePath}", orphan);
+                    result.AddErrors(1);
+                    incompleteCatalog = true;
+                    break;
                 }
             }
 
@@ -1137,7 +1589,23 @@ public partial class StrmSyncService
         // primary stays where it is, and an owner that is still listed never loses its file.
         if (provider.SyncMovies && deletedMovieFiles.Count > 0 && !cancellationToken.IsCancellationRequested)
         {
-            foreach (var promotion in roleLedger.Promote(deletedMovieFiles, syncedFiles, claimedPaths))
+            var promotions = Plugin.WithExternalXmltvConfigurationLock(() =>
+            {
+                var current = Plugin.Instance.Configuration;
+                if (!CatalogCompletenessStore.ConfigurationMatches(movieCatalog, current.Providers, current.EnableMetadataLookup)
+                    || !IsMovieRouteUnique(current.Providers, provider))
+                {
+                    const string reason = "The provider configuration changed before movie promotion.";
+                    result.CatalogCleanupReasons.Add("Movies: " + reason);
+                    result.AddErrors(1);
+                    incompleteCatalog = true;
+                    _logger.LogWarning("{Reason}", reason);
+                    return new List<MovieRoleLedger.RoleChange>();
+                }
+
+                return roleLedger.Promote(deletedMovieFiles, syncedFiles, claimedPaths);
+            });
+            foreach (var promotion in promotions)
             {
                 _logger.LogInformation(
                     "Primary STRM of {Folder} is gone, stream {StreamId} is the primary now: {Previous} renamed to {Primary}",
@@ -1149,18 +1617,104 @@ public partial class StrmSyncService
             }
         }
 
+        if (UsesSnapshot(provider) && !cancellationToken.IsCancellationRequested)
+        {
+            CaptureDispatcharrProofs();
+            incompleteCatalog |= result.Errors > 0;
+        }
+
         // Save snapshot for next incremental sync. Grouping needs it too: the snapshot is what
         // records which folder each stream went to and whether the provider confirmed its id, and
         // the regroup action has nothing to work from without it (GitHub #88).
+        bool snapshotSaved = true;
         if (UsesSnapshot(provider) && !cancellationToken.IsCancellationRequested)
         {
             CurrentProgress.Phase = "Saving snapshot";
-            await SaveSnapshotAsync(provider, providerKey, allCollectedMovies, allCollectedSeries, allSeriesInfoDict, movieIdentities, seriesIdentities, hintSnapshot ?? categorySnapshot, unread, result.FailedItems, isIncrementalSync, cancellationToken).ConfigureAwait(false);
+            bool rewriteCarried = result.Errors > deferredDispatcharrMovies.Count
+                || !unread.MovieCategoryIds.IsEmpty
+                || !unread.SeriesCategoryIds.IsEmpty;
+            snapshotSaved = await SaveSnapshotAsync(provider, providerKey, allCollectedMovies, allCollectedSeries, allSeriesInfoDict, movieIdentities, seriesIdentities, dispatcharrCandidates, dispatcharrProofs, deferredDispatcharrMovies, categorySnapshot ?? hintSnapshot, unread, result.FailedItems, isIncrementalSync, incompleteCatalog, rewriteCarried, recoveryJournal, cancellationToken).ConfigureAwait(false);
+            if (!snapshotSaved)
+            {
+                incompleteCatalog = true;
+                result.AddErrors(1);
+                result.Error = "Provider snapshot could not be persisted.";
+            }
         }
 
         result.WasIncrementalSync = isIncrementalSync;
         result.EndTime = DateTime.UtcNow;
-        result.Success = true;
+        result.Success = !incompleteCatalog;
+        if (incompleteCatalog)
+        {
+            result.Error = "Provider sync was incomplete or reported errors; inspect the server log for details.";
+        }
+
+        if (result.Success && !incompleteCatalog && result.Errors == 0 && snapshotSaved)
+        {
+            try
+            {
+                Plugin.WithExternalXmltvConfigurationLock(
+                    () => catalogStore.CommitProvider(provider, Plugin.Instance.Configuration, cancellationToken));
+                bool finalized = await recoveryJournal.CommitAsync(cancellationToken).ConfigureAwait(false);
+                if (finalized)
+                {
+                    catalogStore.ClearProviderBaselineBackup();
+                }
+                else
+                {
+                    result.Success = false;
+                    result.AddErrors(1);
+                    result.Error = "Provider content is committed, but recovery backup finalization is pending.";
+                    _logger.LogWarning("Provider {Provider} content committed, but recovery backup finalization is pending", provider.Name);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                catalogStore.RestoreProviderBaseline();
+                await recoveryJournal.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                result.Success = false;
+                result.AddErrors(1);
+                result.Error = "Provider catalog baseline or recovery journal could not be committed.";
+                _logger.LogError(ex, "Could not commit provider {Provider} recovery state", provider.Name);
+                catalogStore.RestoreProviderBaseline();
+                await recoveryJournal.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            foreach (int categoryId in movieCatalog.Categories)
+            {
+                string categoryKey = $"movie:{categoryId}";
+                if (unread.MovieCategoryIds.TryGetValue(categoryId, out _))
+                {
+                    recoveryJournal.MarkCategoryFailed(categoryKey);
+                }
+                else
+                {
+                    recoveryJournal.MarkCategoryCompleted(categoryKey);
+                }
+            }
+
+            foreach (int categoryId in seriesCatalog.Categories)
+            {
+                string categoryKey = $"series:{categoryId}";
+                if (unread.SeriesCategoryIds.TryGetValue(categoryId, out _))
+                {
+                    recoveryJournal.MarkCategoryFailed(categoryKey);
+                }
+                else
+                {
+                    recoveryJournal.MarkCategoryCompleted(categoryKey);
+                }
+            }
+
+            await recoveryJournal.LeavePartialAsync(cancellationToken).ConfigureAwait(false);
+        }
 
         _logger.LogInformation(
             "{SyncType} sync completed for {ProviderName}: Movies({MoviesCreated} added, {MoviesUpdated} updated, {MoviesSkipped} skipped, {MoviesDeleted} deleted), Series({SeriesCreated} added, {SeriesSkipped} skipped), Episodes({EpisodesCreated} added, {EpisodesUpdated} updated, {EpisodesSkipped} skipped, {EpisodesDeleted} deleted)",
@@ -1219,6 +1773,11 @@ public partial class StrmSyncService
         globalResult.EpisodeOrphansExamined += providerResult.EpisodeOrphansExamined;
         globalResult.OrphanCleanupBlockedByEmptySelection =
             globalResult.OrphanCleanupBlockedByEmptySelection || providerResult.OrphanCleanupBlockedByEmptySelection;
+        globalResult.OrphanCleanupBlockedByIncompleteCatalog =
+            globalResult.OrphanCleanupBlockedByIncompleteCatalog || providerResult.OrphanCleanupBlockedByIncompleteCatalog;
+        globalResult.OrphanCleanupBlockedByOwnership =
+            globalResult.OrphanCleanupBlockedByOwnership || providerResult.OrphanCleanupBlockedByOwnership;
+        globalResult.CatalogCleanupReasons.AddRange(providerResult.CatalogCleanupReasons);
 
         if (providerResult.OrphanCleanupBlockedByThreshold)
         {
@@ -1334,13 +1893,18 @@ public partial class StrmSyncService
         ContentSnapshot? previousSnapshot,
         ConcurrentBag<StreamInfo> allCollectedMovies,
         ConcurrentDictionary<int, ItemIdentity> movieIdentities,
+        ConcurrentDictionary<int, DispatcharrMovieProvenanceVerifier.Candidate> dispatcharrCandidates,
+        ConcurrentDictionary<int, byte> deferredDispatcharrMovies,
         ContentSnapshot? groupingHint,
         MovieRoleLedger roleLedger,
         UnreadCategories unread,
         ConcurrentDictionary<string, byte> supersededFiles,
+        CatalogObservation movieCatalog,
+        ConcurrentBag<Action> deferredMovieSuppression,
+        RecoverableSyncJournal recoveryJournal,
         CancellationToken cancellationToken)
     {
-        var connectionInfo = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        var connectionInfo = Plugin.CreateProviderConnection(provider);
         var globalConfig = Plugin.Instance.Configuration;
         bool movieRouteIsUnique = IsMovieRouteUnique(globalConfig.Providers, provider);
 
@@ -1348,7 +1912,7 @@ public partial class StrmSyncService
         // to, a file only counts as ours when its URL also points at our server.
         var owners = CreateOwnerResolver(provider);
         var categories = await _client.GetVodCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
-        var processedStreamIds = new ConcurrentDictionary<int, bool>();
+        var processedStreamIds = movieCatalog.ProcessedIds;
 
         // Language labels for movie versions come from the names of the categories a stream sits
         // in. A provider can list a category id twice; the first name wins.
@@ -1486,6 +2050,9 @@ public partial class StrmSyncService
         }
 
         categories = filteredCategories;
+        movieCatalog.SetSelection(selection.ShouldSync);
+        movieCatalog.SetCategories(categories.Select(category => category.CategoryId)
+            .Concat(selection.ConfiguredIds.Where(selection.ShouldSync)));
 
         // Determine batch size - 0 means process all at once (legacy behavior).
         // Math.Max keeps the division below defined when the selection resolves to no categories
@@ -1535,10 +2102,13 @@ public partial class StrmSyncService
             provider.EnableDispatcharrMode &&
             !lightweightMovieSync &&
             !string.IsNullOrEmpty(provider.DispatcharrApiUser);
+        var dispatcharrBaseUrl = provider.EffectiveDispatcharrBaseUrl;
+        var dispatcharr = enableDispatcharrMode
+            ? _dispatcharrClient.ForConnection(dispatcharrBaseUrl, provider.DispatcharrApiUser, provider.DispatcharrApiPass)
+            : _dispatcharrClient;
         if (enableDispatcharrMode)
         {
-            _dispatcharrClient.RequestDelayMs = provider.RequestDelayMs;
-            _dispatcharrClient.Configure(provider.DispatcharrApiUser, provider.DispatcharrApiPass);
+            dispatcharr.RequestDelayMs = provider.RequestDelayMs;
             _logger.LogInformation("Dispatcharr mode enabled, will discover multi-stream providers per movie");
         }
 
@@ -1655,6 +2225,12 @@ public partial class StrmSyncService
                     {
                         var streams = await _client.GetVodStreamsByCategoryAsync(connectionInfo, category.CategoryId, ct)
                             .ConfigureAwait(false);
+                        if (streams.Any(stream => stream is null || stream.StreamId <= 0 || string.IsNullOrWhiteSpace(stream.Name)))
+                        {
+                            throw new InvalidDataException("The VOD category contains invalid movie identities.");
+                        }
+
+                        movieCatalog.RecordListing(category.CategoryId, streams.Select(stream => stream.StreamId));
                         categoryItemCounts[category.CategoryId] = streams.Count;
                         foreach (var stream in streams)
                         {
@@ -1936,6 +2512,15 @@ public partial class StrmSyncService
                         }
 
                         losers.Add(stream.StreamId);
+                        var previousIdentity = EffectiveMovieIdentity(movieIdentities, groupingHint, stream.StreamId);
+                        movieIdentities.TryAdd(
+                            stream.StreamId,
+                            new ItemIdentity(
+                                previousIdentity.FolderName,
+                                tmdbId,
+                                null,
+                                tmdbOverrides.ContainsKey(baseName) ? ItemIdSource.Override : ItemIdSource.Provider,
+                                previousIdentity.GroupOwnerStreamId));
                     }
                 }
             }
@@ -2070,9 +2655,67 @@ public partial class StrmSyncService
                 }).ToList();
 
                 // Track existing STRM paths for unchanged movies (orphan protection)
+                int skipped = 0;
                 foreach (var m in unchangedMovies)
                 {
-                    KeepExistingMovieFiles(m.Stream.Name, m.Stream.StreamId, m.CategoryIds, provider, moviesPath, folderMappings, existingMovieFolders, groupingHint, syncedFiles, roleLedger, owners);
+                    if (enableDispatcharrMode)
+                    {
+                        var recorded = previousSnapshot.Movies[m.Stream.StreamId];
+                        var folders = m.CategoryIds
+                            .SelectMany(id => folderMappings.TryGetValue(id, out var mapped) ? mapped : Enumerable.Empty<string>())
+                            .DefaultIfEmpty(string.Empty)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .Select(folder => Path.Combine(moviesPath, folder, recorded.FolderName))
+                            .ToArray();
+                        bool duplicateUuid = recorded.DispatcharrProvenance is { IsXtreamFallback: false } recordedProof
+                            && previousSnapshot.Movies.Any(other => other.Key != m.Stream.StreamId
+                                && SameDispatcharrUuid(recordedProof, other.Value.DispatcharrProvenance));
+                        if (!string.IsNullOrEmpty(recorded.FolderName)
+                            && !duplicateUuid
+                            && DispatcharrMovieProvenanceVerifier.Verify(
+                                provider,
+                                globalConfig.Providers,
+                                m.Stream.StreamId,
+                                moviesPath,
+                                folders,
+                                recorded.DispatcharrProvenance,
+                                out var verifiedPaths))
+                        {
+                            foreach (string path in verifiedPaths)
+                            {
+                                syncedFiles.TryAdd(path, 0);
+                            }
+
+                            skipped++;
+                        }
+                        else
+                        {
+                            deferredDispatcharrMovies.TryAdd(m.Stream.StreamId, 0);
+                            errors++;
+                            failedItems.Add(new FailedItem
+                            {
+                                ItemType = "Movie",
+                                ItemId = m.Stream.StreamId,
+                                Name = m.Stream.Name,
+                                ErrorMessage = "Dispatcharr movie output requires verification; existing files were preserved and no extra provider lookup was made.",
+                            });
+                            _logger.LogWarning(
+                                "Dispatcharr movie {MovieId} requires output verification; preserving existing files without an extra provider lookup",
+                                m.Stream.StreamId);
+                        }
+
+                        continue;
+                    }
+
+                    bool filesExist = KeepExistingMovieFiles(m.Stream.Name, m.Stream.StreamId, m.CategoryIds, provider, moviesPath, folderMappings, existingMovieFolders, groupingHint, syncedFiles, roleLedger, owners);
+                    filesExist &= m.CategoryIds
+                        .SelectMany(id => folderMappings.TryGetValue(id, out var folders) ? folders : Enumerable.Empty<string>())
+                        .DefaultIfEmpty(string.Empty)
+                        .All(folder => streamFolders.TryGetValue(folder, out var index)
+                            && index.TryGetValue(m.Stream.StreamId, out var placements)
+                            && placements.Count > 0);
+
+                    bool suppressed = false;
                     if (oneStreamPerVersionLabelActive
                         && TryGetOneStreamVersionKey(
                             m.Stream,
@@ -2097,7 +2740,8 @@ public partial class StrmSyncService
                             unchangedWinner,
                             owners))
                     {
-                        RemoveSuppressedMovieFiles(
+                        suppressed = true;
+                        deferredMovieSuppression.Add(() => RemoveSuppressedMovieFiles(
                             moviesPath,
                             m.Stream.Name,
                             unchangedWinner,
@@ -2109,11 +2753,53 @@ public partial class StrmSyncService
                             new HashSet<int> { m.Stream.StreamId },
                             owners,
                             supersededFiles,
-                            IsMovieRouteUnique(Plugin.Instance.Configuration.Providers, provider));
+                            IsMovieRouteUnique(Plugin.Instance.Configuration.Providers, provider),
+                            recoveryJournal));
+                    }
+
+                    if (filesExist
+                        && oneStreamPerVersionLabelActive
+                        && TryGetOneStreamVersionKey(
+                            m.Stream,
+                            allCategoryIdsByStream?.GetValueOrDefault(m.Stream.StreamId) ?? m.CategoryIds,
+                            categoryNameById,
+                            tmdbOverrides,
+                            vodInfoCache,
+                            provider.CustomTitleRemoveTerms,
+                            languageRules,
+                            provider.VersionLanguageDefault,
+                            OnLanguageRuleTimeout,
+                            out string winnerKey)
+                        && oneStreamWinners.TryGetValue(winnerKey, out int winnerId)
+                        && m.Stream.StreamId == winnerId
+                        && oneStreamLosers.TryGetValue(winnerKey, out var suppressedIds))
+                    {
+                        deferredMovieSuppression.Add(() => RemoveSuppressedMovieFiles(
+                            moviesPath,
+                            m.Stream.Name,
+                            winnerId,
+                            m.CategoryIds,
+                            provider,
+                            folderMappings,
+                            existingMovieFolders,
+                            groupingHint,
+                            suppressedIds,
+                            owners,
+                            supersededFiles,
+                            movieRouteIsUnique,
+                            recoveryJournal));
+                    }
+
+                    if (filesExist || suppressed)
+                    {
+                        skipped++;
+                    }
+                    else
+                    {
+                        batchMovies.Add(m);
                     }
                 }
 
-                var skipped = unchangedMovies.Count;
                 if (skipped > 0)
                 {
                     _logger.LogInformation("Incremental sync: skipping {Skipped} unchanged movies, processing {Count} changed", skipped, batchMovies.Count);
@@ -2199,6 +2885,7 @@ public partial class StrmSyncService
 
             // Pre-fetch Dispatcharr providers for movies in this batch
             var dispatcharrCache = new ConcurrentDictionary<int, (string Uuid, List<Client.Models.DispatcharrMovieProvider> Providers)>();
+            var invalidDispatcharrDetails = new ConcurrentDictionary<int, byte>();
             if (enableDispatcharrMode && batchMovies.Count > 0)
             {
                 int dpFetched = 0;
@@ -2217,10 +2904,17 @@ public partial class StrmSyncService
                     {
                         try
                         {
-                            var detail = await _dispatcharrClient.GetMovieDetailAsync(provider.EffectiveDispatcharrBaseUrl, movieEntry.Stream.StreamId, ct).ConfigureAwait(false);
+                            var detail = await dispatcharr.GetMovieDetailAsync(dispatcharrBaseUrl, movieEntry.Stream.StreamId, ct).ConfigureAwait(false);
+                            if (detail is { Id: > 0 } && detail.Id != movieEntry.Stream.StreamId)
+                            {
+                                invalidDispatcharrDetails.TryAdd(movieEntry.Stream.StreamId, 0);
+                                _logger.LogWarning("Dispatcharr returned a different movie identity for {MovieId}", movieEntry.Stream.StreamId);
+                                return;
+                            }
+
                             if (detail != null && !string.IsNullOrEmpty(detail.Uuid))
                             {
-                                var providers = await _dispatcharrClient.GetMovieProvidersAsync(provider.EffectiveDispatcharrBaseUrl, movieEntry.Stream.StreamId, ct).ConfigureAwait(false);
+                                var providers = await dispatcharr.GetMovieProvidersAsync(dispatcharrBaseUrl, movieEntry.Stream.StreamId, ct).ConfigureAwait(false);
                                 if (providers.Count > 1)
                                 {
                                     // Deduplicate by stream_id
@@ -2307,6 +3001,11 @@ public partial class StrmSyncService
 
                 try
                 {
+                    if (invalidDispatcharrDetails.ContainsKey(stream.StreamId))
+                    {
+                        throw new IOException("Dispatcharr returned a different movie identity; existing files were preserved.");
+                    }
+
                     string movieName = SanitizeFileName(stream.Name, provider.CustomTitleRemoveTerms, isMovie: true);
                     int? year = ExtractYear(stream.Name);
                     string baseName = year.HasValue ? $"{movieName} ({year})" : movieName;
@@ -2384,6 +3083,22 @@ public partial class StrmSyncService
                     if (existingFolderName == null &&
                         recordedPlacement is { FolderName.Length: > 0 })
                     {
+                        if (enableDispatcharrMode
+                            && dispatcharrCache.TryGetValue(stream.StreamId, out var existingDispatcharr)
+                            && DispatcharrChannelMap.IsUuid(existingDispatcharr.Uuid))
+                        {
+                            var candidate = new DispatcharrMovieProvenanceVerifier.Candidate(
+                                existingDispatcharr.Uuid,
+                                false,
+                                existingDispatcharr.Providers.Select(p => p.StreamId).ToArray(),
+                                targetFolders.Select(folder => Path.Combine(moviesPath, folder, recordedPlacement.FolderName)).ToArray());
+                            if (DispatcharrMovieProvenanceVerifier.Capture(
+                                provider, globalConfig.Providers, stream.StreamId, moviesPath, candidate) != null)
+                            {
+                                existingFolderName = recordedPlacement.FolderName;
+                            }
+                        }
+
                         bool recordedFolderStillExists = targetFolders.Any(targetFolder =>
                         {
                             string movieBasePath = string.IsNullOrEmpty(targetFolder)
@@ -2391,7 +3106,7 @@ public partial class StrmSyncService
                                 : Path.Combine(moviesPath, targetFolder);
                             return Directory.Exists(Path.Combine(movieBasePath, recordedPlacement.FolderName));
                         });
-                        if (recordedFolderStillExists)
+                        if (existingFolderName == null && recordedFolderStillExists)
                         {
                             throw new IOException(
                                 "The recorded Movie folder contains no verifiable file for this provider stream.");
@@ -2625,6 +3340,8 @@ public partial class StrmSyncService
 
                     // Build STRM URLs and filenames — Dispatcharr multi-stream or standard single-stream
                     var strmEntries = new List<(string StreamUrl, string StrmFileName)>();
+                    string? dispatcharrMovieUuid = null;
+                    var dispatcharrStreamIds = new List<int>();
                     // A value that is not a uuid would go into the STRM URL as is; fall back to
                     // the Xtream URL instead.
                     if (enableDispatcharrMode &&
@@ -2633,6 +3350,7 @@ public partial class StrmSyncService
                     {
                         var providers = movieProviderInfo.Providers;
                         string uuid = movieProviderInfo.Uuid;
+                        dispatcharrMovieUuid = uuid;
                         for (int i = 0; i < providers.Count; i++)
                         {
                             // EffectiveDispatcharrBaseUrl, not the Xtream base. Every REST call in
@@ -2648,6 +3366,7 @@ public partial class StrmSyncService
                                 VersionLanguageLabeler.Combine(languageLabel, i == 0 ? null : $"Version {i + 1}"),
                                 provider.RegexRemovalPatterns);
                             strmEntries.Add((providerStreamUrl, strmFileName));
+                            dispatcharrStreamIds.Add(providers[i].StreamId);
                         }
                     }
                     else
@@ -2656,6 +3375,7 @@ public partial class StrmSyncService
                         string streamUrl = $"{connectionInfo.BaseUrl}/movie/{connectionInfo.UserName}/{connectionInfo.Password}/{stream.StreamId}.{extension}";
                         string strmFileName = BuildMovieStrmFileName(folderName, versionLabel, provider.RegexRemovalPatterns);
                         strmEntries.Add((streamUrl, strmFileName));
+                        dispatcharrStreamIds.Add(stream.StreamId);
                     }
 
                     bool anyCreated = false;
@@ -2816,7 +3536,11 @@ public partial class StrmSyncService
                             }
 
                             // Stream URL changed, update the STRM file
-                            await File.WriteAllTextAsync(strmPath, streamUrl, ct).ConfigureAwait(false);
+                            await recoveryJournal.ReplaceTextAsync(
+                                strmPath,
+                                streamUrl,
+                                ct,
+                                categoryKeys: categoryIds.Select(categoryId => $"movie:{categoryId}")).ConfigureAwait(false);
                             ownFilesNow.Add(strmPath);
                             anyUpdated = true;
                             allSkipped = false;
@@ -2831,7 +3555,11 @@ public partial class StrmSyncService
                         // Write STRM file
                         try
                         {
-                            await File.WriteAllTextAsync(strmPath, streamUrl, ct).ConfigureAwait(false);
+                            await recoveryJournal.ReplaceTextAsync(
+                                strmPath,
+                                streamUrl,
+                                ct,
+                                categoryKeys: categoryIds.Select(categoryId => $"movie:{categoryId}")).ConfigureAwait(false);
                             ownFilesNow.Add(strmPath);
                             anyCreated = true;
                             roleLedger.NoteCreated(strmPath);
@@ -2869,7 +3597,7 @@ public partial class StrmSyncService
                                 out string currentKey)
                             && oneStreamLosers.TryGetValue(currentKey, out var loserIds))
                         {
-                            RemoveSuppressedMovieFilesInFolder(
+                            deferredMovieSuppression.Add(() => RemoveSuppressedMovieFilesInFolder(
                                 moviesPath,
                                 movieFolder,
                                 stream.StreamId,
@@ -2878,7 +3606,8 @@ public partial class StrmSyncService
                                 supersededFiles,
                                 connectionInfo.BaseUrl,
                                 connectionInfo.UserName,
-                                movieRouteIsUnique);
+                                movieRouteIsUnique,
+                                recoveryJournal));
                         }
 
                         // A label change renames the stream's file: labels turned on or off, or a
@@ -2898,7 +3627,8 @@ public partial class StrmSyncService
                                 supersededFiles,
                                 connectionInfo.BaseUrl,
                                 connectionInfo.UserName,
-                                movieRouteIsUnique);
+                                movieRouteIsUnique,
+                                recoveryJournal);
                         }
 
                         // Write NFO with provider ID and/or media info (only for first target folder)
@@ -2996,7 +3726,9 @@ public partial class StrmSyncService
                                     youtubeTrailerId: vodInfo?.Info?.YoutubeTrailer,
                                     dateAdded: AddedDateParser.Parse(stream.Added),
                                     posterUrl: vodInfo?.Info?.MovieImage ?? stream.StreamIcon,
-                                    backdropUrl: vodInfo?.Info?.BackdropPaths.FirstOrDefault()).ConfigureAwait(false);
+                                    backdropUrl: vodInfo?.Info?.BackdropPaths.FirstOrDefault(),
+                                    recoveryJournal: recoveryJournal,
+                                    providerId: provider.ProviderId).ConfigureAwait(false);
                                 }
                                 catch
                                 {
@@ -3054,6 +3786,15 @@ public partial class StrmSyncService
                                 // File already exists or copy failed, continue
                             }
                         }
+                    }
+
+                    if (enableDispatcharrMode && UsesSnapshot(provider))
+                    {
+                        dispatcharrCandidates[stream.StreamId] = new DispatcharrMovieProvenanceVerifier.Candidate(
+                            dispatcharrMovieUuid,
+                            dispatcharrMovieUuid is null,
+                            dispatcharrStreamIds,
+                            targetFolders.Select(folder => Path.Combine(moviesPath, folder, folderName)).ToArray());
                     }
 
                     if (anyCreated)
@@ -3133,35 +3874,12 @@ public partial class StrmSyncService
         // fetched leaves it incomplete, and then no stream counts as gone: it may be in that category.
         // A movie kept for an unread category is still listed as far as this run knows, so it counts
         // as present and keeps its primary (GitHub #171).
-        roleLedger.SetCatalogue(processedStreamIds.Keys.Concat(unread.KeptMovies.Keys), categoryFetchFailures == 0);
         unread.MovieListingComplete = categoryFetchFailures == 0 && categories.Count > 0;
         if (categoryFetchFailures > 0)
         {
             _logger.LogWarning(
                 "{Count} VOD categories could not be fetched, so no movie primary is handed over or promoted this sync: a stream that looks gone may only be in a category that failed",
                 categoryFetchFailures);
-        }
-
-        // Streams that wrote an alternative next to the primary of a stream the provider no longer
-        // lists take that file over in place, and the lowest stream id of a folder this sync wrote
-        // gets the plain name. Both need the whole catalogue, which no single batch has.
-        foreach (var change in roleLedger.SettleNewStreams(syncedFiles, claimedPaths))
-        {
-            _logger.LogInformation(
-                "Movie STRM role settled ({Kind}): stream {StreamId} holds {Primary}, moved from {Previous}",
-                change.Kind,
-                change.StreamId,
-                Path.GetFileName(change.PrimaryPath),
-                Path.GetFileName(change.PreviousPath));
-            ReassignGroupOwner(change.StreamId, allCollectedMovies, movieIdentities, groupingHint);
-
-            // The alternative this stream wrote was counted as a new movie, but the takeover only rewrote
-            // an existing primary in place, which is an update.
-            if (change.Kind == "takeover" && moviesCreated > 0)
-            {
-                moviesCreated--;
-                moviesUpdated++;
-            }
         }
 
         // Update result with thread-safe counters
@@ -3252,9 +3970,11 @@ public partial class StrmSyncService
         ConcurrentDictionary<int, SeriesStreamInfo> allSeriesInfoDict,
         ConcurrentDictionary<int, ItemIdentity> seriesIdentities,
         UnreadCategories unread,
+        CatalogObservation seriesObservation,
+        RecoverableSyncJournal recoveryJournal,
         CancellationToken cancellationToken)
     {
-        var connectionInfo = new ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+        var connectionInfo = Plugin.CreateProviderConnection(provider);
         var providerKey = SnapshotService.BuildProviderKey(providerIndex, provider.BaseUrl);
         var seriesCatalog = await _seriesCatalogStore.LoadAsync(providerKey, cancellationToken).ConfigureAwait(false)
             ?? new SeriesCatalogSnapshot();
@@ -3391,6 +4111,9 @@ public partial class StrmSyncService
         }
 
         var categories = filteredCategories;
+        seriesObservation.SetSelection(selection.ShouldSync);
+        seriesObservation.SetCategories(categories.Select(category => category.CategoryId)
+            .Concat(selection.ConfiguredIds.Where(selection.ShouldSync)));
 
         // Determine batch size - 0 means process all at once (legacy behavior).
         // Math.Max keeps the division below defined when the selection resolves to no categories
@@ -3589,6 +4312,16 @@ public partial class StrmSyncService
                             connectionInfo,
                             category.CategoryId,
                             ct).ConfigureAwait(false);
+                        if (seriesList.Any(series => series is null || series.SeriesId <= 0 || string.IsNullOrWhiteSpace(series.Name)))
+                        {
+                            throw new InvalidDataException("The series category contains invalid series identities.");
+                        }
+
+                        if (seriesObservation.Categories.Contains(category.CategoryId))
+                        {
+                            seriesObservation.RecordListing(category.CategoryId, seriesList.Select(series => series.SeriesId));
+                        }
+
                         categoryItemCounts[category.CategoryId] = seriesList.Count;
                         listingsByCategory[category.CategoryId] = seriesList;
                     }
@@ -3732,7 +4465,7 @@ public partial class StrmSyncService
                     string parentPath = string.IsNullOrEmpty(targetFolder)
                         ? seriesPath
                         : Path.Combine(seriesPath, targetFolder);
-                    string lookupKey = parentPath + "|" + baseName;
+                    string lookupKey = parentPath + "|" + FolderIdentity.StripIdTag(baseName);
                     if (failedSeriesFolderScanParents.Contains(seriesPath) ||
                         failedSeriesFolderScanParents.Contains(parentPath) ||
                         ambiguousSeriesFolderKeys.Contains(lookupKey) ||
@@ -3766,7 +4499,7 @@ public partial class StrmSyncService
                         string parentPath = string.IsNullOrEmpty(targetFolder)
                             ? seriesPath
                             : Path.Combine(seriesPath, targetFolder);
-                        string lookupKey = parentPath + "|" + baseName;
+                        string lookupKey = parentPath + "|" + FolderIdentity.StripIdTag(baseName);
                         if (seriesFolderPathsByKey.TryGetValue(lookupKey, out var candidates))
                         {
                             foreach (var candidate in candidates)
@@ -3868,7 +4601,7 @@ public partial class StrmSyncService
                         string seriesBasePath = string.IsNullOrEmpty(targetFolder)
                             ? seriesPath
                             : Path.Combine(seriesPath, targetFolder);
-                        var lookupKey = seriesBasePath + "|" + baseName;
+                        var lookupKey = seriesBasePath + "|" + FolderIdentity.StripIdTag(baseName);
                         if (seriesFolderLookup.TryGetValue(lookupKey, out var match))
                         {
                             // Count episodes and seasons for skipped series (dashboard totals)
@@ -4063,7 +4796,7 @@ public partial class StrmSyncService
 
                             // Find matching folder via O(1) lookup (baseName may have [tmdbid-X]/[tvdbid-X] suffix)
                             bool foundMatch = false;
-                            var lookupKey = seriesBasePath + "|" + baseName;
+                            var lookupKey = seriesBasePath + "|" + FolderIdentity.StripIdTag(baseName);
                             if (seriesFolderLookup.TryGetValue(lookupKey, out var match) &&
                                 match.Count >= hintEntry.EpisodeCount &&
                                 EpisodeNumberSet.FolderHasEvery(
@@ -4133,18 +4866,9 @@ public partial class StrmSyncService
                     // Track for snapshot building
                     allSeriesInfoDict[series.SeriesId] = seriesInfo;
 
-                    // Early return if no episodes
                     if (seriesInfo.Episodes == null || seriesInfo.Episodes.Count == 0)
                     {
-                        // Logged because this branch writes nothing and records no failure, so
-                        // without it a series that never appears leaves no trace (GitHub #193).
-                        _logger.LogInformation(
-                            "Skipping series {SeriesName} ({SeriesId}): the provider returned no episodes for it",
-                            series.Name,
-                            series.SeriesId);
-                        Interlocked.Increment(ref seriesSkipped);
-                        // Note: ItemsProcessed is incremented in finally block
-                        return;
+                        throw new InvalidDataException("The provider returned no episodes for this series.");
                     }
 
                     // Try to get TMDB ID from provider
@@ -4221,7 +4945,7 @@ public partial class StrmSyncService
                             // Resolve actual folder via seriesFolderLookup to handle suffix mismatch
                             // (e.g. existing folder has [tvdbid-X] but lookup failed this sync)
                             string seriesFolderPath;
-                            var lookupKey = seriesBasePath + "|" + baseName;
+                            var lookupKey = seriesBasePath + "|" + FolderIdentity.StripIdTag(baseName);
                             if (seriesFolderLookup.TryGetValue(lookupKey, out var existingMatch))
                             {
                                 seriesFolderPath = existingMatch.Path;
@@ -4295,7 +5019,7 @@ public partial class StrmSyncService
                                     : Path.Combine(seriesPath, targetFolder);
                                 // Resolve actual folder via seriesFolderLookup to handle suffix mismatch
                                 string seriesFolderPath;
-                                var lookupKey = seriesBasePath + "|" + baseName;
+                                var lookupKey = seriesBasePath + "|" + FolderIdentity.StripIdTag(baseName);
                                 if (seriesFolderLookup.TryGetValue(lookupKey, out var existingMatch))
                                 {
                                     seriesFolderPath = existingMatch.Path;
@@ -4333,7 +5057,7 @@ public partial class StrmSyncService
                         // Resolve actual folder via seriesFolderLookup to handle suffix mismatch
                         // (e.g. existing folder has [tvdbid-X] but lookup failed this sync)
                         string seriesFolderPath;
-                        var lookupKey = seriesBasePath + "|" + baseName;
+                        var lookupKey = seriesBasePath + "|" + FolderIdentity.StripIdTag(baseName);
                         if (seriesFolderLookup.TryGetValue(lookupKey, out var existingMatch))
                         {
                             seriesFolderPath = existingMatch.Path;
@@ -4341,6 +5065,28 @@ public partial class StrmSyncService
                         else
                         {
                             seriesFolderPath = Path.Combine(seriesBasePath, seriesFolderName);
+                        }
+
+                        if (MovieFolderIndex.ContainsReparsePoint(seriesPath, seriesFolderPath) ||
+                            (Directory.Exists(seriesFolderPath) &&
+                             !IsSeriesFolderOwnedByProvider(
+                                 seriesFolderPath,
+                                 seriesOwnerPrefix,
+                                 seriesOwnerPrefixIsUnique,
+                                 new ConcurrentDictionary<string, string[]>())))
+                        {
+                            KeepSeriesFolderFilesForProtection(seriesFolderPath, existingStrmFiles, syncedFiles);
+                            Interlocked.Increment(ref errors);
+                            Interlocked.Increment(ref seriesSkipped);
+                            failedItems.Add(new FailedItem
+                            {
+                                ItemType = "Series",
+                                ItemId = series.SeriesId,
+                                Name = series.Name,
+                                ErrorMessage = "Existing Series destination ownership is foreign, mixed, or unknown; no further files were written.",
+                            });
+                            _logger.LogWarning("Skipping Series {SeriesName}: destination ownership could not be verified", series.Name);
+                            return;
                         }
 
                         bool isNewSeries = !Directory.Exists(seriesFolderPath);
@@ -4389,6 +5135,24 @@ public partial class StrmSyncService
 
                                 if (File.Exists(strmPath))
                                 {
+                                    var episodeOwner = new StrmOwnerResolver(connectionInfo.BaseUrl, true, null, connectionInfo.UserName);
+                                    if (!seriesOwnerPrefixIsUnique ||
+                                        MovieFolderIndex.ContainsReparsePoint(seriesPath, strmPath) ||
+                                        !episodeOwner.OwnsEpisodeUrl(ReadStrmUrl(strmPath)))
+                                    {
+                                        KeepSeriesFolderFilesForProtection(seriesFolderPath, existingStrmFiles, syncedFiles);
+                                        Interlocked.Increment(ref errors);
+                                        failedItems.Add(new FailedItem
+                                        {
+                                            ItemType = "Series",
+                                            ItemId = series.SeriesId,
+                                            Name = series.Name,
+                                            ErrorMessage = "Existing episode ownership could not be verified; no further files were written.",
+                                        });
+                                        _logger.LogWarning("Skipping Series {SeriesName}: episode ownership could not be verified", series.Name);
+                                        return;
+                                    }
+
                                     if (StrmContentMatches(strmPath, streamUrl))
                                     {
                                         Interlocked.Increment(ref episodesSkipped);
@@ -4396,7 +5160,11 @@ public partial class StrmSyncService
                                     }
 
                                     // Stream URL changed, update the STRM file
-                                    await File.WriteAllTextAsync(strmPath, streamUrl, ct).ConfigureAwait(false);
+                                    await recoveryJournal.ReplaceTextAsync(
+                                        strmPath,
+                                        streamUrl,
+                                        ct,
+                                        categoryKeys: categoryIds.Select(categoryId => $"series:{categoryId}")).ConfigureAwait(false);
                                     Interlocked.Increment(ref episodesUpdated);
                                     continue;
                                 }
@@ -4407,7 +5175,11 @@ public partial class StrmSyncService
                                 // Write STRM file
                                 try
                                 {
-                                    await File.WriteAllTextAsync(strmPath, streamUrl, ct).ConfigureAwait(false);
+                                    await recoveryJournal.ReplaceTextAsync(
+                                        strmPath,
+                                        streamUrl,
+                                        ct,
+                                        categoryKeys: categoryIds.Select(categoryId => $"series:{categoryId}")).ConfigureAwait(false);
                                     Interlocked.Increment(ref episodesCreated);
                                     seasonHasNewEpisodes = true;
                                     seriesHasNewEpisodes = true;
@@ -4441,7 +5213,9 @@ public partial class StrmSyncService
                                         premiered: episode.Info.ReleaseDate,
                                         rating: episode.Info.Rating,
                                         dateAdded: episode.Added,
-                                        thumbUrl: episode.Info.MovieImage).ConfigureAwait(false);
+                                        thumbUrl: episode.Info.MovieImage,
+                                        recoveryJournal: recoveryJournal,
+                                        providerId: provider.ProviderId).ConfigureAwait(false);
                                 }
 
                                 // Collect episode thumbnail for batch download
@@ -4523,7 +5297,9 @@ public partial class StrmSyncService
                                 cast: series.Cast,
                                 rating: series.Rating,
                                 posterUrl: series.Cover,
-                                backdropUrl: series.BackdropPaths.FirstOrDefault()).ConfigureAwait(false);
+                                backdropUrl: series.BackdropPaths.FirstOrDefault(),
+                                recoveryJournal: recoveryJournal,
+                                providerId: provider.ProviderId).ConfigureAwait(false);
                         }
                     }
 
@@ -4889,7 +5665,7 @@ public partial class StrmSyncService
             string seriesBasePath = string.IsNullOrEmpty(targetFolder)
                 ? seriesPath
                 : Path.Combine(seriesPath, targetFolder);
-            if (!seriesFolderLookup.TryGetValue(seriesBasePath + "|" + baseName, out var match))
+            if (!seriesFolderLookup.TryGetValue(seriesBasePath + "|" + FolderIdentity.StripIdTag(baseName), out var match))
             {
                 continue;
             }
@@ -4933,7 +5709,7 @@ public partial class StrmSyncService
             string seriesBasePath = string.IsNullOrEmpty(targetFolder)
                 ? seriesPath
                 : Path.Combine(seriesPath, targetFolder);
-            var lookupKey = seriesBasePath + "|" + baseName;
+            var lookupKey = seriesBasePath + "|" + FolderIdentity.StripIdTag(baseName);
             if (!seriesFolderLookup.TryGetValue(lookupKey, out var match) ||
                 match.Count < expectedEpisodeCount ||
                 !EpisodeNumberSet.FolderHasEvery(match.Path, expectedEpisodeNumbers, expectedEpisodeCount, listing))
@@ -5784,7 +6560,7 @@ public partial class StrmSyncService
     /// does not write: unchanged in an incremental sync, or listed in a category the provider did
     /// not answer for (GitHub #171).
     /// </summary>
-    private static void KeepExistingMovieFiles(
+    private static bool KeepExistingMovieFiles(
         string title,
         int streamId,
         IEnumerable<int> categoryIds,
@@ -5828,8 +6604,10 @@ public partial class StrmSyncService
             targetFolders.Add(string.Empty);
         }
 
+        bool allFoldersPresent = true;
         foreach (var targetFolder in targetFolders)
         {
+            bool found = false;
             string movieBasePath = string.IsNullOrEmpty(targetFolder)
                 ? moviesPath
                 : Path.Combine(moviesPath, targetFolder);
@@ -5840,10 +6618,11 @@ public partial class StrmSyncService
                 if (ownFilesOnly)
                 {
                     ProtectOwnStrmFilesIn(Path.Combine(movieBasePath, existingFolderName), streamId, syncedFiles);
+                    found = true;
                 }
                 else
                 {
-                    ProtectOwnStrmIn(Path.Combine(movieBasePath, existingFolderName), streamId, syncedFiles, roleLedger, owners, keepUnattributed: true, recordedGroupOwner);
+                    found = ProtectOwnStrmIn(Path.Combine(movieBasePath, existingFolderName), streamId, syncedFiles, roleLedger, owners, keepUnattributed: true, recordedGroupOwner);
                 }
             }
 
@@ -5856,9 +6635,13 @@ public partial class StrmSyncService
                 && groupingHint.Movies.TryGetValue(streamId, out var recordedMovie)
                 && !string.IsNullOrEmpty(recordedMovie.FolderName))
             {
-                ProtectOwnStrmIn(Path.Combine(movieBasePath, recordedMovie.FolderName), streamId, syncedFiles, roleLedger, owners, keepUnattributed: false, recordedGroupOwner);
+                found |= ProtectOwnStrmIn(Path.Combine(movieBasePath, recordedMovie.FolderName), streamId, syncedFiles, roleLedger, owners, keepUnattributed: false, recordedGroupOwner);
             }
+
+            allFoldersPresent &= found;
         }
+
+        return allFoldersPresent;
     }
 
     /// <summary>
@@ -5881,7 +6664,7 @@ public partial class StrmSyncService
             || provider.OneStreamPerVersionLabel;
 
     /// <summary>
-    /// Decides which categories are unread this run, and for those still within the limit keeps
+    /// Decides which categories are unread this run, and keeps
     /// the files and snapshot entries of the items the previous snapshot recorded under them
     /// (GitHub #171). Shared by movies and series; the callbacks do the type-specific part.
     /// </summary>
@@ -5925,9 +6708,9 @@ public partial class StrmSyncService
             unreadIds.TryAdd(categoryId, 0);
             var categoryName = fetchedCategories.FirstOrDefault(c => c.CategoryId == categoryId)?.CategoryName ?? string.Empty;
 
-            // The first unread run starts the clock; later ones keep its time, or the limit below
-            // would never be reached.
+            // Preserve the first unread time for diagnostics.
             var since = previousSince != null && previousSince.TryGetValue(categoryId, out var recorded) ? recorded : now;
+            sinceToSave[categoryId] = since;
 
             var underCategory = previousItems
                 .Where(p => categoryOf(p.Value) == categoryId && !excluded(p.Key))
@@ -5939,30 +6722,12 @@ public partial class StrmSyncService
             // Keep that copy too; the item itself is already in the new snapshot (codex review).
             var listedElsewhere = underCategory.Where(p => collected(p.Key)).ToList();
 
-            // A failed category with nothing recorded under it has nothing to keep, and the fetch
-            // already logged its own warning. Starting a clock for it would only produce a
-            // misleading "no longer kept" warning a week later.
+            // A failed category with nothing recorded under it has nothing to keep.
             if (items.Count == 0 && listedElsewhere.Count == 0)
             {
                 continue;
             }
 
-            if (UnreadCategories.UnreadTooLong(since, now, provider.FullSyncIntervalDays))
-            {
-                // Long enough to believe the provider really emptied it. Neither the files nor the
-                // since-time are kept, so the items are cleaned up like any other orphan.
-                _logger.LogWarning(
-                    "{Kind} category {CategoryId} ({CategoryName}) has not been read since {Since:u}, longer than the full sync interval of {Days} days. Its {Count} items are no longer kept and are cleaned up as orphans.",
-                    kind,
-                    categoryId,
-                    categoryName,
-                    since,
-                    provider.FullSyncIntervalDays,
-                    items.Count);
-                continue;
-            }
-
-            sinceToSave[categoryId] = since;
             foreach (var (itemId, entry) in items)
             {
                 keep(itemId, entry);
@@ -5975,13 +6740,12 @@ public partial class StrmSyncService
 
             kept += items.Count;
             _logger.LogWarning(
-                "{Kind} category {CategoryId} ({CategoryName}) could not be read or came back empty although it had items before. Keeping its {Count} items from the previous sync; unread since {Since:u}, they are cleaned up after {Days} days.",
+                "{Kind} category {CategoryId} ({CategoryName}) could not be read or came back empty although it had items before. Keeping its {Count} items from the previous sync; unread since {Since:u}.",
                 kind,
                 categoryId,
                 categoryName,
                 items.Count,
-                since,
-                provider.FullSyncIntervalDays);
+                since);
         }
 
         return kept;
@@ -6004,7 +6768,7 @@ public partial class StrmSyncService
     /// <param name="owners">Tells whose stream a file's URL names.</param>
     /// <param name="keepUnattributed">Whether a file that cannot be attributed to any stream is kept.</param>
     /// <param name="groupOwner">The owner of the TMDB group the stream was a guest of, or null.</param>
-    private static void ProtectOwnStrmIn(
+    private static bool ProtectOwnStrmIn(
         string folder,
         int streamId,
         ConcurrentDictionary<string, byte> syncedFiles,
@@ -6015,9 +6779,10 @@ public partial class StrmSyncService
     {
         if (!Directory.Exists(folder))
         {
-            return;
+            return false;
         }
 
+        bool found = false;
         string legacySuffix = $" - {streamId}.strm";
         string? taggedSuffix = owners.AlternativeTag is null ? null : $" - {streamId} - {owners.AlternativeTag}.strm";
         foreach (var strmFile in Directory.GetFiles(folder, "*.strm"))
@@ -6043,17 +6808,21 @@ public partial class StrmSyncService
                 {
                     syncedFiles.TryAdd(strmFile, 0);
                     ledger.RegisterAlternative(Path.Combine(folder, obsoletePrimaryName), streamId, strmFile, groupOwner, groupOwner.HasValue, processed: false);
+                    found = true;
                 }
 
                 continue;
             }
 
             syncedFiles.TryAdd(strmFile, 0);
+            found = true;
             if (suffix is not null)
             {
                 ledger.RegisterAlternative(Path.Combine(folder, fileName[..^suffix.Length] + ".strm"), streamId, strmFile, groupOwner, groupOwner.HasValue, processed: false);
             }
         }
+
+        return found;
     }
 
     private void RemoveSuppressedMovieFilesInFolder(
@@ -6065,7 +6834,8 @@ public partial class StrmSyncService
         ConcurrentDictionary<string, byte> removed,
         string providerBaseUrl,
         string providerUsername,
-        bool providerRouteIsUnique)
+        bool providerRouteIsUnique,
+        RecoverableSyncJournal recoveryJournal)
     {
         if (!providerRouteIsUnique
             || !Directory.Exists(movieFolder)
@@ -6092,7 +6862,7 @@ public partial class StrmSyncService
 
             try
             {
-                File.Delete(path);
+                recoveryJournal.Delete(path);
                 removed.TryAdd(path, 0);
                 _logger.LogInformation(
                     "Removed {Path}: stream {StreamId} lost its deterministic version-label winner selection",
@@ -6121,7 +6891,8 @@ public partial class StrmSyncService
         IReadOnlySet<int> loserIds,
         StrmOwnerResolver owners,
         ConcurrentDictionary<string, byte> removed,
-        bool providerRouteIsUnique)
+        bool providerRouteIsUnique,
+        RecoverableSyncJournal recoveryJournal)
     {
         string movieName = SanitizeFileName(title, provider.CustomTitleRemoveTerms, isMovie: true);
         int? year = ExtractYear(title);
@@ -6169,7 +6940,8 @@ public partial class StrmSyncService
                     removed,
                     connection.BaseUrl,
                     connection.UserName,
-                    providerRouteIsUnique);
+                    providerRouteIsUnique,
+                    recoveryJournal);
             }
 
             if (groupingHint != null
@@ -6185,7 +6957,8 @@ public partial class StrmSyncService
                     removed,
                     connection.BaseUrl,
                     connection.UserName,
-                    providerRouteIsUnique);
+                    providerRouteIsUnique,
+                    recoveryJournal);
             }
         }
     }
@@ -6207,6 +6980,7 @@ public partial class StrmSyncService
     /// <param name="providerBaseUrl">The configured provider base URL.</param>
     /// <param name="providerUsername">The configured provider username.</param>
     /// <param name="providerRouteIsUnique">Whether the provider route identifies only this provider.</param>
+    /// <param name="recoveryJournal">The provider-scoped recoverable sync journal.</param>
     private void RemoveSupersededStrm(
         string moviesRoot,
         string movieFolder,
@@ -6217,7 +6991,8 @@ public partial class StrmSyncService
         ConcurrentDictionary<string, byte> removed,
         string providerBaseUrl,
         string providerUsername,
-        bool providerRouteIsUnique)
+        bool providerRouteIsUnique,
+        RecoverableSyncJournal recoveryJournal)
     {
         if (!providerRouteIsUnique ||
             !Directory.Exists(movieFolder) ||
@@ -6239,7 +7014,7 @@ public partial class StrmSyncService
 
             try
             {
-                File.Delete(path);
+                recoveryJournal.Delete(path);
                 removed.TryAdd(path, 0);
                 _logger.LogInformation("Removed {Path}: stream {StreamId} now writes a file with a different name", path, streamId);
             }
@@ -6919,12 +7694,42 @@ public partial class StrmSyncService
         }
     }
 
+    private static bool IsVerifiedProviderSidecar(string path, string? providerId)
+    {
+        if (string.IsNullOrWhiteSpace(providerId)
+            || !File.Exists(path)
+            || !path.EndsWith(".nfo", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        try
+        {
+            string prefix = "<!-- Jellyfin-Xtream-Library-Provider:";
+            string marker = prefix + providerId + " -->";
+            return File.ReadAllText(path).Contains(marker, StringComparison.Ordinal);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Deletes the NFO and thumbnail the sync writes next to an episode STRM file
     /// (<c>&lt;name&gt;.nfo</c> and <c>&lt;name&gt;-thumb.&lt;ext&gt;</c>). Missing files are ignored.
     /// </summary>
     /// <param name="strmPath">Path of the episode STRM file that was deleted.</param>
-    internal static void DeleteEpisodeSidecars(string strmPath)
+    /// <param name="recoveryJournal">Optional provider transaction journal.</param>
+    /// <param name="providerId">Stable provider identity used to verify NFO ownership.</param>
+    internal static void DeleteEpisodeSidecars(
+        string strmPath,
+        RecoverableSyncJournal? recoveryJournal = null,
+        string? providerId = null)
     {
         string? directory = Path.GetDirectoryName(strmPath);
         if (string.IsNullOrEmpty(directory))
@@ -6944,9 +7749,25 @@ public partial class StrmSyncService
 
         foreach (var sidecar in sidecars)
         {
+            string sidecarPath = Path.Combine(directory, sidecar);
+            if (!File.Exists(sidecarPath))
+            {
+                continue;
+            }
+
+            if (recoveryJournal is not null)
+            {
+                if (IsVerifiedProviderSidecar(sidecarPath, providerId))
+                {
+                    recoveryJournal.Delete(sidecarPath);
+                }
+
+                continue;
+            }
+
             try
             {
-                File.Delete(Path.Combine(directory, sidecar));
+                File.Delete(sidecarPath);
             }
             catch (IOException)
             {
@@ -6967,7 +7788,12 @@ public partial class StrmSyncService
     /// subtitle the user added, is left alone and keeps the folder from being removed.
     /// </summary>
     /// <param name="directory">Folder to clean.</param>
-    internal static void DeleteLeftoverSidecars(string directory)
+    /// <param name="recoveryJournal">Optional provider transaction journal.</param>
+    /// <param name="providerId">Stable provider identity used to verify sidecar ownership.</param>
+    internal static void DeleteLeftoverSidecars(
+        string directory,
+        RecoverableSyncJournal? recoveryJournal = null,
+        string? providerId = null)
     {
         try
         {
@@ -6981,7 +7807,17 @@ public partial class StrmSyncService
             {
                 if (IsFolderSidecarWrittenBySync(Path.GetFileName(file), Path.GetFileName(directory)))
                 {
-                    File.Delete(file);
+                    if (recoveryJournal is not null)
+                    {
+                        if (IsVerifiedProviderSidecar(file, providerId))
+                        {
+                            recoveryJournal.Delete(file);
+                        }
+                    }
+                    else
+                    {
+                        File.Delete(file);
+                    }
                 }
             }
         }
@@ -7098,13 +7934,19 @@ public partial class StrmSyncService
                 string.Equals(extension, ".gif", StringComparison.OrdinalIgnoreCase));
     }
 
-    internal static void CleanupEmptyDirectories(string directory, string stopAt, string seriesPath, SyncResult result)
+    internal static void CleanupEmptyDirectories(
+        string directory,
+        string stopAt,
+        string seriesPath,
+        SyncResult result,
+        RecoverableSyncJournal? recoveryJournal = null,
+        string? providerId = null)
     {
         while (!string.IsNullOrEmpty(directory) &&
                !directory.Equals(stopAt, StringComparison.OrdinalIgnoreCase) &&
                Directory.Exists(directory))
         {
-            DeleteLeftoverSidecars(directory);
+            DeleteLeftoverSidecars(directory, recoveryJournal, providerId);
 
             if (Directory.GetFileSystemEntries(directory).Length == 0)
             {
@@ -7533,7 +8375,13 @@ public partial class StrmSyncService
     internal static bool MovieLanguageLabelsWrittenAfterRun(bool labelsApplyNow, ContentSnapshot? previous, bool everyMovieRewritten)
         => labelsApplyNow || (previous?.MovieLanguageLabelsWritten == true && !everyMovieRewritten);
 
-    private async Task SaveSnapshotAsync(
+    private static bool SameDispatcharrUuid(DispatcharrMovieProvenance first, DispatcharrMovieProvenance? second)
+        => second is { IsXtreamFallback: false }
+            && Guid.TryParse(first.MovieUuid, out var firstUuid)
+            && Guid.TryParse(second.MovieUuid, out var secondUuid)
+            && firstUuid == secondUuid;
+
+    private async Task<bool> SaveSnapshotAsync(
         ProviderConfig provider,
         string providerKey,
         ConcurrentBag<StreamInfo> allMovies,
@@ -7541,10 +8389,16 @@ public partial class StrmSyncService
         ConcurrentDictionary<int, SeriesStreamInfo> seriesInfoDict,
         ConcurrentDictionary<int, ItemIdentity> movieIdentities,
         ConcurrentDictionary<int, ItemIdentity> seriesIdentities,
+        ConcurrentDictionary<int, DispatcharrMovieProvenanceVerifier.Candidate> dispatcharrCandidates,
+        Dictionary<int, DispatcharrMovieProvenance> dispatcharrProofs,
+        ConcurrentDictionary<int, byte> deferredDispatcharrMovies,
         ContentSnapshot? carryForwardFrom,
         UnreadCategories unread,
         IReadOnlyList<FailedItem> failedItems,
         bool wasIncremental,
+        bool incompleteCatalog,
+        bool rewriteCarried,
+        RecoverableSyncJournal recoveryJournal,
         CancellationToken cancellationToken)
     {
         try
@@ -7560,7 +8414,9 @@ public partial class StrmSyncService
                 ProviderUrl = provider.BaseUrl,
                 ConfigFingerprint = SnapshotService.CalculateConfigFingerprint(provider, Plugin.Instance.Configuration.EnableMetadataLookup),
                 LoginFingerprint = SnapshotService.CalculateLoginFingerprint(provider),
-                SeriesIdsFromXtreamApi = SeriesIdsFromXtreamApiAfterRun(provider.SyncSeries, carryForwardFrom),
+                SeriesIdsFromXtreamApi = SeriesIdsFromXtreamApiAfterRun(
+                    provider.SyncSeries && !incompleteCatalog && failedSeriesIds.Count == 0,
+                    carryForwardFrom),
                 MovieLanguageLabelsWritten = MovieLanguageLabelsWrittenAfterRun(
                     VersionLanguageLabeler.LabelsApply(
                         provider.GroupMoviesByTmdbId,
@@ -7619,9 +8475,33 @@ public partial class StrmSyncService
             var processedMovieIds = new HashSet<int>();
             foreach (var movie in allMovies)
             {
-                if (processedMovieIds.Add(movie.StreamId) && !failedMovieIds.Contains(movie.StreamId))
+                if (!processedMovieIds.Add(movie.StreamId))
+                {
+                    continue;
+                }
+
+                bool deferred = deferredDispatcharrMovies.ContainsKey(movie.StreamId);
+                bool processedForDispatcharr = dispatcharrCandidates.ContainsKey(movie.StreamId);
+                if (deferred && !processedForDispatcharr
+                    && carryForwardFrom?.Movies.TryGetValue(movie.StreamId, out var priorDeferred) == true)
+                {
+                    snapshot.Movies[movie.StreamId] = priorDeferred;
+                    continue;
+                }
+
+                if (!failedMovieIds.Contains(movie.StreamId) || (deferred && processedForDispatcharr))
                 {
                     var movieIdentity = EffectiveMovieIdentity(movieIdentities, carryForwardFrom, movie.StreamId);
+                    DispatcharrMovieProvenance? provenance = null;
+                    if (processedForDispatcharr)
+                    {
+                        dispatcharrProofs.TryGetValue(movie.StreamId, out provenance);
+                    }
+                    else if (carryForwardFrom?.Movies.TryGetValue(movie.StreamId, out var priorMovie) == true)
+                    {
+                        provenance = priorMovie.DispatcharrProvenance;
+                    }
+
                     snapshot.Movies[movie.StreamId] = new MovieSnapshot
                     {
                         StreamId = movie.StreamId,
@@ -7641,7 +8521,8 @@ public partial class StrmSyncService
                         FolderName = movieIdentity.FolderName,
                         TmdbId = movieIdentity.TmdbId,
                         TmdbIdSource = movieIdentity.Source,
-                        GroupOwnerStreamId = movieIdentity.GroupOwnerStreamId
+                        GroupOwnerStreamId = movieIdentity.GroupOwnerStreamId,
+                        DispatcharrProvenance = provenance,
                     };
                 }
             }
@@ -7688,29 +8569,105 @@ public partial class StrmSyncService
                 snapshot.Series.TryAdd(seriesId, MarkRewriteIf(carriedFilesNeedRewrite, kept));
             }
 
+            if (incompleteCatalog && carryForwardFrom != null)
+            {
+                foreach (var (streamId, previous) in carryForwardFrom.Movies)
+                {
+                    if (!snapshot.Movies.ContainsKey(streamId))
+                    {
+                        snapshot.Movies.Add(streamId, MarkRewriteIf(rewriteCarried, previous));
+                    }
+                }
+
+                foreach (var (seriesId, previous) in carryForwardFrom.Series)
+                {
+                    if (!snapshot.Series.ContainsKey(seriesId))
+                    {
+                        snapshot.Series.Add(seriesId, MarkRewriteIf(rewriteCarried, previous));
+                    }
+                }
+            }
+
             if (provider.SyncMovies)
             {
-                snapshot.UnreadMovieCategoriesSince = new Dictionary<int, DateTime>(unread.MovieCategoriesSince);
+                var unreadMovieSince = new Dictionary<int, DateTime>();
+                if (!snapshot.Metadata.IsComplete)
+                {
+                    var newestCarryForward = await _snapshotService.LoadLatestSnapshotIncludingIncompleteAsync(
+                        providerKey,
+                        cancellationToken).ConfigureAwait(false);
+                    if (newestCarryForward is not null)
+                    {
+                        foreach (var (categoryId, since) in newestCarryForward.UnreadMovieCategoriesSince)
+                        {
+                            unreadMovieSince[categoryId] = since;
+                        }
+                    }
+
+                    if (carryForwardFrom is not null)
+                    {
+                        foreach (var (categoryId, since) in carryForwardFrom.UnreadMovieCategoriesSince)
+                        {
+                            unreadMovieSince[categoryId] = since;
+                        }
+                    }
+                }
+
+                foreach (var (categoryId, since) in unread.MovieCategoriesSince)
+                {
+                    unreadMovieSince.TryAdd(categoryId, since);
+                }
+
+                snapshot.UnreadMovieCategoriesSince = unreadMovieSince;
             }
 
             if (provider.SyncSeries)
             {
-                snapshot.UnreadSeriesCategoriesSince = new Dictionary<int, DateTime>(unread.SeriesCategoriesSince);
+                var unreadSeriesSince = new Dictionary<int, DateTime>();
+                if (!snapshot.Metadata.IsComplete)
+                {
+                    if (carryForwardFrom is not null)
+                    {
+                        foreach (var (categoryId, since) in carryForwardFrom.UnreadSeriesCategoriesSince)
+                        {
+                            unreadSeriesSince[categoryId] = since;
+                        }
+                    }
+                }
+
+                foreach (var (categoryId, since) in unread.SeriesCategoriesSince)
+                {
+                    unreadSeriesSince.TryAdd(categoryId, since);
+                }
+
+                snapshot.UnreadSeriesCategoriesSince = unreadSeriesSince;
             }
 
             snapshot.Metadata = new SnapshotMetadata
             {
                 TotalMovies = snapshot.Movies.Count,
                 TotalSeries = snapshot.Series.Count,
-                IsComplete = true
+                IsComplete = !incompleteCatalog
             };
 
-            await _snapshotService.SaveSnapshotAsync(snapshot, providerKey: providerKey, cancellationToken: cancellationToken).ConfigureAwait(false);
-            _logger.LogInformation("Snapshot saved ({Movies} movies, {Series} series)", snapshot.Movies.Count, snapshot.Series.Count);
+            string snapshotDirectory = Path.Combine(_appPaths.DataPath, "xtream-library", ".snapshots", $"provider-{providerKey}");
+            recoveryJournal.CaptureExistingDirectory(snapshotDirectory, "snapshot_*.json", cancellationToken);
+            bool saved = await _snapshotService.SaveSnapshotAsync(snapshot, providerKey: providerKey, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (saved)
+            {
+                _logger.LogInformation("Snapshot saved ({Movies} movies, {Series} series)", snapshot.Movies.Count, snapshot.Series.Count);
+            }
+            else
+            {
+                throw new IOException("The provider snapshot could not be persisted.");
+            }
+
+            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Failed to save snapshot - next sync will be full");
+            return false;
         }
     }
 
@@ -7964,6 +8921,16 @@ public class SyncResult
     public string? Error { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether recovery requires manual intervention before another sync may run.
+    /// </summary>
+    public bool ManualRecoveryRequired { get; set; }
+
+    /// <summary>
+    /// Gets provider-specific recovery reasons for providers skipped before synchronization.
+    /// </summary>
+    public Dictionary<string, string> BlockedProviderRecoveryReasons { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Gets or sets the number of movies created.
     /// </summary>
     public int MoviesCreated { get; set; }
@@ -8176,6 +9143,21 @@ public class SyncResult
     /// </para>
     /// </summary>
     public bool OrphanCleanupBlockedByEmptySelection { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether incomplete provider data blocked orphan cleanup.
+    /// </summary>
+    public bool OrphanCleanupBlockedByIncompleteCatalog { get; set; }
+
+    /// <summary>
+    /// Gets the reasons catalog completeness prevented cleanup, if any.
+    /// </summary>
+    public List<string> CatalogCleanupReasons { get; } = new();
+
+    /// <summary>
+    /// Gets or sets a value indicating whether orphan files had unverified ownership or paths.
+    /// </summary>
+    public bool OrphanCleanupBlockedByOwnership { get; set; }
 
     /// <summary>
     /// Gets or sets a value indicating whether any orphan cleanup was blocked by the safety

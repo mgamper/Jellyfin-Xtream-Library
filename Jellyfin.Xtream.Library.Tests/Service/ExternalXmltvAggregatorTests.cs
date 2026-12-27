@@ -65,6 +65,22 @@ public class ExternalXmltvAggregatorTests
     }
 
     [Fact]
+    public async Task ProcessExternalSourcesAsync_FutureValidatedTimeTriggersRefreshAndFreshResultIsReused()
+    {
+        using var context = new TestContext((HttpStatusCode.OK, ValidXml), (HttpStatusCode.OK, ValidXml));
+        var source = CreateSource();
+        await context.Aggregator.ProcessExternalSourcesAsync([source], [], [], CancellationToken.None);
+        context.SetCachedDocumentsTime(DateTime.UtcNow.AddDays(1));
+
+        var refreshed = await context.Aggregator.ProcessExternalSourcesAsync([source], [], [], CancellationToken.None);
+        var fresh = await context.Aggregator.ProcessExternalSourcesAsync([source], [], [], CancellationToken.None);
+
+        Assert.Single(refreshed);
+        Assert.Single(fresh);
+        Assert.Equal(2, context.RequestUris.Count);
+    }
+
+    [Fact]
     public async Task ProcessExternalSourcesAsync_ReplaysLastGoodContentWhenRefreshFails()
     {
         using var context = new TestContext(
@@ -630,10 +646,13 @@ public class ExternalXmltvAggregatorTests
         public List<string> RequestUris { get; }
 
         public void ExpireCachedDocuments()
+            => SetCachedDocumentsTime(DateTime.UtcNow.AddHours(-2));
+
+        public void SetCachedDocumentsTime(DateTime time)
         {
             foreach (var path in Directory.EnumerateFiles(_cacheRoot, "*.xmltv"))
             {
-                File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-2));
+                File.SetLastWriteTimeUtc(path, time);
             }
         }
 

@@ -124,4 +124,28 @@ internal readonly record struct StrmOwnerResolver(string BaseUrl, bool ScopeToPr
         int accountEnd = url.IndexOf('/', prefix.Length);
         return accountEnd < 0 || url.AsSpan(prefix.Length, accountEnd - prefix.Length).Equals(Username, StringComparison.Ordinal);
     }
+
+    internal bool OwnsEpisodeUrl(string? url)
+    {
+        if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(Username))
+        {
+            return false;
+        }
+
+        string prefix = BaseUrl.TrimEnd('/') + "/series/";
+        if (!url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            prefix = BaseUrl + "/series/";
+            if (!url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        string[] segments = url[prefix.Length..].Split('?', '#')[0].Split('/');
+        return segments.Length == 3
+            && string.Equals(segments[0], Username, StringComparison.Ordinal)
+            && segments[1].Length > 0
+            && StrmSyncService.StreamIdInStrmUrl(url) is >= 0;
+    }
 }

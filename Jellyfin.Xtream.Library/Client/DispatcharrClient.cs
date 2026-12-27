@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -40,18 +41,11 @@ public class DispatcharrClient : IDispatcharrClient
     private readonly HttpClient _httpClient;
     private readonly ILogger<DispatcharrClient> _logger;
 
-    // One login or refresh at a time, shared by every caller (GitHub #122). Without it, ten sync
-    // workers that found the token missing or expired all logged in at once, Dispatcharr's login
-    // throttle answered 429, and those workers fell back to the Xtream API.
-    private readonly object _authSync = new();
-
-    private string _username = string.Empty;
-    private string _password = string.Empty;
-    private string? _accessToken;
-    private string? _refreshToken;
-    private DateTime _tokenExpiry = DateTime.MinValue;
-
-    private Task? _pendingAuth;
+    private readonly ConcurrentDictionary<(string BaseUrl, string Username, string Password), AuthenticationState> _authStates;
+    private readonly object _authSync;
+    private readonly bool _fixedCredentials;
+    private readonly string? _fixedBaseUrl;
+    private Credentials _credentials = new(string.Empty, string.Empty);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DispatcharrClient"/> class.
@@ -59,31 +53,57 @@ public class DispatcharrClient : IDispatcharrClient
     /// <param name="httpClient">The HTTP client (managed by IHttpClientFactory).</param>
     /// <param name="logger">The logger instance.</param>
     public DispatcharrClient(HttpClient httpClient, ILogger<DispatcharrClient> logger)
+        : this(httpClient, logger, new ConcurrentDictionary<(string, string, string), AuthenticationState>(), new object())
+    {
+    }
+
+    private DispatcharrClient(
+        HttpClient httpClient,
+        ILogger<DispatcharrClient> logger,
+        ConcurrentDictionary<(string BaseUrl, string Username, string Password), AuthenticationState> authStates,
+        object authSync,
+        Credentials? credentials = null,
+        string? fixedBaseUrl = null)
     {
         _httpClient = httpClient;
         _logger = logger;
+        _authStates = authStates;
+        _authSync = authSync;
+        _fixedBaseUrl = fixedBaseUrl;
+        if (credentials != null)
+        {
+            _credentials = credentials;
+            _fixedCredentials = true;
+        }
     }
 
     /// <inheritdoc />
     public int RequestDelayMs { get; set; }
 
+    internal Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
+
     /// <inheritdoc />
     public void Configure(string username, string password)
     {
-        // Trimmed for the same reason as ConnectionInfo: whitespace saved with the credential
-        // otherwise reaches the JWT request and the login fails with no useful message.
-        username = (username ?? string.Empty).Trim();
-        password = (password ?? string.Empty).Trim();
-
-        if (!string.Equals(_username, username, StringComparison.Ordinal) ||
-            !string.Equals(_password, password, StringComparison.Ordinal))
+        if (_fixedCredentials)
         {
-            _username = username;
-            _password = password;
-            _accessToken = null;
-            _refreshToken = null;
-            _tokenExpiry = DateTime.MinValue;
+            throw new InvalidOperationException("Credentials of a Dispatcharr session cannot be changed.");
         }
+
+        Volatile.Write(ref _credentials, new Credentials(
+            (username ?? string.Empty).Trim(),
+            (password ?? string.Empty).Trim()));
+    }
+
+    /// <inheritdoc />
+    public IDispatcharrClient ForConnection(string baseUrl, string username, string password)
+    {
+        var credentials = new Credentials((username ?? string.Empty).Trim(), (password ?? string.Empty).Trim());
+        return new DispatcharrClient(_httpClient, _logger, _authStates, _authSync, credentials, NormalizeBaseUrl(baseUrl))
+        {
+            RequestDelayMs = RequestDelayMs,
+            UtcNow = UtcNow,
+        };
     }
 
     /// <inheritdoc />
@@ -98,6 +118,10 @@ public class DispatcharrClient : IDispatcharrClient
             }
 
             return JsonConvert.DeserializeObject<DispatcharrMovieDetail>(json);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -118,6 +142,10 @@ public class DispatcharrClient : IDispatcharrClient
             }
 
             return JsonConvert.DeserializeObject<List<DispatcharrMovieProvider>>(json) ?? new List<DispatcharrMovieProvider>();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -185,6 +213,12 @@ public class DispatcharrClient : IDispatcharrClient
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<DispatcharrChannel>> GetChannelsAsync(string baseUrl, CancellationToken cancellationToken)
+        => await GetChannelListingResultAsync(baseUrl, cancellationToken).ConfigureAwait(false)
+            ?? Array.Empty<DispatcharrChannel>();
+
+    internal async Task<IReadOnlyList<DispatcharrChannel>?> GetChannelListingResultAsync(
+        string baseUrl,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -200,11 +234,17 @@ public class DispatcharrClient : IDispatcharrClient
                 cancellationToken).ConfigureAwait(false);
             if (json == null)
             {
-                return Array.Empty<DispatcharrChannel>();
+                _logger.LogInformation("Dispatcharr's channel list was unavailable");
+                return null;
             }
 
-            return JsonConvert.DeserializeObject<List<DispatcharrChannel>>(json)
-                   ?? (IReadOnlyList<DispatcharrChannel>)Array.Empty<DispatcharrChannel>();
+            var channels = JsonConvert.DeserializeObject<List<DispatcharrChannel>>(json);
+            if (channels == null)
+            {
+                _logger.LogInformation("Dispatcharr returned no valid channel listing");
+            }
+
+            return channels;
         }
         catch (OperationCanceledException)
         {
@@ -216,7 +256,7 @@ public class DispatcharrClient : IDispatcharrClient
             // password in it is exactly the outcome this is meant to prevent, so it should not be
             // invisible.
             _logger.LogInformation(ex, "Could not read Dispatcharr's channel list; Live TV URLs will carry credentials");
-            return Array.Empty<DispatcharrChannel>();
+            return null;
         }
     }
 
@@ -225,8 +265,13 @@ public class DispatcharrClient : IDispatcharrClient
     {
         try
         {
-            var token = await LoginAsync(baseUrl, cancellationToken).ConfigureAwait(false);
-            return token != null;
+            var state = GetAuthenticationState(baseUrl);
+            var testState = new AuthenticationState(state.BaseUrl, state.Username, state.Password);
+            return await LoginAsync(testState, cancellationToken).ConfigureAwait(false) != null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -240,9 +285,10 @@ public class DispatcharrClient : IDispatcharrClient
         // The base URL is passed in rather than derived from the request URL. Deriving it as
         // scheme://authority dropped any path, so a Dispatcharr behind a reverse proxy on a subpath
         // had its data calls sent to the right place and its login sent to the wrong one (#83).
-        await EnsureTokenAsync(baseUrl, null, cancellationToken).ConfigureAwait(false);
+        var state = GetAuthenticationState(baseUrl);
+        var accessToken = await EnsureTokenAsync(state, null, cancellationToken).ConfigureAwait(false);
 
-        if (_accessToken == null)
+        if (accessToken == null)
         {
             return null;
         }
@@ -263,13 +309,19 @@ public class DispatcharrClient : IDispatcharrClient
 
         while (true)
         {
+            TimeSpan? retryAfterDelay = null;
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
 
-                await RequestGate.WaitTurnAsync(request.RequestUri!, RequestDelayMs, cancellationToken).ConfigureAwait(false);
-                using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                using var response = await RequestGate.SendAsync(
+                    request.RequestUri!, RequestDelayMs, () => _httpClient.SendAsync(request, cancellationToken), cancellationToken).ConfigureAwait(false);
+
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    retryAfterDelay = RequestGate.GetRetryAfterDelay(response);
+                }
 
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
                 {
@@ -277,17 +329,22 @@ public class DispatcharrClient : IDispatcharrClient
                     // this together still cause one refresh or login between them.
                     _logger.LogDebug("Dispatcharr token rejected, renewing...");
                     var rejectedToken = request.Headers.Authorization?.Parameter;
-                    await EnsureTokenAsync(baseUrl, rejectedToken, cancellationToken).ConfigureAwait(false);
-                    if (_accessToken == null)
+                    accessToken = await EnsureTokenAsync(state, rejectedToken, cancellationToken).ConfigureAwait(false);
+                    if (accessToken == null)
                     {
                         return null;
                     }
 
                     // Retry with new token
                     using var retryRequest = new HttpRequestMessage(HttpMethod.Get, url);
-                    retryRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
-                    await RequestGate.WaitTurnAsync(retryRequest.RequestUri!, RequestDelayMs, cancellationToken).ConfigureAwait(false);
-                    using var retryResponse = await _httpClient.SendAsync(retryRequest, cancellationToken).ConfigureAwait(false);
+                    retryRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+                    using var retryResponse = await RequestGate.SendAsync(
+                        retryRequest.RequestUri!, RequestDelayMs, () => _httpClient.SendAsync(retryRequest, cancellationToken), cancellationToken).ConfigureAwait(false);
+                    if (retryResponse.StatusCode == HttpStatusCode.TooManyRequests)
+                    {
+                        retryAfterDelay = RequestGate.GetRetryAfterDelay(retryResponse);
+                    }
+
                     retryResponse.EnsureSuccessStatusCode();
                     return await retryResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 }
@@ -298,18 +355,28 @@ public class DispatcharrClient : IDispatcharrClient
             catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests ||
                 (ex.StatusCode.HasValue && (int)ex.StatusCode.Value >= 500))
             {
-                if (retryCount >= maxRetries)
+                var delay = RequestGate.GetRetryDelayMilliseconds(retryAfterDelay, currentDelay);
+                if (ex.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    RequestGate.Pause(new Uri(url), Math.Min(delay, RequestGate.MaxHostCooldownMs));
+                }
+
+                if (retryCount >= maxRetries || retryAfterDelay > TimeSpan.FromMilliseconds(RequestGate.MaxRetryDelayMs))
                 {
                     _logger.LogError("HTTP {StatusCode} after {Retries} retries for URL: {Url}", (int?)ex.StatusCode, retryCount, url);
                     throw;
                 }
 
-                _logger.LogWarning("HTTP {StatusCode} for URL: {Url}. Retry {Retry}/{MaxRetries} after {Delay}ms", (int?)ex.StatusCode, url, retryCount + 1, maxRetries, currentDelay);
+                _logger.LogWarning("HTTP {StatusCode} for URL: {Url}. Retry {Retry}/{MaxRetries} after {Delay}ms", (int?)ex.StatusCode, url, retryCount + 1, maxRetries, delay);
 
                 // Same as the Xtream client: the whole host backs off, not just this request.
-                RequestGate.Pause(new Uri(url), currentDelay);
+                if (ex.StatusCode != HttpStatusCode.TooManyRequests)
+                {
+                    RequestGate.Pause(new Uri(url), delay);
+                }
+
                 retryCount++;
-                currentDelay *= 2;
+                currentDelay = (int)Math.Min((long)currentDelay * 2, RequestGate.MaxRetryDelayMs);
             }
         }
     }
@@ -318,45 +385,113 @@ public class DispatcharrClient : IDispatcharrClient
     /// Makes sure there is a usable token, starting one refresh or login when there is not and
     /// letting every other caller wait for that same one.
     /// </summary>
-    /// <param name="baseUrl">Dispatcharr base URL.</param>
+    /// <param name="state">The immutable connection's authentication state.</param>
     /// <param name="rejectedToken">A token Dispatcharr just answered 401 to, or null. If it is
     /// still the current one it is treated as expired; if another caller already replaced it,
     /// nothing more is done.</param>
-    /// <param name="cancellationToken">Stops this caller waiting, not the shared login.</param>
-    private Task EnsureTokenAsync(string baseUrl, string? rejectedToken, CancellationToken cancellationToken)
+    /// <param name="cancellationToken">Stops this caller waiting for the shared login.</param>
+    private async Task<string?> EnsureTokenAsync(AuthenticationState state, string? rejectedToken, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        AuthenticationFlight flight;
+        bool start = false;
         lock (_authSync)
         {
-            if (rejectedToken != null && string.Equals(_accessToken, rejectedToken, StringComparison.Ordinal))
+            if (rejectedToken != null && string.Equals(state.AccessToken, rejectedToken, StringComparison.Ordinal))
             {
-                _tokenExpiry = DateTime.MinValue;
+                state.TokenExpiry = DateTime.MinValue;
             }
 
-            if (_accessToken != null && DateTime.UtcNow < _tokenExpiry)
+            if (state.AccessToken != null && UtcNow() < state.TokenExpiry)
             {
-                return Task.CompletedTask;
+                return state.AccessToken;
             }
 
-            if (_pendingAuth == null || _pendingAuth.IsCompleted)
+            if (state.PendingAuth == null || state.PendingAuth.Completion.Task.IsCompleted)
             {
-                // Not tied to any one caller's token: one cancelled worker must not cancel the
-                // login the others are waiting for. The HttpClient timeout still bounds it.
-                _pendingAuth = AuthenticateAsync(baseUrl);
+                state.PendingAuth = new AuthenticationFlight();
+                start = true;
             }
 
-            return _pendingAuth.WaitAsync(cancellationToken);
+            flight = state.PendingAuth;
+            flight.Waiters++;
+        }
+
+        if (start)
+        {
+            _ = RunAuthenticationAsync(state, flight);
+        }
+
+        try
+        {
+            return await flight.Completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            bool lastWaiter;
+            lock (_authSync)
+            {
+                lastWaiter = --flight.Waiters == 0;
+                if (lastWaiter && ReferenceEquals(state.PendingAuth, flight))
+                {
+                    state.PendingAuth = null;
+                }
+            }
+
+            if (lastWaiter)
+            {
+                if (!flight.Completion.Task.IsCompleted)
+                {
+                    await flight.Cancellation.CancelAsync().ConfigureAwait(false);
+                }
+
+                flight.Cancellation.Dispose();
+            }
         }
     }
 
-    private async Task AuthenticateAsync(string baseUrl)
+    private AuthenticationState GetAuthenticationState(string baseUrl)
     {
-        // Try refresh first if we have a refresh token
-        if (_refreshToken != null && await RefreshTokenAsync(baseUrl, CancellationToken.None).ConfigureAwait(false))
+        var credentials = Volatile.Read(ref _credentials);
+        var normalizedUrl = NormalizeBaseUrl(baseUrl);
+        if (_fixedBaseUrl != null && !string.Equals(_fixedBaseUrl, normalizedUrl, StringComparison.Ordinal))
         {
-            return;
+            throw new InvalidOperationException("Dispatcharr session cannot be used with a different server.");
         }
 
-        await LoginAsync(baseUrl, CancellationToken.None).ConfigureAwait(false);
+        return _authStates.GetOrAdd(
+            (normalizedUrl, credentials.Username, credentials.Password),
+            key => new AuthenticationState(key.BaseUrl, key.Username, key.Password));
+    }
+
+    private static string NormalizeBaseUrl(string baseUrl)
+        => new Uri(baseUrl.Trim().TrimEnd('/'), UriKind.Absolute).AbsoluteUri.TrimEnd('/');
+
+    private async Task RunAuthenticationAsync(AuthenticationState state, AuthenticationFlight flight)
+    {
+        try
+        {
+            var token = await AuthenticateAsync(state, flight, flight.Cancellation.Token).ConfigureAwait(false);
+            flight.Completion.TrySetResult(token);
+        }
+        catch (OperationCanceledException) when (flight.Cancellation.IsCancellationRequested)
+        {
+            flight.Completion.TrySetCanceled();
+        }
+        catch (Exception ex)
+        {
+            flight.Completion.TrySetException(ex);
+        }
+    }
+
+    private async Task<string?> AuthenticateAsync(AuthenticationState state, AuthenticationFlight flight, CancellationToken cancellationToken)
+    {
+        if (state.RefreshToken != null && await RefreshTokenAsync(state, flight, cancellationToken).ConfigureAwait(false))
+        {
+            return state.AccessToken;
+        }
+
+        return (await LoginAsync(state, cancellationToken, flight).ConfigureAwait(false))?.Access;
     }
 
     // Login and refresh go through the request gate like every other call, so they wait their turn
@@ -364,12 +499,13 @@ public class DispatcharrClient : IDispatcharrClient
     private async Task<HttpResponseMessage> PostAuthAsync(string url, string payload, CancellationToken cancellationToken)
     {
         var uri = new Uri(url);
-        await RequestGate.WaitTurnAsync(uri, RequestDelayMs, cancellationToken).ConfigureAwait(false);
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-        var response = await _httpClient.PostAsync(uri, content, cancellationToken).ConfigureAwait(false);
+        var response = await RequestGate.SendAsync(
+            uri, RequestDelayMs, () => _httpClient.PostAsync(uri, content, cancellationToken), cancellationToken).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.TooManyRequests)
         {
-            RequestGate.Pause(uri, AuthRetryDelayMs());
+            var delay = RequestGate.GetRetryDelayMilliseconds(RequestGate.GetRetryAfterDelay(response), AuthRetryDelayMs());
+            RequestGate.Pause(uri, Math.Min(delay, RequestGate.MaxHostCooldownMs));
         }
 
         return response;
@@ -388,18 +524,25 @@ public class DispatcharrClient : IDispatcharrClient
         }
     }
 
-    private async Task<DispatcharrTokenResponse?> LoginAsync(string baseUrl, CancellationToken cancellationToken)
+    private async Task<DispatcharrTokenResponse?> LoginAsync(AuthenticationState state, CancellationToken cancellationToken, AuthenticationFlight? flight = null)
     {
         try
         {
-            var payload = JsonConvert.SerializeObject(new { username = _username, password = _password });
-            using var response = await PostAuthAsync($"{baseUrl}/api/accounts/token/", payload, cancellationToken).ConfigureAwait(false);
+            var payload = JsonConvert.SerializeObject(new { username = state.Username, password = state.Password });
+            using var response = await PostAuthAsync($"{state.BaseUrl}/api/accounts/token/", payload, cancellationToken).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning("Dispatcharr JWT login failed with status {StatusCode}", response.StatusCode);
-                _accessToken = null;
-                _refreshToken = null;
+                lock (_authSync)
+                {
+                    if (flight == null || ReferenceEquals(state.PendingAuth, flight))
+                    {
+                        state.AccessToken = null;
+                        state.RefreshToken = null;
+                    }
+                }
+
                 return null;
             }
 
@@ -408,39 +551,64 @@ public class DispatcharrClient : IDispatcharrClient
 
             if (tokenResponse != null && !string.IsNullOrEmpty(tokenResponse.Access))
             {
-                _accessToken = tokenResponse.Access;
-                _refreshToken = tokenResponse.Refresh;
-                _tokenExpiry = DateTime.UtcNow.AddMinutes(25); // Tokens last 30 min, refresh early
+                lock (_authSync)
+                {
+                    if (flight == null || ReferenceEquals(state.PendingAuth, flight))
+                    {
+                        state.AccessToken = tokenResponse.Access;
+                        state.RefreshToken = tokenResponse.Refresh;
+                        state.TokenExpiry = UtcNow().AddMinutes(25); // Tokens last 30 min, refresh early
+                    }
+                }
+
                 _logger.LogDebug("Dispatcharr JWT login successful");
             }
 
             return tokenResponse;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Dispatcharr JWT login failed");
-            _accessToken = null;
-            _refreshToken = null;
+            lock (_authSync)
+            {
+                if (flight == null || ReferenceEquals(state.PendingAuth, flight))
+                {
+                    state.AccessToken = null;
+                    state.RefreshToken = null;
+                }
+            }
+
             return null;
         }
     }
 
-    private async Task<bool> RefreshTokenAsync(string baseUrl, CancellationToken cancellationToken)
+    private async Task<bool> RefreshTokenAsync(AuthenticationState state, AuthenticationFlight flight, CancellationToken cancellationToken)
     {
-        if (_refreshToken == null)
+        if (state.RefreshToken == null)
         {
             return false;
         }
 
         try
         {
-            var payload = JsonConvert.SerializeObject(new { refresh = _refreshToken });
-            using var response = await PostAuthAsync($"{baseUrl}/api/accounts/token/refresh/", payload, cancellationToken).ConfigureAwait(false);
+            var payload = JsonConvert.SerializeObject(new { refresh = state.RefreshToken });
+            using var response = await PostAuthAsync($"{state.BaseUrl}/api/accounts/token/refresh/", payload, cancellationToken).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogDebug("Dispatcharr token refresh failed with status {StatusCode}", response.StatusCode);
-                _refreshToken = null;
+                lock (_authSync)
+                {
+                    if (ReferenceEquals(state.PendingAuth, flight))
+                    {
+                        state.RefreshToken = null;
+                    }
+                }
+
                 return false;
             }
 
@@ -449,19 +617,70 @@ public class DispatcharrClient : IDispatcharrClient
 
             if (tokenResponse != null && !string.IsNullOrEmpty(tokenResponse.Access))
             {
-                _accessToken = tokenResponse.Access;
-                _tokenExpiry = DateTime.UtcNow.AddMinutes(4);
+                lock (_authSync)
+                {
+                    if (ReferenceEquals(state.PendingAuth, flight))
+                    {
+                        state.AccessToken = tokenResponse.Access;
+                        state.TokenExpiry = UtcNow().AddMinutes(4);
+                    }
+                }
+
                 _logger.LogDebug("Dispatcharr token refreshed successfully");
                 return true;
             }
 
             return false;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Dispatcharr token refresh failed");
-            _refreshToken = null;
+            lock (_authSync)
+            {
+                if (ReferenceEquals(state.PendingAuth, flight))
+                {
+                    state.RefreshToken = null;
+                }
+            }
+
             return false;
         }
+    }
+
+    private sealed class Credentials(string username, string password)
+    {
+        public string Username { get; } = username;
+
+        public string Password { get; } = password;
+    }
+
+    private sealed class AuthenticationState(string baseUrl, string username, string password)
+    {
+        public string BaseUrl { get; } = baseUrl;
+
+        public string Username { get; } = username;
+
+        public string Password { get; } = password;
+
+        public string? AccessToken { get; set; }
+
+        public string? RefreshToken { get; set; }
+
+        public DateTime TokenExpiry { get; set; }
+
+        public AuthenticationFlight? PendingAuth { get; set; }
+    }
+
+    private sealed class AuthenticationFlight
+    {
+        public CancellationTokenSource Cancellation { get; } = new();
+
+        public TaskCompletionSource<string?> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int Waiters { get; set; }
     }
 }

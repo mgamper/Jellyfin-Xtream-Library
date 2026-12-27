@@ -13,6 +13,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -272,9 +273,8 @@ public sealed class XmltvPassthroughTests : IDisposable
         _client.Verify(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
-    // GitHub #147. LiveTv.m3u carries the provider's tvg-id, Epg.xml its own xtream_ ids, so
-    // Jellyfin's M3U tuner cannot match them by id and falls back to number, then name. Two
-    // channels that clean to the same name then share one guide. The number has to be in both.
+    // GitHub #147. The primary guide join is tvg-id to XMLTV channel id. Keep channel numbers
+    // consistent too, as Jellyfin can fall back to number and then name.
     [Fact]
     public async Task EveryEpgChannelCarriesTheSameNumberAsTheM3U()
     {
@@ -293,14 +293,22 @@ public sealed class XmltvPassthroughTests : IDisposable
         var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
         var m3u = LiveTvService.GenerateM3U(channels, Plugin.Instance.Configuration, catchupOnly: false, "http://127.0.0.1:8096", new Dictionary<int, string>());
 
-        var numberByEpgId = XDocument.Parse(xml).Descendants("channel").ToDictionary(
+        var xmlChannelIds = XDocument.Parse(xml).Descendants("channel")
+            .Select(c => c.Attribute("id")!.Value)
+            .ToList();
+        var m3uChannelIds = Regex.Matches(m3u, "tvg-id=\"([^\"]+)\"")
+            .Select(m => m.Groups[1].Value)
+            .ToList();
+        m3uChannelIds.Should().BeEquivalentTo(xmlChannelIds, "each playlist ID must resolve directly to its XMLTV channel");
+
+        var numberByChannelId = XDocument.Parse(xml).Descendants("channel").ToDictionary(
             c => c.Attribute("id")!.Value,
             c => c.Elements("display-name").Select(d => d.Value).Last());
         var m3uNumbers = Regex.Matches(m3u, "tvg-chno=\"([^\"]+)\"").Select(m => m.Groups[1].Value).ToList();
 
-        numberByEpgId.Should().HaveCount(2);
-        numberByEpgId.Values.Should().BeEquivalentTo(m3uNumbers, "the guide and the playlist have to agree on every channel number");
-        numberByEpgId[XtreamTunerHost.BuildChannelId(0, 1)].Should().NotBe(numberByEpgId[XtreamTunerHost.BuildChannelId(0, 2)]);
+        numberByChannelId.Should().HaveCount(2);
+        numberByChannelId.Values.Should().BeEquivalentTo(m3uNumbers, "the guide and the playlist have to agree on every channel number");
+        numberByChannelId[XtreamTunerHost.BuildChannelId(0, 1)].Should().NotBe(numberByChannelId[XtreamTunerHost.BuildChannelId(0, 2)]);
         XDocument.Parse(xml).Descendants("channel").Select(c => c.Element("display-name")!.Value)
             .Should().OnlyContain(n => n == "Same Name", "the first display-name stays the name Jellyfin shows");
     }
@@ -382,6 +390,24 @@ public sealed class XmltvPassthroughTests : IDisposable
             .Attribute("channel")!.Value.Should().Be(XtreamTunerHost.BuildChannelId(0, 1), "provider A's programme must be rewritten to provider A's channel, not provider B's");
         programmes.Single(p => p.Element("title")?.Value == "From B")
             .Attribute("channel")!.Value.Should().Be(XtreamTunerHost.BuildChannelId(1, 1), "provider B's programme must be rewritten to provider B's channel, not provider A's");
+
+        var m3uChannels = new List<LiveStreamInfo>
+        {
+            new() { ProviderIndex = 0, StreamId = 1, Num = 1, Name = "A", EpgChannelId = "shared" },
+            new() { ProviderIndex = 1, StreamId = 1, Num = 1, Name = "B", EpgChannelId = "shared" },
+        };
+        var m3u = LiveTvService.GenerateM3U(
+            m3uChannels,
+            config,
+            catchupOnly: false,
+            "http://127.0.0.1:8096",
+            new Dictionary<int, string>());
+        Regex.Matches(m3u, "tvg-id=\"([^\"]+)\"")
+            .Select(m => m.Groups[1].Value)
+            .Should()
+            .BeEquivalentTo(
+                XtreamTunerHost.BuildChannelId(0, 1),
+                XtreamTunerHost.BuildChannelId(1, 1));
     }
 
     [Fact]
@@ -478,8 +504,19 @@ public sealed class XmltvPassthroughTests : IDisposable
 
         var xml = await _liveTvService.GetXmltvEpgAsync(CancellationToken.None);
 
-        XDocument.Parse(xml).Descendants("programme").Should().ContainSingle()
-            .Which.Element("title")!.Value.Should().Be("Fallback");
+        var document = XDocument.Parse(xml);
+        var channelId = XtreamTunerHost.BuildChannelId(0, 1);
+        document.Descendants("programme").Should().ContainSingle()
+            .Which.Attribute("channel")!.Value.Should().Be(channelId);
+        document.Descendants("programme").Single().Element("title")!.Value.Should().Be("Fallback");
+
+        var m3u = LiveTvService.GenerateM3U(
+            [new LiveStreamInfo { ProviderIndex = 0, StreamId = 1, Num = 1, Name = "Visible", EpgChannelId = "visible" }],
+            Plugin.Instance.Configuration,
+            catchupOnly: false,
+            "http://127.0.0.1:8096",
+            new Dictionary<int, string>());
+        m3u.Should().Contain($"tvg-id=\"{channelId}\"");
         _client.Verify(
             c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()),
             Times.Once,
@@ -787,6 +824,47 @@ public sealed class XmltvPassthroughTests : IDisposable
         await firstRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cts.Cancel();
 
+        await FluentActions.Awaiting(() => build).Should().ThrowAsync<OperationCanceledException>();
+        _client.Verify(
+            c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task JsonFallbackCancelledBeforeSemaphoreRelease_DoesNotInvokeAnotherClient()
+    {
+        var channels = new List<LiveStreamInfo>
+        {
+            new() { StreamId = 1, Num = 1, Name = "A", EpgChannelId = "a" },
+            new() { StreamId = 2, Num = 2, Name = "B", EpgChannelId = "b" },
+        };
+        SetupChannelsForFallback(channels.ToArray());
+        var config = Plugin.Instance.Configuration;
+        config.EpgParallelism = 1;
+        using var cts = new CancellationTokenSource();
+        using var completed = new ManualResetEventSlim();
+        var first = new TaskCompletionSource<EpgListings?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _client
+            .Setup(c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns((ConnectionInfo _, int _, CancellationToken token) =>
+                token.IsCancellationRequested ? Task.FromCanceled<EpgListings?>(token) : first.Task);
+
+        var method = typeof(LiveTvService).GetMethod("FetchEpgDataAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var history = new CatchupHistoryCollector(channels, config);
+        var build = (Task<List<EpgProgram>>)method.Invoke(
+            _liveTvService, [channels, history, config, (0L, long.MaxValue), false, false, cts.Token])!;
+        _ = build.ContinueWith(
+            _ => completed.Set(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        using var registration = cts.Token.Register(() =>
+        {
+            first.SetCanceled(cts.Token);
+            if (!completed.Wait(TimeSpan.FromSeconds(5)))
+            {
+                throw new TimeoutException("The fallback build did not finish during cancellation.");
+            }
+        });
+
+        cts.Cancel();
         await FluentActions.Awaiting(() => build).Should().ThrowAsync<OperationCanceledException>();
         _client.Verify(
             c => c.GetSimpleDataTableAsync(It.IsAny<ConnectionInfo>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),

@@ -49,6 +49,7 @@ public class SeriesIdRepairTests : IDisposable
 
     private readonly string _libraryPath;
     private readonly Mock<IXtreamClient> _client = new();
+    private readonly string _providerId = Guid.NewGuid().ToString("N");
     private bool _seriesFetchFails;
 
     public SeriesIdRepairTests()
@@ -196,10 +197,17 @@ public class SeriesIdRepairTests : IDisposable
         _seriesFetchFails = true;
         await RunSyncAsync(dispatcharrMode: true).ConfigureAwait(true);
         (await File.ReadAllTextAsync(strm).ConfigureAwait(true)).Should().Be(BrokenUrl);
+        LatestSnapshotText().Should().MatchRegex("\"SeriesIdsFromXtreamApi\"\\s*:\\s*false");
 
         _seriesFetchFails = false;
-        await RunSyncAsync(dispatcharrMode: true).ConfigureAwait(true);
+        var retry = await RunSyncAsync(dispatcharrMode: true).ConfigureAwait(true);
 
+        retry.Success.Should().BeTrue(
+            "the repair retry is complete when the series detail answers; error={0}, errors={1}, failed={2}",
+            retry.Error,
+            retry.Errors,
+            string.Join(", ", retry.FailedItems.Select(item => $"{item.ItemType}:{item.ItemId}:{item.Name}")));
+        LatestSnapshotText().Should().MatchRegex("\"SeriesIdsFromXtreamApi\"\\s*:\\s*true");
         (await File.ReadAllTextAsync(strm).ConfigureAwait(true)).Should().Contain(GoodUrl);
     }
 
@@ -249,6 +257,7 @@ public class SeriesIdRepairTests : IDisposable
         {
             new()
             {
+                ProviderId = _providerId,
                 Name = "test",
                 BaseUrl = "http://provider.test",
                 Username = "u",

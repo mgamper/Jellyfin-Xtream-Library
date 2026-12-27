@@ -36,6 +36,15 @@ public interface IDispatcharrClient
     void Configure(string username, string password);
 
     /// <summary>
+    /// Creates a client session bound to one server and credential configuration.
+    /// </summary>
+    /// <param name="baseUrl">Dispatcharr base URL.</param>
+    /// <param name="username">Django admin username.</param>
+    /// <param name="password">Django admin password.</param>
+    /// <returns>A client session sharing compatible authentication work.</returns>
+    IDispatcharrClient ForConnection(string baseUrl, string username, string password);
+
+    /// <summary>
     /// Gets movie detail including UUID.
     /// </summary>
     /// <param name="baseUrl">The base URL of the Dispatcharr instance.</param>

@@ -38,6 +38,7 @@ namespace Jellyfin.Xtream.Library.Tests.Service;
 [Collection("PluginSingletonTests")]
 public class FolderModeCategoryFilterTests : IDisposable
 {
+    private readonly string _providerId = Guid.NewGuid().ToString("N");
     private const int KidsCategoryId = 10;
     private const int ActionCategoryId = 20;
 
@@ -292,7 +293,7 @@ public class FolderModeCategoryFilterTests : IDisposable
         // same counters.
         var seeded = SeedMovieStrms(12);
 
-        var result = await RunMovieSyncAsync(p =>
+        void Configure(ProviderConfig p)
         {
             // A healthy selection, so the empty-selection guard cannot be what fires. The provider
             // simply stops offering the seeded movies, which is the provider-glitch case.
@@ -300,7 +301,12 @@ public class FolderModeCategoryFilterTests : IDisposable
             p.SelectedVodCategoryIds = [];
             p.CleanupOrphans = true;
             p.OrphanSafetyThreshold = 0.20;
-        }).ConfigureAwait(true);
+        }
+
+        var bootstrap = await RunMovieSyncAsync(Configure).ConfigureAwait(true);
+        bootstrap.MoviesDeleted.Should().Be(0);
+        _log.Clear();
+        var result = await RunMovieSyncAsync(Configure).ConfigureAwait(true);
 
         seeded.Should().OnlyContain(f => File.Exists(f));
         result.OrphanCleanupBlockedByThreshold.Should().BeTrue();
@@ -400,6 +406,7 @@ public class FolderModeCategoryFilterTests : IDisposable
 
         var provider = new ProviderConfig
         {
+            ProviderId = _providerId,
             Name = "test0",
             BaseUrl = "http://provider0.test",
             Username = "u",

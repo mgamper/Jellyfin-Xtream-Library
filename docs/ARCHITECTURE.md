@@ -98,11 +98,12 @@ Jellyfin.Xtream.Library/
 - JWT-authenticated HTTP client for Dispatcharr's REST API
 - Used when `EnableDispatcharrMode` is configured
 - Endpoints:
-  - `POST /api/token/` - JWT login (username/password → access + refresh tokens)
-  - `POST /api/token/refresh/` - Refresh expired access token
+  - `POST /api/accounts/token/` - JWT login (username/password → access + refresh tokens)
+  - `POST /api/accounts/token/refresh/` - Refresh expired access token
   - `GET /api/vod/movies/{id}/` - Movie detail (UUID for proxy URLs)
   - `GET /api/vod/movies/{id}/providers/` - All stream relations per movie
-- Token management: caches access token, refreshes before 5-min expiry
+- Token management: connection-bound sessions isolate tokens by normalized server URL and credentials.
+  Compatible sessions from the same client share in-flight login and refresh work.
 - Graceful degradation: returns null/empty on failure, sync falls back to standard mode
 
 ### StrmSyncService
@@ -159,13 +160,51 @@ REST API for manual operations:
 
 Most endpoints require admin authorization (`RequiresElevation` policy). The Live TV playlist/EPG endpoints (`LiveTv.m3u`, `Epg.xml`, `Catchup.m3u`) and `ChannelLogo/{streamId}` are anonymous so external players and the server's own image fetcher can reach them; Jellyfin's M3U tuner and XMLTV fetcher send no Jellyfin credentials, so requiring auth would break them. **The consequence is that the playlist endpoints hand out the Xtream username and password without a login**, because `LiveTvService.BuildStreamUrl` interpolates them into every stream line and the Xtream protocol has no token form. Jellyfin treated the equivalent gap in its own `LiveTvController` as a bug ([jellyfin#5415](https://github.com/jellyfin/jellyfin/issues/5415), resolved in 10.8.9); see the Security Note in the README for what mitigates it here. `ChannelLogo` resolves a local-path channel override logo (via `ChannelLogoResolver`) and serves the file; the request carries only a stream ID, so no filesystem path is taken from the caller.
 
+Playlist and guide endpoints require at least one enabled provider with a non-empty base URL and username, using the same eligibility rule as Live TV projection. An unusable first provider does not block eligible later providers; no eligible provider produces a 400 response.
+
 `LiveTvService` generates the M3U playlist and XMLTV EPG and feeds the native tuner (`XtreamTunerHost`). It tags each channel with its Xtream category so Jellyfin can group channels: the M3U emits `group-title` and the native tuner sets `ChannelInfo.ChannelGroup`. The category id-to-name map comes from `GetCategoryNameMapAsync` (backed by `XtreamClient.GetLiveCategoryAsync`) and is best-effort — a failed category fetch leaves channels ungrouped rather than breaking playlist/tuner output.
 
-All three output paths now use `LiveChannelScopeFilter` for the same mode, category, adult, and stream-ID rules. The provider fetch strategy still avoids unnecessary category requests where possible, then applies this filter to the returned data; snapshot rendering reapplies the same rules. Persisted channel snapshots are renderable only when their version-3 signature matches the normalized selection, filters, channel overrides, and active provider identities, so a change that could widen or alter the saved result fetches a fresh channel set. M3U, XMLTV, and native-tuner in-memory caches include the relevant scope signature; M3U additionally accounts for output format and Dispatcharr settings, and the tuner includes its category-numbering and category-tag options. The snapshot remains a filtered render snapshot, not a provider-wide Live TV catalog.
+M3U `tvg-id`, XMLTV `<channel id>`, and XMLTV `<programme channel>` use the canonical `BuildChannelId(providerIndex, streamId)` value. Upstream `EpgChannelId` is used only to map provider XMLTV programmes to that canonical ID. This intentionally changes existing M3U `tvg-id` values; external clients or mappings that depend on the old upstream ID or stream-ID fallback may need updating. The normal and Catch-up-only playlists use the same identity for each projected channel. Canonical playlist and guide IDs remain provider-index-qualified and follow the current provider order.
+
+Native Tuner `ChannelInfo.Id` is separate: `xtuner2_<identity-digest>_<streamId>`, where the digest is derived from the stable ProviderId and credential-qualified catalog fingerprint, independent of provider order. `ChannelInfo.TunerChannelId` carries the unchanged canonical `BuildChannelId` for Jellyfin's EPG lookup fallback. This prevents a stale tuner ID from being reinterpreted as another provider after reorder, removal, or credential replacement. Legacy positional `xtream_` and number-only `hdhr_` IDs are rejected; the latter was a plugin-specific path and has no provider identity. This changes Jellyfin's persistent channel identity and requires a tuner/guide refresh; the plugin does not migrate Jellyfin database records. Channel favorites may need to be restored, and one-off or series recording timers must be checked and recreated as needed. In particular, Jellyfin may cancel pending child recordings for channel-restricted series timers after a channel ID change. No safe automatic mapping from the old positional IDs exists.
+
+All three output paths use `LiveChannelScopeFilter` for the same mode, category, adult, and stream-ID rules. Persisted channel snapshots are renderable only when their version-3 signature matches the normalized selection, filters, channel overrides, and active provider identities. When the scope changes, the current selection is projected from the raw catalog rather than requiring a provider download. M3U, XMLTV, and native-tuner in-memory caches include the relevant scope signature; M3U additionally accounts for output format and Dispatcharr settings, and the tuner includes its category-numbering and category-tag options. The snapshot remains a filtered render snapshot, not a provider-wide Live TV catalog.
+
+Snapshot-producing projections use a captured configuration and catalog generation. Publication checks both again while holding the configuration and catalog-publication locks, so a newer catalog or incompatible configuration update through the plugin's configuration lock cannot be overwritten by a stale projection. Direct configuration mutations outside that lock are not serialized by it.
 
 The provider-wide raw Live TV listing is persisted separately by `LiveChannelCatalogStore`, at `xtream-library/live-tv-catalog/provider-{providerKey}/catalog.json` below Jellyfin's data directory. Format version 1 stores categories and every channel from `get_live_categories` and `get_live_streams`, before any channel filters or output enrichment. Category entries retain `CategoryId`, `CategoryName`, and nullable `ParentId`; channel entries retain the listing fields (`StreamId`, `Name`, `Num`, `StreamType`, `StreamIcon`, `EpgChannelId`, `Added`, `CategoryId`, all `CategoryIds`, `CustomSid`, `TvArchive`, `TvArchiveDuration`, `DirectSource`, `IsAdult`, and any `StreamStats` included in the Xtream listing). No credentials, Dispatcharr enrichment results, EPG programmes, catch-up history, rendered names, or scope decisions are stored. Credential-bearing icon/direct-source values are omitted.
 
-`ProviderKey` is the lowercase 64-character SHA-256 digest of the same `BaseUrl|Username` identity material used by the existing Live TV provider fingerprints. It excludes the provider's array position and password, does not expose the URL or username, and keeps equal stream/category IDs isolated between distinct provider accounts. Catalog refresh uses the existing `M3UCacheMinutes` window: a stored catalog is reusable only while its timestamp is within that window and not in the future. A missing, invalid, unsupported-version, or expired file is not served as stale; the service fetches both provider listings, atomically saves the complete catalog, and only then creates the scoped projection. Successful refresh replaces just that provider's file. Per-provider refresh locks coalesce concurrent output requests, while the store serializes file access and writes to a same-directory temporary file before atomic replacement. Cancellation propagates and cannot be converted into an empty catalog. A failed provider refresh leaves its old file intact but does not use it as current data; other providers use separate keys and files.
+The catalog storage key is a credential-derived digest independent of provider position. It separates accounts even when their base URL and username match, and changes when the password changes. A digest is not password protection; restrict access to the data directory. Legacy raw catalogs do not record which password produced them and cannot safely be rebound to current credentials. They are retained but are not used as credential-qualified raw catalogs. Until a new catalog is fetched, an existing renderable filtered snapshot can still serve its exact matching scope without a provider request; changing that scope requires a compatible raw catalog or a provider fetch.
+
+A compatible catalog remains usable after the M3U output-cache window expires. Channel, playlist, and guide reads do not initiate a refresh solely because of age; the existing library sync refreshes each catalog only when it is at least 24 hours old, and a missing compatible catalog is fetched when needed. The task's configured schedule determines when a due refresh actually runs; no additional trigger is installed. Concurrent refresh callers share the provider operation, and one cancelled waiter does not cancel other waiters. Failed refreshes leave the old catalog or matching filtered projection available to ordinary reads. An empty channel or category response cannot replace existing catalog or projection data, even if an account legitimately has no categories; such a refresh reports failure rather than risking data loss. A provider HTTP 403 pauses further catalog attempts for the M3U-cache duration, clamped to 1-60 minutes; automatic retries after other refresh failures are deferred for five minutes in the running process. The store writes to a same-directory temporary file before atomic replacement.
+
+When a manual catalog refresh overlaps a scheduled batch, it waits for the batch and reuses its credential-qualified provider results, including failures, rather than immediately repeating those requests. Providers skipped as fresh are still forced by the manual refresh; a later independent manual refresh remains a forced refresh.
+
+All output paths project from the same provider-qualified local data. When only some raw catalogs are available, a compatible filtered snapshot supplies only the missing providers, not providers with newer catalogs. Publishing a refreshed catalog advances the output generation even if another provider later fails; M3U, Catch-up, tuner, and rendered-guide caches then rebuild from the resulting projection. After a restart the persisted catalogs remain authoritative.
+
+Catch-up history and Jellyfin Catch-up item IDs use a versioned identity derived from the stable provider ID and credential-qualified catalog fingerprint, independently of provider order. Browsing and playback retain the same captured provider connection throughout each operation and reject stale identities. Playback projects only the item's owning provider through the shared visibility rules, so an unavailable unrelated provider cannot block it. Legacy positional item IDs cannot establish their original account and are rejected; legacy history files are not automatically attributed or migrated. This ID change may affect existing cached items and watched-state associations. The identity digest is not password protection; restrict access to Jellyfin's data directory and database.
+
+The Catch-up identity change intentionally breaks source and binary compatibility. CatchupItemId.ForChannel(int providerIndex, int streamId), ForDay(int providerIndex, int streamId, int daysAgo), and ForProgramme(int providerIndex, int streamId, long startUnix, long stopUnix) now take string providerKey instead of int providerIndex. CatchupItemRef(CatchupItemKind Kind, int ProviderIndex, int StreamId, int DaysAgo, long StartUnix, long StopUnix) changes to string ProviderKey in that component and property. CatchupEpgCache.GetProgrammesAsync(int providerIndex, string providerKey, int streamId, int ttlMinutes, CancellationToken) and GetClockAsync(int providerIndex, string providerKey, DateTimeOffset atUtc, int manualShiftMinutes, CancellationToken) each add a ConnectionInfo connection parameter after providerKey. No positional-index compatibility overloads are provided: an index cannot safely recover the identity and credentials captured for an in-flight operation, so such overloads would restore the provider-reorder and cross-account race. Callers must pass the provider-qualified identity and the connection captured with the projection.
+
+External implementations of `IDispatcharrClient` must implement the new `ForConnection` method, returning a session bound to the supplied server and credentials; recompile consumers against the new interface. Its existing `GetChannelsAsync` contract cannot distinguish an empty listing from a failed request, so for external implementations an empty result conservatively retains existing mappings. The built-in client distinguishes failures from successful empty listings and clears mappings only for the latter. Compatible concurrent listing requests share an in-flight operation, not a persistent cache; cancelling one waiter leaves other waiters running.
+
+The elevated Live TV category and channel discovery endpoints now require the selected eligible provider's unique `providerId` query parameter; channel discovery also requires `categoryId`. Missing, disabled, or ambiguous provider IDs return 400, and a configuration change during discovery returns 409. API consumers must select an ID from the current configuration, handle those responses, and retry after reloading the configuration; there is no provider-zero fallback. Existing global numeric filter settings are not migrated or made provider-specific.
+
+History cleanup runs opportunistically at startup, sync, guide recording and Catch-up browsing or playback, without provider requests. Each pass examines at most 100 directory entries. For an active account with a fresh matching raw catalog, entries are retained using the channel's archive duration and configured Catch-up days; active accounts without a usable catalog are left alone. Legacy, removed-account and unmatched-channel history uses the 30-day local-calendar horizon. Future and unexpired entries remain. Cleanup validates canonical names, version and programme fields, avoids symlinks, coordinates with the history writer, and atomically replaces pruned files. Unknown, malformed, oversized and temporary files are preserved. Cleanup assumes one Jellyfin process owns the data directory; it cannot progress while the server is stopped or no cleanup opportunity occurs.
+
+Provider XMLTV programmes are stored separately from rendered guides under `xtream-library/provider-epg-cache`, using credential-qualified provider identities and the validated, bounded XMLTV disk store. Normal guide builds reuse compatible data across scope and catalog changes and restarts, including stale data; when no data exists they may attempt initial acquisition. The existing sync task refreshes eligible provider XMLTV and targeted JSON fallback using the independent `ProviderEpgRefreshHours` setting, which defaults to 24 hours, and processes enabled external XMLTV sources according to their own intervals. The existing Live TV cache refresh button requests a provider refresh on the next guide build, not immediately. Invalid, empty, truncated, or reduced-coverage responses do not replace a usable prior document. Targeted JSON fallback has a separate provider/channel-qualified persistent cache; normal guide builds reuse it or make a controlled initial request when needed. Failed provider attempts retain last-known-good data and suppress ordinary retries until the next due time. Provider XMLTV still takes precedence over JSON and external XMLTV; external source caching and matching remain independent.
+
+Replacement quota accounting permits a same-provider XMLTV update when the final retained cache fits, without evicting other providers' data. Guide and tuner projections capture their provider configuration together with the channel scope and verify scope and catalog generation before publication.
+
+Rendered guide cache reads are revalidated against the current scope and catalog generation; rejected builds retain the previous cached guide and its logo refresh deadline. External XMLTV mapping updates are published only while their projection's scope and catalog generation are current.
+
+Both initial and replacement provider XMLTV require at least one programme with a nonblank title, valid channel and time range. A partially valid document can be cached if it passes the existing coverage check; individual titleless programmes are omitted from the normal guide. If no usable provider programme is written for the current guide window, the existing provider-level JSON fallback applies.
+
+JSON fallback programmes likewise need a positive start, a later stop, timestamps representable by the XMLTV date formatter, and a meaningful decoded title. Invalid entries are discarded without discarding valid entries in the same response; an entirely unusable response cannot replace last-known-good data or advance its success time. Previously cached entries are checked when read. If a channel has no usable provider programme, external XMLTV can fill it.
+
+Live TV, EPG, and configured-provider VOD/Series requests carry a snapshot of that provider's delay, retry, timeout, and sync-parallelism settings. Their active HTTP attempts share a bounded per-provider gate and a host-wide request-start gate; the provider queue accepts at most 400 waiting requests and bounds slot waiting by the provider timeout. A 429 establishes a host-wide cooldown, honoring valid `Retry-After` values up to one hour. A request is not retried when the requested delay exceeds the 60-second retry ceiling. This also applies to VOD/Series requests, which previously ignored that header. The connection-test endpoint accepts arbitrary credentials and does not use this provider budget. Debug logs distinguish local tuner/guide requests, catalog cache hits, coalescing, and individual provider HTTP attempts.
+
+Host spacing accounts for the arriving request's delay as well as the preceding dispatch and any cooldown. A timed-out attempt releases its provider slot before retry backoff. Dispatcharr authentication is shared only by compatible connection identities and is cancelled when its last waiting caller leaves.
 
 The complete pipeline is:
 
@@ -233,6 +272,95 @@ Jellyfin scheduled task wrapper:
          │
          └──▶ Trigger Jellyfin library scan (if TriggerLibraryScan)
 ```
+
+### Catalog completeness and orphan cleanup
+
+Movie and series cleanup uses a versioned baseline under
+`xtream-library/.catalog-completeness` in Jellyfin's data directory. It records distinct
+provider item IDs, selected categories, and known episode IDs by stable provider identity and
+content type. Its configuration fingerprint contains no plaintext credentials or URLs, but is
+credential-derived and is not password protection; restrict access to the data directory.
+
+The first successful observation of a comparable configuration establishes a baseline without
+deleting orphans. Failed, empty, corrupt, incomplete, or incompatible observations do not
+authorize cleanup. Against an accepted baseline, more than 10% missing identities blocks cleanup;
+additions do not offset removals. Exactly 10% is allowed. Known episode identities survive smart
+skips, and no extra provider requests are made for this check. Existing ownership, selection,
+deletion-ratio, and ten-file safeguards still apply.
+
+The Xtream API does not provide an authoritative completeness marker, so the 10% rule is a
+heuristic, not proof that a catalog is complete. A staged baseline is committed only after a
+successful sync; it does not roll back STRM or sidecar mutations already made if a sync is
+interrupted or a later operation fails.
+
+### Recoverable provider synchronization
+
+Each provider sync starts a provider-qualified journal below
+`xtream-library/.transactions`. The journal records a stable ProviderId, generation,
+planned/applied replace, delete and move operations, backup locations, and commit state.
+It also captures existing provider-owned STRM files and sidecars in provider library roots.
+Journal and backup files use restricted filesystem permissions where the host supports
+Unix mode bits. Credential-bearing URLs never appear in journal JSON.
+
+STRM replacements and NFO writes stage temporary files before publication. Deletions move
+the existing file to the journal backup before commit; MovieRoleLedger moves and promotions
+use the same journal primitives. Existing provider-owned files and sidecars are backed up
+before provider mutations. The transaction commits only after normal provider completion;
+thrown exceptions and cancellation trigger startup/recovery rollback processing.
+
+At startup, incomplete journals are validated and rolled back repeatedly and
+idempotently. Recovered and committed journals are not repeated. Unknown foreign files,
+unknown external changes and ambiguity between providers are preserved. Recovery can
+require manual intervention for integrity or filesystem failures and never silently
+deletes recovery backups.
+
+Provider snapshots and the catalog completeness baseline are separate publication
+boundaries. A failed or interrupted provider run does not advance a baseline or publish
+a successful snapshot. Incomplete category runs may retain the previous/successful
+snapshot as carry-forward evidence and keep successfully listed category writes.
+
+This mechanism is provider-scoped, but it is not a claim of complete transaction safety
+for every plugin side effect. Artwork downloads, directory deletion, Live-TV catalog
+publication and unrelated metadata caches have independent existing atomicity behavior
+and are outside the STRM/NFO operation journal. It does not provide a two-phase commit
+across the plugin's complete filesystem state.
+
+### Partial synchronization state
+
+Provider sync is independent per provider. A successful provider commits its own
+catalog baseline and recovery journal. A different provider can remain Partial
+without undoing the successful provider.
+
+A provider journal has these persisted states:
+`Pending`, `Applying`, `Partial`, `Committed`, `RollingBack`, `Recovered`, and
+`ManualRecoveryRequired`.
+
+Each operation has `Planned`, `Applying`, `Applied`, or `NoMutation` phase state.
+The journal records operation category keys, before/after hashes, backup hashes,
+and completed/failed category sets. Startup recovery processes Partial journals,
+preserves verified completed-category operations, reconciles crash windows, and
+marks failed or ambiguous state for manual recovery.
+
+Incomplete providers save explicitly incomplete/partial snapshot state and do not
+advance the trusted complete catalog baseline. Unread category timestamps remain
+preserved in incomplete snapshots and are cleared after a later complete run.
+
+Provider-owned NFO sidecars carry a provider ownership marker and are deleted only
+when that marker matches the stable provider ID. Unknown and foreign NFO/thumbnail
+files remain untouched.
+
+Failed and incomplete provider transactions do not publish committed journal state.
+Successful provider state commits backups only after the provider snapshot and catalog
+baseline are accepted. An incomplete category run is marked partial and preserves
+successful category writes while retaining an incomplete snapshot outside valid
+incremental loading. Partial and manual-recovery journals are not repeated as successful
+transactions.
+
+Rollback requires verified backup identity and refuses to overwrite external
+modifications. Missing, corrupt or structurally invalid backups keep recovery in
+manual-intervention state. Provider-owned episode and folder sidecars use the same
+recoverable deletion primitive as STRM files. Cross-provider and unknown files remain
+outside provider-owned capture.
 
 ### STRM File Format
 

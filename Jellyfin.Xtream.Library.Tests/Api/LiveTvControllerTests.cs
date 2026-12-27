@@ -372,13 +372,13 @@ public class LiveTvControllerTests : IDisposable
     /// <param name="message">The message the caller should see.</param>
     [Theory]
     [InlineData("LiveTv.m3u", "LiveTv", "Live TV is not enabled in plugin settings.")]
-    [InlineData("LiveTv.m3u", "Credentials", "Provider credentials not configured.")]
+    [InlineData("LiveTv.m3u", "Credentials", "No enabled provider has configured credentials.")]
     [InlineData("Epg.xml", "LiveTv", "Live TV is not enabled in plugin settings.")]
     [InlineData("Epg.xml", "Epg", "EPG is not enabled in plugin settings.")]
-    [InlineData("Epg.xml", "Credentials", "Provider credentials not configured.")]
+    [InlineData("Epg.xml", "Credentials", "No enabled provider has configured credentials.")]
     [InlineData("Catchup.m3u", "LiveTv", "Live TV is not enabled in plugin settings.")]
     [InlineData("Catchup.m3u", "Catchup", "Catch-up is not enabled in plugin settings.")]
-    [InlineData("Catchup.m3u", "Credentials", "Provider credentials not configured.")]
+    [InlineData("Catchup.m3u", "Credentials", "No enabled provider has configured credentials.")]
     public async System.Threading.Tasks.Task PlaylistAndGuideErrors_ArePlainTextAndKeepTheirMessage(
         string endpoint, string setting, string message)
     {

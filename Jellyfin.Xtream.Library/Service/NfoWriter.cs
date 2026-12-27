@@ -51,6 +51,8 @@ public static class NfoWriter
     /// <param name="dateAdded">Optional date the content was added on the provider's catalog.</param>
     /// <param name="posterUrl">Optional remote URL to the poster/cover image. Referenced directly, never downloaded.</param>
     /// <param name="backdropUrl">Optional remote URL to the backdrop/fanart image. Referenced directly, never downloaded.</param>
+    /// <param name="recoveryJournal">Optional recoverable sync journal for the current provider.</param>
+    /// <param name="providerId">Optional stable provider identity written into the ownership marker.</param>
     /// <returns>True if NFO was written, false if no data was available.</returns>
     public static async Task<bool> WriteMovieNfoAsync(
         string nfoPath,
@@ -71,7 +73,9 @@ public static class NfoWriter
         string? youtubeTrailerId = null,
         DateTime? dateAdded = null,
         string? posterUrl = null,
-        string? backdropUrl = null)
+        string? backdropUrl = null,
+        RecoverableSyncJournal? recoveryJournal = null,
+        string? providerId = null)
     {
         bool hasMedia = HasUsableData(video, audio);
         bool hasExtendedMetadata = HasUsableExtendedMetadata(plot, genre, director, cast, country, rating, premiered, youtubeTrailerId, dateAdded) ||
@@ -85,6 +89,13 @@ public static class NfoWriter
 
         var sb = new StringBuilder();
         sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+        if (!string.IsNullOrWhiteSpace(providerId))
+        {
+            sb.Append("<!-- Jellyfin-Xtream-Library-Provider:");
+            sb.Append(providerId);
+            sb.AppendLine(" -->");
+        }
+
         sb.AppendLine("<movie>");
         sb.Append("  <title>").Append(EscapeXml(title)).AppendLine("</title>");
 
@@ -118,7 +129,15 @@ public static class NfoWriter
 
         sb.AppendLine("</movie>");
 
-        await File.WriteAllTextAsync(nfoPath, sb.ToString(), Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        if (recoveryJournal is not null)
+        {
+            await recoveryJournal.ReplaceTextAsync(nfoPath, sb.ToString(), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await File.WriteAllTextAsync(nfoPath, sb.ToString(), Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        }
+
         return true;
     }
 
@@ -137,6 +156,8 @@ public static class NfoWriter
     /// <param name="rating">Optional rating (0-10 scale).</param>
     /// <param name="posterUrl">Optional remote URL to the poster/cover image. Referenced directly, never downloaded.</param>
     /// <param name="backdropUrl">Optional remote URL to the backdrop/fanart image. Referenced directly, never downloaded.</param>
+    /// <param name="recoveryJournal">Optional recoverable sync journal for the current provider.</param>
+    /// <param name="providerId">Optional stable provider identity written into the ownership marker.</param>
     /// <returns>True if NFO was written, false if no provider IDs or other usable metadata were available.</returns>
     public static async Task<bool> WriteShowNfoAsync(
         string nfoPath,
@@ -150,7 +171,9 @@ public static class NfoWriter
         string? cast = null,
         decimal? rating = null,
         string? posterUrl = null,
-        string? backdropUrl = null)
+        string? backdropUrl = null,
+        RecoverableSyncJournal? recoveryJournal = null,
+        string? providerId = null)
     {
         bool hasExtendedMetadata = HasUsableExtendedMetadata(plot, genre, director, cast, null, null, null, null, null) ||
             IsUsableRating(rating) || !string.IsNullOrWhiteSpace(posterUrl) || !string.IsNullOrWhiteSpace(backdropUrl);
@@ -162,6 +185,13 @@ public static class NfoWriter
 
         var sb = new StringBuilder();
         sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+        if (!string.IsNullOrWhiteSpace(providerId))
+        {
+            sb.Append("<!-- Jellyfin-Xtream-Library-Provider:");
+            sb.Append(providerId);
+            sb.AppendLine(" -->");
+        }
+
         sb.AppendLine("<tvshow>");
         sb.Append("  <title>").Append(EscapeXml(title)).AppendLine("</title>");
 
@@ -187,7 +217,15 @@ public static class NfoWriter
 
         sb.AppendLine("</tvshow>");
 
-        await File.WriteAllTextAsync(nfoPath, sb.ToString(), Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        if (recoveryJournal is not null)
+        {
+            await recoveryJournal.ReplaceTextAsync(nfoPath, sb.ToString(), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await File.WriteAllTextAsync(nfoPath, sb.ToString(), Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        }
+
         return true;
     }
 
@@ -206,6 +244,8 @@ public static class NfoWriter
     /// <param name="rating">Optional rating (0-10 scale).</param>
     /// <param name="dateAdded">Optional date the episode was added on the provider's catalog.</param>
     /// <param name="thumbUrl">Optional remote URL to the episode screenshot. Referenced directly, never downloaded.</param>
+    /// <param name="recoveryJournal">Optional recoverable sync journal for the current provider.</param>
+    /// <param name="providerId">Optional stable provider identity written into the ownership marker.</param>
     /// <returns>True if NFO was written, false if no media info or other usable metadata was available.</returns>
     public static async Task<bool> WriteEpisodeNfoAsync(
         string nfoPath,
@@ -217,7 +257,9 @@ public static class NfoWriter
         string? premiered = null,
         decimal? rating = null,
         DateTime? dateAdded = null,
-        string? thumbUrl = null)
+        string? thumbUrl = null,
+        RecoverableSyncJournal? recoveryJournal = null,
+        string? providerId = null)
     {
         bool hasExtendedMetadata = HasUsableExtendedMetadata(plot, null, null, null, null, null, premiered, null, dateAdded) ||
             IsUsableRating(rating) || !string.IsNullOrWhiteSpace(thumbUrl);
@@ -229,6 +271,13 @@ public static class NfoWriter
 
         var sb = new StringBuilder();
         sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+        if (!string.IsNullOrWhiteSpace(providerId))
+        {
+            sb.Append("<!-- Jellyfin-Xtream-Library-Provider:");
+            sb.Append(providerId);
+            sb.AppendLine(" -->");
+        }
+
         sb.AppendLine("<episodedetails>");
 
         AppendPlot(sb, plot);
@@ -244,7 +293,15 @@ public static class NfoWriter
 
         sb.AppendLine("</episodedetails>");
 
-        await File.WriteAllTextAsync(nfoPath, sb.ToString(), Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        if (recoveryJournal is not null)
+        {
+            await recoveryJournal.ReplaceTextAsync(nfoPath, sb.ToString(), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await File.WriteAllTextAsync(nfoPath, sb.ToString(), Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        }
+
         return true;
     }
 

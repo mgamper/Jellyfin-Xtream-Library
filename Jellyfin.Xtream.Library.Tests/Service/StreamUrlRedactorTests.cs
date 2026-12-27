@@ -143,6 +143,60 @@ public class StreamUrlRedactorTests
         streams.Distinct().Should().HaveCount(1);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public void LiveStreamTerminalStatus_IsNotRetried(HttpStatusCode status)
+    {
+        var handler = new StatusHandler(status);
+        using var client = new HttpClient(handler);
+        using var stream = new XtreamLiveStream(
+            new MediaSourceInfo { Id = "1", Path = "http://host/1.ts" },
+            client,
+            new ListLogger(new List<string>()));
+
+        Action read = () => stream.GetStream();
+
+        read.Should().Throw<HttpRequestException>();
+        handler.Requests.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    public void LiveStreamSecondGatewayFailure_IsTerminal(HttpStatusCode status)
+    {
+        var handler = new StatusSequenceHandler(status, status);
+        using var client = new HttpClient(handler);
+        using var stream = new XtreamLiveStream(
+            new MediaSourceInfo { Id = "1", Path = "http://host/1.ts" },
+            client,
+            new ListLogger(new List<string>()));
+
+        Action read = () => stream.GetStream();
+
+        read.Should().Throw<HttpRequestException>();
+        handler.Requests.Should().Be(2);
+    }
+
+    [Fact]
+    public void LiveStreamBadGateway_IsRetriedAtMostOnce()
+    {
+        var handler = new StatusSequenceHandler(
+            HttpStatusCode.BadGateway,
+            HttpStatusCode.OK);
+        using var client = new HttpClient(handler);
+        using var stream = new XtreamLiveStream(
+            new MediaSourceInfo { Id = "1", Path = "http://host/1.ts" },
+            client,
+            new ListLogger(new List<string>()));
+
+        using var readStream = stream.GetStream();
+
+        handler.Requests.Should().Be(2);
+    }
+
     [Fact]
     public void LiveStream_FailedConnect_DisposesTheResponse()
     {
@@ -174,6 +228,25 @@ public class StreamUrlRedactorTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             => Task.FromResult(response);
+    }
+
+    private sealed class StatusSequenceHandler(params HttpStatusCode[] statuses) : HttpMessageHandler
+    {
+        private int _requests;
+
+        public int Requests => _requests;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var index = Interlocked.Increment(ref _requests) - 1;
+            var status = index < statuses.Length ? statuses[index] : statuses[^1];
+            var response = new HttpResponseMessage(status);
+            if (status == HttpStatusCode.OK)
+            {
+                response.Content = new ByteArrayContent(new byte[188]);
+            }
+            return Task.FromResult(response);
+        }
     }
 
     private sealed class TrackedContent : ByteArrayContent

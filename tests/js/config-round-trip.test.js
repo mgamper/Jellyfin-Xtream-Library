@@ -237,6 +237,23 @@ test('saving without changes writes back exactly what was loaded', async () => {
     assert.deepStrictEqual(changed, [], 'changed on a save without edits');
 });
 
+test('switching providers preserves the global draft through save and reload', async () => {
+    const stored = fixture();
+    const { saved, cfg } = await roundTrip(stored, (ui) => {
+        ui.setLiveCategorySelected(7, false);
+        ui.setLiveCategorySelected(42, true);
+        ui.excludedLiveStreamIds.push(999);
+        ui.selectLiveDiscoveryProvider('provider-id-2');
+    });
+
+    assert.deepStrictEqual(saved.SelectedLiveCategoryIds, [8, 42]);
+    assert.deepStrictEqual(saved.ExcludedLiveStreamIds, [700, 999]);
+    cfg.loadConfig();
+    await drain();
+    assert.deepStrictEqual(cfg.selectedLiveCategoryIds, [8, 42]);
+    assert.deepStrictEqual(cfg.excludedLiveStreamIds, [700, 999]);
+});
+
 test('new provider retains server identity across saves, mapping edits, rename, reorder and reload', async () => {
     const stored = fixture();
     stored.ExternalXmltvSources = [{

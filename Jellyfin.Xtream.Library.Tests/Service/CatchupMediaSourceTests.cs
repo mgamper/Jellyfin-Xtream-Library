@@ -20,7 +20,7 @@ namespace Jellyfin.Xtream.Library.Tests.Service;
 public class CatchupMediaSourceTests
 {
     private static readonly CatchupItemRef OneHour =
-        new(CatchupItemKind.Programme, 0, 4711, 0, 1_700_000_000, 1_700_003_600);
+        new(CatchupItemKind.Programme, "h2-" + new string('a', 64), 4711, 0, 1_700_000_000, 1_700_003_600);
 
     [Fact]
     public void ItIsNotAnInfiniteStream()
@@ -59,9 +59,9 @@ public class CatchupMediaSourceTests
     }
 
     [Fact]
-    public void TheSourceIsIdentifiedByTheItemItBelongsTo()
+    public void TheSourceIdIsLeftEmptySoJellyfinCanAssignAGuid()
     {
         XtreamCatchupChannel.BuildMediaSource("xcu|p|0|4711|1|2", "http://host/x.ts", OneHour)
-            .Id.Should().Be("xcu|p|0|4711|1|2");
+            .Id.Should().BeNullOrEmpty();
     }
 }

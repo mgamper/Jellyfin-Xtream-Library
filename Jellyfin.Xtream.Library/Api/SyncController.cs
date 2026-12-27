@@ -349,8 +349,8 @@ public class SyncController : ControllerBase
 
         try
         {
-            _dispatcharrClient.Configure(apiUser, apiPass);
-            var success = await _dispatcharrClient.TestConnectionAsync(baseUrl, cancellationToken).ConfigureAwait(false);
+            var dispatcharr = _dispatcharrClient.ForConnection(baseUrl, apiUser, apiPass);
+            var success = await dispatcharr.TestConnectionAsync(baseUrl, cancellationToken).ConfigureAwait(false);
 
             if (success)
             {
@@ -358,6 +358,10 @@ public class SyncController : ControllerBase
             }
 
             return Ok(new { Success = false, Message = "Dispatcharr authentication failed. Check API credentials." });
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (System.Exception ex)
         {
@@ -454,7 +458,7 @@ public class SyncController : ControllerBase
 
         try
         {
-            var connectionInfo = new Client.ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password ?? string.Empty);
+            var connectionInfo = Plugin.CreateProviderConnection(provider);
             var categories = await _client.GetVodCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
 
             var result = categories.Select(c => new CategoryDto
@@ -499,7 +503,7 @@ public class SyncController : ControllerBase
 
         try
         {
-            var connectionInfo = new Client.ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password ?? string.Empty);
+            var connectionInfo = Plugin.CreateProviderConnection(provider);
             var categories = await _client.GetSeriesCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
 
             var result = categories.Select(c => new CategoryDto
@@ -546,7 +550,7 @@ public class SyncController : ControllerBase
 
         try
         {
-            var connectionInfo = new Client.ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password ?? string.Empty);
+            var connectionInfo = Plugin.CreateProviderConnection(provider);
             var streams = await _client.GetVodStreamsByCategoryAsync(connectionInfo, categoryId, cancellationToken).ConfigureAwait(false);
 
             var result = streams.Select(s => new ContentItemDto
@@ -594,7 +598,7 @@ public class SyncController : ControllerBase
 
         try
         {
-            var connectionInfo = new Client.ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password ?? string.Empty);
+            var connectionInfo = Plugin.CreateProviderConnection(provider);
             var seriesList = await _client.GetSeriesByCategoryAsync(connectionInfo, categoryId, cancellationToken).ConfigureAwait(false);
 
             var result = seriesList.Select(s => new SeriesItemDto
@@ -871,44 +875,74 @@ public class SyncController : ControllerBase
             return BadRequest(new { Success = false, Message = "Library path not configured for provider." });
         }
 
-        // Suppress all syncs until user manually presses Sync
-        _syncService.SuppressSync();
-
-        // Cancel any running sync and wait for it to stop
-        bool wasCancelled = _syncService.CancelSync();
-        if (wasCancelled)
+        var timeout = System.Diagnostics.Stopwatch.StartNew();
+        while (!_syncService.TryEnterCleanup())
         {
-            _logger.LogInformation("Waiting for running sync to stop before cleaning...");
-            var timeout = DateTime.UtcNow.AddSeconds(15);
-            while (_syncService.CurrentProgress.IsRunning && DateTime.UtcNow < timeout)
+            _syncService.CancelSync();
+            if (timeout.Elapsed >= TimeSpan.FromSeconds(15))
             {
-                await Task.Delay(250).ConfigureAwait(false);
+                _logger.LogWarning("Sync did not stop before cleanup timeout");
+                return BadRequest(new { Success = false, Message = "Cleanup refused: synchronization is still active. No files were deleted." });
             }
 
-            if (_syncService.CurrentProgress.IsRunning)
-            {
-                _logger.LogWarning("Sync did not stop within timeout, proceeding with clean anyway");
-            }
-            else
-            {
-                _logger.LogInformation("Sync stopped, proceeding with clean");
-            }
+            await Task.Delay(250).ConfigureAwait(false);
         }
 
-        var folderPath = System.IO.Path.Combine(provider.LibraryPath, folderName);
-
+        int deleted = 0;
+        bool snapshotsCleared = false;
         try
         {
-            int deleted = 0;
-            if (System.IO.Directory.Exists(folderPath))
+            string folderPath = Path.GetFullPath(Path.Combine(provider.LibraryPath, folderName));
+            if (PathHasReparsePoint(folderPath))
             {
-                var strms = System.IO.Directory.GetFiles(folderPath, "*.strm", System.IO.SearchOption.AllDirectories);
-                deleted = strms.Length;
-                await ForceDeleteDirectoryContentsAsync(folderPath).ConfigureAwait(false);
-                _logger.LogInformation("Deleted {Count} items from {Path}", deleted, folderPath);
+                return BadRequest(new { Success = false, Message = "Cleanup refused: library path contains a symbolic link or reparse point." });
             }
 
-            // Clear snapshots for this provider so next sync starts fresh
+            foreach (var other in config.Providers.Where((_, index) => index != providerIndex))
+            {
+                if (string.IsNullOrWhiteSpace(other.LibraryPath))
+                {
+                    continue;
+                }
+
+                string otherPath = Path.GetFullPath(other.LibraryPath);
+                if (PathHasReparsePoint(otherPath) || PathsOverlap(folderPath, otherPath))
+                {
+                    return BadRequest(new { Success = false, Message = "Cleanup refused: another provider has a shared, overlapping, or linked library path." });
+                }
+            }
+
+            if (Directory.Exists(folderPath) && ContainsReparsePoint(folderPath))
+            {
+                return BadRequest(new { Success = false, Message = "Cleanup refused: library contains a symbolic link or reparse point." });
+            }
+
+            if (Directory.Exists(folderPath))
+            {
+                var connection = new Client.ConnectionInfo(provider.BaseUrl, provider.Username, provider.Password);
+                var owner = new StrmOwnerResolver(connection.BaseUrl, true, null, connection.UserName);
+                foreach (string file in Directory.EnumerateFiles(folderPath, "*", SearchOption.AllDirectories))
+                {
+                    if (!string.Equals(Path.GetExtension(file), ".strm", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string? url = StrmSyncService.ReadStrmUrl(file);
+                    bool owned = !string.IsNullOrWhiteSpace(connection.BaseUrl)
+                        && !string.IsNullOrWhiteSpace(connection.UserName)
+                        && (string.Equals(folderName, "Movies", StringComparison.Ordinal)
+                            ? MovieFolderIndex.HasProviderRoute(url, connection.BaseUrl, connection.UserName)
+                                && StrmSyncService.ParseMovieStreamId(url) is >= 0
+                            : owner.OwnsEpisodeUrl(url));
+                    if (!owned)
+                    {
+                        return BadRequest(new { Success = false, Message = "Cleanup refused: a STRM file has foreign or unverifiable provider ownership." });
+                    }
+                }
+            }
+
+            _syncService.SuppressSync();
             if (!string.IsNullOrEmpty(provider.BaseUrl))
             {
                 var urlHashBytes = MD5.HashData(Encoding.UTF8.GetBytes(provider.BaseUrl));
@@ -922,6 +956,21 @@ public class SyncController : ControllerBase
                 _snapshotService.ClearAllSnapshots();
             }
 
+            snapshotsCleared = true;
+            if (Directory.Exists(folderPath))
+            {
+                await ForceDeleteDirectoryContentsAsync(
+                    folderPath,
+                    file =>
+                    {
+                        if (string.Equals(Path.GetExtension(file), ".strm", StringComparison.OrdinalIgnoreCase))
+                        {
+                            deleted++;
+                        }
+                    }).ConfigureAwait(false);
+                _logger.LogInformation("Deleted {Count} items from {Path}", deleted, folderPath);
+            }
+
             var label = string.Equals(folderName, "Movies", System.StringComparison.Ordinal) ? "movies" : "episodes";
             return Ok(new
             {
@@ -933,7 +982,11 @@ public class SyncController : ControllerBase
         catch (System.Exception ex)
         {
             _logger.LogError(ex, "Failed to clean {Folder} library", folderName);
-            return BadRequest(new { Success = false, Message = $"Failed to clean {folderName} library: {ex.Message}" });
+            return BadRequest(new { Success = false, Message = $"Failed to clean {folderName} library after deleting {deleted} STRM files. Snapshots {(snapshotsCleared ? "cleared" : "not fully cleared")}: {ex.Message}", Deleted = deleted });
+        }
+        finally
+        {
+            _syncService.ExitCleanup();
         }
     }
 #pragma warning restore CA5351
@@ -1009,7 +1062,58 @@ public class SyncController : ControllerBase
                YearInParensRegex.IsMatch(name);
     }
 
-    private static async Task ForceDeleteDirectoryContentsAsync(string directoryPath)
+    private static bool PathsOverlap(string first, string second)
+    {
+        static bool ContainsPath(string parent, string child)
+        {
+            string relative = Path.GetRelativePath(parent, child);
+            return !Path.IsPathRooted(relative)
+                && relative != ".."
+                && !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
+                && !relative.StartsWith($"..{Path.AltDirectorySeparatorChar}", StringComparison.Ordinal);
+        }
+
+        return ContainsPath(first, second) || ContainsPath(second, first);
+    }
+
+    private static bool PathHasReparsePoint(string path)
+    {
+        string? current = Path.GetFullPath(path);
+        while (current != null)
+        {
+            try
+            {
+                if ((System.IO.File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+            }
+
+            current = Directory.GetParent(current)?.FullName;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsReparsePoint(string directory)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+        {
+            var attributes = System.IO.File.GetAttributes(entry);
+            if ((attributes & FileAttributes.ReparsePoint) != 0 ||
+                ((attributes & FileAttributes.Directory) != 0 && ContainsReparsePoint(entry)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static async Task ForceDeleteDirectoryContentsAsync(string directoryPath, Action<string> onDeleted)
     {
         var di = new System.IO.DirectoryInfo(directoryPath);
 
@@ -1025,22 +1129,17 @@ public class SyncController : ControllerBase
                 await Task.Delay(50).ConfigureAwait(false);
                 file.Delete();
             }
+
+            onDeleted(file.FullName);
         }
 
         // Delete subdirectories bottom-up (deepest first)
         foreach (var dir in di.EnumerateDirectories("*", System.IO.SearchOption.AllDirectories)
             .OrderByDescending(d => d.FullName.Length))
         {
-            try
+            if (dir.Exists)
             {
-                if (dir.Exists && dir.GetFileSystemInfos().Length == 0)
-                {
-                    dir.Delete();
-                }
-            }
-            catch (System.IO.IOException)
-            {
-                // Best effort - directory may still have locked files
+                dir.Delete();
             }
         }
     }

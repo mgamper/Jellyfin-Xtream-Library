@@ -15,6 +15,7 @@
 
 using System;
 using System.Globalization;
+using System.Linq;
 
 namespace Jellyfin.Xtream.Library.Service;
 
@@ -34,38 +35,38 @@ namespace Jellyfin.Xtream.Library.Service;
 /// </summary>
 public static class CatchupItemId
 {
-    private const string Prefix = "xcu";
+    private const string Prefix = "xcu2";
     private const char Separator = '|';
 
     /// <summary>
     /// Builds the id of a channel folder.
     /// </summary>
-    /// <param name="providerIndex">Index into the configured providers.</param>
+    /// <param name="providerKey">Credential-qualified provider identity.</param>
     /// <param name="streamId">Xtream live stream id.</param>
     /// <returns>The encoded id.</returns>
-    public static string ForChannel(int providerIndex, int streamId)
-        => string.Create(CultureInfo.InvariantCulture, $"{Prefix}|c|{providerIndex}|{streamId}");
+    public static string ForChannel(string providerKey, int streamId)
+        => string.Create(CultureInfo.InvariantCulture, $"{Prefix}|c|{providerKey}|{streamId}");
 
     /// <summary>
     /// Builds the id of a day folder.
     /// </summary>
-    /// <param name="providerIndex">Index into the configured providers.</param>
+    /// <param name="providerKey">Credential-qualified provider identity.</param>
     /// <param name="streamId">Xtream live stream id.</param>
     /// <param name="daysAgo">Days before today. Zero is today.</param>
     /// <returns>The encoded id.</returns>
-    public static string ForDay(int providerIndex, int streamId, int daysAgo)
-        => string.Create(CultureInfo.InvariantCulture, $"{Prefix}|d|{providerIndex}|{streamId}|{daysAgo}");
+    public static string ForDay(string providerKey, int streamId, int daysAgo)
+        => string.Create(CultureInfo.InvariantCulture, $"{Prefix}|d|{providerKey}|{streamId}|{daysAgo}");
 
     /// <summary>
     /// Builds the id of a single programme.
     /// </summary>
-    /// <param name="providerIndex">Index into the configured providers.</param>
+    /// <param name="providerKey">Credential-qualified provider identity.</param>
     /// <param name="streamId">Xtream live stream id.</param>
     /// <param name="startUnix">Programme start, UTC unix seconds.</param>
     /// <param name="stopUnix">Programme stop, UTC unix seconds.</param>
     /// <returns>The encoded id.</returns>
-    public static string ForProgramme(int providerIndex, int streamId, long startUnix, long stopUnix)
-        => string.Create(CultureInfo.InvariantCulture, $"{Prefix}|p|{providerIndex}|{streamId}|{startUnix}|{stopUnix}");
+    public static string ForProgramme(string providerKey, int streamId, long startUnix, long stopUnix)
+        => string.Create(CultureInfo.InvariantCulture, $"{Prefix}|p|{providerKey}|{streamId}|{startUnix}|{stopUnix}");
 
     /// <summary>
     /// Decodes an id produced by this class.
@@ -92,7 +93,9 @@ public static class CatchupItemId
             return false;
         }
 
-        if (!TryParseInt(parts[2], out int providerIndex) || providerIndex < 0)
+        var providerKey = parts[2];
+        if (providerKey.Length != 67 || !providerKey.StartsWith("h2-", StringComparison.Ordinal)
+            || !providerKey.AsSpan(3).ToString().All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
         {
             return false;
         }
@@ -105,7 +108,7 @@ public static class CatchupItemId
         switch (parts[1])
         {
             case "c" when parts.Length == 4:
-                parsed = new CatchupItemRef(CatchupItemKind.Channel, providerIndex, streamId, 0, 0, 0);
+                parsed = new CatchupItemRef(CatchupItemKind.Channel, providerKey, streamId, 0, 0, 0);
                 return true;
 
             case "d" when parts.Length == 5:
@@ -114,7 +117,7 @@ public static class CatchupItemId
                     return false;
                 }
 
-                parsed = new CatchupItemRef(CatchupItemKind.Day, providerIndex, streamId, daysAgo, 0, 0);
+                parsed = new CatchupItemRef(CatchupItemKind.Day, providerKey, streamId, daysAgo, 0, 0);
                 return true;
 
             case "p" when parts.Length == 6:
@@ -125,12 +128,14 @@ public static class CatchupItemId
 
                 // A programme that does not end after it starts cannot produce a duration, and a
                 // zero-length timeshift request is not something to hand to a provider.
-                if (stopUnix <= startUnix)
+                if (stopUnix <= startUnix
+                    || startUnix < DateTimeOffset.MinValue.ToUnixTimeSeconds()
+                    || stopUnix > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
                 {
                     return false;
                 }
 
-                parsed = new CatchupItemRef(CatchupItemKind.Programme, providerIndex, streamId, 0, startUnix, stopUnix);
+                parsed = new CatchupItemRef(CatchupItemKind.Programme, providerKey, streamId, 0, startUnix, stopUnix);
                 return true;
 
             default:

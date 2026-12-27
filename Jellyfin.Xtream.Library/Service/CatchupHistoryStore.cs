@@ -48,18 +48,13 @@ public sealed class CatchupHistoryStore : IDisposable
     /// </summary>
     internal const int FileFormatVersion = 1;
 
-    /// <summary>
-    /// A file nobody has written to for this long belongs to a channel that is gone. Longer than
-    /// any archive a provider keeps, so a quiet channel is never swept while its entries still
-    /// count.
-    /// </summary>
-    internal static readonly TimeSpan StaleFileAge = TimeSpan.FromDays(32);
-
     private static readonly JsonSerializerOptions JsonOptions = new();
 
     private readonly string _root;
     private readonly ILogger _logger;
+    private readonly Func<Stream, string, CancellationToken, Task> _writeTemporaryFileAsync;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private IEnumerator<string>? _cleanupCursor;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CatchupHistoryStore"/> class.
@@ -67,9 +62,18 @@ public sealed class CatchupHistoryStore : IDisposable
     /// <param name="root">Folder holding one file per channel. Created on first write.</param>
     /// <param name="logger">Logger.</param>
     public CatchupHistoryStore(string root, ILogger logger)
+        : this(root, logger, WriteTemporaryFileAsync)
+    {
+    }
+
+    internal CatchupHistoryStore(
+        string root,
+        ILogger logger,
+        Func<Stream, string, CancellationToken, Task> writeTemporaryFileAsync)
     {
         _root = root;
         _logger = logger;
+        _writeTemporaryFileAsync = writeTemporaryFileAsync;
     }
 
     /// <summary>
@@ -78,10 +82,10 @@ public sealed class CatchupHistoryStore : IDisposable
     /// Keyed on the provider's fingerprint, not its position in the list. Stream ids overlap
     /// between providers, so after a reorder or a replaced provider a positional key would show
     /// one provider's titles on another provider's channel. A provider that changes gets new files;
-    /// the old ones age out through the stale-file sweep.
+    /// the old ones age out through bounded history cleanup.
     /// </para>
     /// </summary>
-    /// <param name="providerKey">The provider's fingerprint, see <see cref="LiveTvService.BuildProviderFingerprints"/>.</param>
+    /// <param name="providerKey">The provider's identity, see <see cref="LiveTvService.BuildCatchupProviderIdentities"/>.</param>
     /// <param name="streamId">Xtream live stream id.</param>
     /// <returns>The file name, without folder.</returns>
     internal static string FileName(string providerKey, int streamId)
@@ -163,8 +167,7 @@ public sealed class CatchupHistoryStore : IDisposable
     /// </summary>
     /// <param name="pulls">One entry per channel. A channel may appear only once.</param>
     /// <param name="nowUtc">The current instant.</param>
-    /// <param name="sweepStaleFiles">True for a pull covering every channel, which is the only moment
-    /// a file that nobody writes to any more can be told apart from a quiet channel.</param>
+    /// <param name="sweepStaleFiles">Retained for compatibility; cleanup runs separately.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A task.</returns>
     public async Task RecordAsync(
@@ -196,12 +199,10 @@ public sealed class CatchupHistoryStore : IDisposable
                 }
             }
 
-            int swept = sweepStaleFiles ? SweepStaleFiles(nowUtc) : 0;
             _logger.LogDebug(
-                "Catch-up history: {Channels} channels seen, {Written} files updated, {Swept} stale files removed",
+                "Catch-up history: {Channels} channels seen, {Written} files updated",
                 pulls.Count,
-                written,
-                swept);
+                written);
         }
         finally
         {
@@ -268,7 +269,11 @@ public sealed class CatchupHistoryStore : IDisposable
     };
 
     /// <inheritdoc />
-    public void Dispose() => _writeLock.Dispose();
+    public void Dispose()
+    {
+        _cleanupCursor?.Dispose();
+        _writeLock.Dispose();
+    }
 
     private async Task<(bool Written, List<CatchupHistoryEntry> Merged)> RecordOneAsync(CatchupHistoryPull pull, DateTimeOffset nowUtc, CancellationToken cancellationToken)
     {
@@ -282,9 +287,11 @@ public sealed class CatchupHistoryStore : IDisposable
             return (false, merged);
         }
 
-        var tmpPath = path + ".tmp";
+        string? tmpPath = null;
+        bool ownsTemporaryFile = false;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (merged.Count == 0)
             {
                 File.Delete(path);
@@ -292,9 +299,21 @@ public sealed class CatchupHistoryStore : IDisposable
             else
             {
                 var json = JsonSerializer.Serialize(new CatchupHistoryFile { Version = FileFormatVersion, Programmes = merged }, JsonOptions);
-                await File.WriteAllTextAsync(tmpPath, json, cancellationToken).ConfigureAwait(false);
+                tmpPath = path + "." + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture) + ".tmp";
+                using (var stream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true))
+                {
+                    ownsTemporaryFile = true;
+                    await _writeTemporaryFileAsync(stream, json, cancellationToken).ConfigureAwait(false);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
                 File.Move(tmpPath, path, overwrite: true);
+                ownsTemporaryFile = false;
             }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -302,14 +321,27 @@ public sealed class CatchupHistoryStore : IDisposable
             // after it in a batch, and not the programmes a browse just fetched: the merge is
             // returned either way and the next pull writes it.
             _logger.LogWarning(ex, "Could not record catch-up history for provider {Provider} stream {StreamId}", pull.ProviderKey, pull.StreamId);
-            TryDelete(tmpPath);
             return (false, merged);
+        }
+        finally
+        {
+            if (ownsTemporaryFile && tmpPath != null)
+            {
+                TryDelete(tmpPath);
+            }
         }
 
         return (true, merged);
     }
 
-    private static void TryDelete(string path)
+    private static async Task WriteTemporaryFileAsync(Stream stream, string contents, CancellationToken cancellationToken)
+    {
+        using var writer = new StreamWriter(stream, new UTF8Encoding(false), 1024, leaveOpen: true);
+        await writer.WriteAsync(contents.AsMemory(), cancellationToken).ConfigureAwait(false);
+        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private void TryDelete(string path)
     {
         try
         {
@@ -317,7 +349,7 @@ public sealed class CatchupHistoryStore : IDisposable
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Left for the stale-file sweep.
+            _logger.LogWarning(ex, "Could not remove owned catch-up history temporary file {Path}", path);
         }
     }
 
@@ -352,23 +384,282 @@ public sealed class CatchupHistoryStore : IDisposable
         }
     }
 
-    private int SweepStaleFiles(DateTimeOffset nowUtc)
+    internal async Task CleanupAsync(
+        IReadOnlyDictionary<string, IReadOnlyDictionary<int, int>?> activeProviders,
+        DateTimeOffset nowUtc,
+        TimeZoneInfo zone,
+        Action<Action> publish,
+        CancellationToken cancellationToken)
     {
-        int removed = 0;
-        foreach (var file in new DirectoryInfo(_root).EnumerateFiles())
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            // A temporary file outlives its write only when the process died in between; an hour
-            // is far longer than any write takes.
-            var maxAge = file.Name.EndsWith(".tmp", StringComparison.Ordinal) ? TimeSpan.FromHours(1) : StaleFileAge;
-            if ((file.Name.EndsWith(".json", StringComparison.Ordinal) || file.Name.EndsWith(".tmp", StringComparison.Ordinal))
-                && nowUtc.UtcDateTime - file.LastWriteTimeUtc > maxAge)
+            if (!Directory.Exists(_root))
             {
-                file.Delete();
-                removed++;
+                _cleanupCursor?.Dispose();
+                _cleanupCursor = null;
+                return;
+            }
+
+            if (HasLinkedDirectory(_root))
+            {
+                _cleanupCursor?.Dispose();
+                _cleanupCursor = null;
+                _logger.LogWarning("Skipping catch-up history cleanup because its directory contains a symbolic link");
+                return;
+            }
+
+            _cleanupCursor ??= Directory.EnumerateFiles(_root).GetEnumerator();
+            int examined = 0;
+            int changed = 0;
+            while (examined < 100)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!_cleanupCursor.MoveNext())
+                {
+                    _cleanupCursor.Dispose();
+                    _cleanupCursor = null;
+                    break;
+                }
+
+                var path = _cleanupCursor.Current;
+                examined++;
+                if (!TryParseHistoryName(Path.GetFileName(path), out var providerKey, out var streamId))
+                {
+                    continue;
+                }
+
+                if (await CleanupFileAsync(path, providerKey, streamId, activeProviders, nowUtc, zone, publish, cancellationToken).ConfigureAwait(false))
+                {
+                    changed++;
+                }
+            }
+
+            _logger.LogDebug("Catch-up history cleanup examined {Examined} files and updated {Changed}", examined, changed);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _cleanupCursor?.Dispose();
+            _cleanupCursor = null;
+            _logger.LogWarning(ex, "Could not enumerate catch-up history for cleanup");
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task<bool> CleanupFileAsync(
+        string path,
+        string providerKey,
+        int streamId,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<int, int>?> activeProviders,
+        DateTimeOffset nowUtc,
+        TimeZoneInfo zone,
+        Action<Action> publish,
+        CancellationToken cancellationToken)
+    {
+        string? temporary = null;
+        try
+        {
+            var file = new FileInfo(path);
+            if ((file.Attributes & FileAttributes.ReparsePoint) != 0 || file.Length > 16 * 1024 * 1024)
+            {
+                _logger.LogWarning("Skipping linked or oversized catch-up history file {Path}", path);
+                return false;
+            }
+
+            var length = file.Length;
+            var lastWrite = file.LastWriteTimeUtc;
+            var json = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+            if (!TryReadCleanupFile(json, out var history))
+            {
+                _logger.LogWarning("Skipping unsupported or malformed catch-up history file {Path}", path);
+                return false;
+            }
+
+            int days = 30;
+            if (activeProviders.TryGetValue(providerKey, out var channels))
+            {
+                if (channels == null)
+                {
+                    _logger.LogDebug("Skipping catch-up history for an active provider without a fresh catalog");
+                    return false;
+                }
+
+                if (channels.TryGetValue(streamId, out int channelDays))
+                {
+                    days = channelDays;
+                }
+            }
+
+            var horizon = CatchupPlanner.ArchiveHorizonUtc(days, zone, nowUtc).ToUnixTimeSeconds();
+            var retained = history.Programmes.Where(entry => entry.Stop > horizon).ToList();
+            if (retained.Count == history.Programmes.Count && retained.Count != 0)
+            {
+                return false;
+            }
+
+            if (retained.Count > 0)
+            {
+                var candidate = path + "." + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture) + ".tmp";
+                var contents = JsonSerializer.Serialize(new CatchupHistoryFile { Version = FileFormatVersion, Programmes = retained }, JsonOptions);
+                using var stream = new FileStream(candidate, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true);
+                temporary = candidate;
+                using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+                await writer.WriteAsync(contents.AsMemory(), cancellationToken).ConfigureAwait(false);
+                await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            publish(() =>
+            {
+                if (HasLinkedDirectory(_root))
+                {
+                    throw new IOException("Catch-up history directory changed to a symbolic link.");
+                }
+
+                file.Refresh();
+                if (!file.Exists || (file.Attributes & FileAttributes.ReparsePoint) != 0
+                    || file.Length != length || file.LastWriteTimeUtc != lastWrite)
+                {
+                    throw new IOException("Catch-up history file changed during cleanup.");
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (temporary == null)
+                {
+                    File.Delete(path);
+                }
+                else
+                {
+                    if ((File.GetAttributes(temporary) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        throw new IOException("Catch-up history temporary file changed to a symbolic link.");
+                    }
+
+                    File.Move(temporary, path, overwrite: true);
+                    temporary = null;
+                }
+            });
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _logger.LogWarning(ex, "Could not safely clean catch-up history file {Path}", path);
+            return false;
+        }
+        finally
+        {
+            if (temporary != null)
+            {
+                try
+                {
+                    if (HasLinkedDirectory(_root))
+                    {
+                        _logger.LogWarning("Leaving temporary catch-up history file because its directory contains a symbolic link");
+                    }
+                    else
+                    {
+                        File.Delete(temporary);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning(ex, "Could not remove temporary catch-up history file {Path}", temporary);
+                }
+            }
+        }
+    }
+
+    private static bool TryParseHistoryName(string name, out string providerKey, out int streamId)
+    {
+        providerKey = string.Empty;
+        streamId = 0;
+        int separator = name.LastIndexOf('_');
+        if (separator < 0 || !name.EndsWith(".json", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var key = name[..separator];
+        bool qualified = key.Length == 67 && key.StartsWith("h2-", StringComparison.Ordinal);
+        var digest = qualified ? key[3..] : key;
+        if ((!qualified && key.Length != 16)
+            || digest.Any(c => (c < '0' || c > '9') && (c < 'a' || c > 'f')))
+        {
+            return false;
+        }
+
+        var number = name.AsSpan(separator + 1, name.Length - separator - 6);
+        if (!int.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out streamId)
+            || !number.SequenceEqual(streamId.ToString(CultureInfo.InvariantCulture)))
+        {
+            return false;
+        }
+
+        providerKey = key;
+        return true;
+    }
+
+    private static bool TryReadCleanupFile(string json, out CatchupHistoryFile history)
+    {
+        history = null!;
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        if (!HasProperties(root, "Version", "Programmes")
+            || root.GetProperty("Version").ValueKind != JsonValueKind.Number
+            || !root.GetProperty("Version").TryGetInt32(out int version)
+            || version != FileFormatVersion
+            || root.GetProperty("Programmes").ValueKind != JsonValueKind.Array)
+        {
+            return false;
+        }
+
+        foreach (var item in root.GetProperty("Programmes").EnumerateArray())
+        {
+            if (!HasProperties(item, "Start", "Stop", "Title", "Description")
+                || item.GetProperty("Start").ValueKind != JsonValueKind.Number
+                || item.GetProperty("Stop").ValueKind != JsonValueKind.Number
+                || !item.GetProperty("Start").TryGetInt64(out long start)
+                || !item.GetProperty("Stop").TryGetInt64(out long stop)
+                || start < DateTimeOffset.MinValue.ToUnixTimeSeconds()
+                || stop > DateTimeOffset.MaxValue.ToUnixTimeSeconds()
+                || stop <= start
+                || item.GetProperty("Title").ValueKind != JsonValueKind.String
+                || item.GetProperty("Description").ValueKind != JsonValueKind.String)
+            {
+                return false;
             }
         }
 
-        return removed;
+        history = JsonSerializer.Deserialize<CatchupHistoryFile>(json, JsonOptions)!;
+        return history != null;
+    }
+
+    private static bool HasProperties(JsonElement element, params string[] expected)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        var properties = element.EnumerateObject().Select(property => property.Name).ToList();
+        return properties.Count == expected.Length
+            && expected.All(name => properties.Count(property => string.Equals(property, name, StringComparison.Ordinal)) == 1);
+    }
+
+    private static bool HasLinkedDirectory(string path)
+    {
+        for (var directory = new DirectoryInfo(Path.GetFullPath(path)); directory != null; directory = directory.Parent)
+        {
+            if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
 
@@ -384,7 +675,7 @@ public sealed record CatchupHistoryEntry(long Start, long Stop, string Title, st
 /// <summary>
 /// What one pull said about one channel.
 /// </summary>
-/// <param name="ProviderKey">The provider's fingerprint, see <see cref="LiveTvService.BuildProviderFingerprints"/>.</param>
+/// <param name="ProviderKey">The provider's identity, see <see cref="LiveTvService.BuildCatchupProviderIdentities"/>.</param>
 /// <param name="StreamId">Xtream live stream id.</param>
 /// <param name="ArchiveDays">Days of archive the channel can be browsed for, see <see cref="CatchupPlanner.DayCount"/>.</param>
 /// <param name="Programmes">The programmes in the pull.</param>

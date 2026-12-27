@@ -16,6 +16,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using Jellyfin.Xtream.Library.Client.Models;
 
 namespace Jellyfin.Xtream.Library.Service.Models;
@@ -123,6 +125,9 @@ public sealed class LiveChannelCatalogSnapshot
 
         return snapshot;
     }
+
+    internal static string CreateCredentialFingerprint(string providerKey, string password)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(providerKey, ":", password)))).ToLowerInvariant();
 
     internal static StreamStatsInfo? CopyStreamStats(StreamStatsInfo? stats)
         => stats is null

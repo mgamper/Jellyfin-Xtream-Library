@@ -42,6 +42,8 @@ public sealed class DispatcharrModeOffPlaylistTests : IDisposable
 
     public DispatcharrModeOffPlaylistTests()
     {
+        _dispatcharr.Setup(d => d.ForConnection(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
+            .Returns(_dispatcharr.Object);
         _client
             .Setup(c => c.GetLiveCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<Category>());

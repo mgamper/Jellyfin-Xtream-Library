@@ -46,6 +46,7 @@ internal sealed class MovieRoleLedger
     private readonly HashSet<string> _created = new(StringComparer.OrdinalIgnoreCase);
     private readonly Func<string, int?> _ownerOfFile;
     private readonly Func<string, string, int, string?> _alternativePathFor;
+    private readonly RecoverableSyncJournal? _recoveryJournal;
     private HashSet<int>? _catalogue;
 
     /// <summary>
@@ -60,9 +61,18 @@ internal sealed class MovieRoleLedger
     /// the name is held by another stream's file.
     /// </param>
     internal MovieRoleLedger(Func<string, int?> ownerOfFile, Func<string, string, int, string?> alternativePathFor)
+        : this(ownerOfFile, alternativePathFor, null)
+    {
+    }
+
+    internal MovieRoleLedger(
+        Func<string, int?> ownerOfFile,
+        Func<string, string, int, string?> alternativePathFor,
+        RecoverableSyncJournal? recoveryJournal)
     {
         _ownerOfFile = ownerOfFile;
         _alternativePathFor = alternativePathFor;
+        _recoveryJournal = recoveryJournal;
     }
 
     /// <summary>
@@ -165,10 +175,12 @@ internal sealed class MovieRoleLedger
     /// </summary>
     /// <param name="syncedFiles">The run's set of files that must survive cleanup; updated.</param>
     /// <param name="claimedPaths">Paths written this run; updated.</param>
+    /// <param name="allowTakeover">Whether an absent primary may be replaced based on the catalog.</param>
     /// <returns>One entry per change.</returns>
     internal List<RoleChange> SettleNewStreams(
         ConcurrentDictionary<string, byte> syncedFiles,
-        ConcurrentDictionary<string, byte> claimedPaths)
+        ConcurrentDictionary<string, byte> claimedPaths,
+        bool allowTakeover = true)
     {
         var changes = new List<RoleChange>();
         lock (_gate)
@@ -180,7 +192,10 @@ internal sealed class MovieRoleLedger
 
             foreach (var slot in _slots.Values.OrderBy(s => s.PrimaryPath, StringComparer.Ordinal).ToList())
             {
-                TakeOver(slot, syncedFiles, claimedPaths, changes);
+                if (allowTakeover)
+                {
+                    TakeOver(slot, syncedFiles, claimedPaths, changes);
+                }
             }
 
             foreach (var slot in _slots.Values.OrderBy(s => s.PrimaryPath, StringComparer.Ordinal).ToList())
@@ -404,18 +419,57 @@ internal sealed class MovieRoleLedger
         string temp = slot.PrimaryPath + ".swap";
         try
         {
-            File.Move(slot.PrimaryPath, temp, overwrite: true);
+            if (_recoveryJournal is not null)
+            {
+                if (!_recoveryJournal.Move(slot.PrimaryPath, temp))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                File.Move(slot.PrimaryPath, temp, overwrite: true);
+            }
+
             try
             {
-                File.Move(lowest.Path, slot.PrimaryPath, overwrite: true);
+                if (_recoveryJournal is not null)
+                {
+                    if (!_recoveryJournal.Move(lowest.Path, slot.PrimaryPath))
+                    {
+                        throw new IOException("Could not move the alternative into the primary path.");
+                    }
+                }
+                else
+                {
+                    File.Move(lowest.Path, slot.PrimaryPath, overwrite: true);
+                }
             }
             catch
             {
-                File.Move(temp, slot.PrimaryPath, overwrite: true);
+                if (_recoveryJournal is not null)
+                {
+                    _recoveryJournal.Move(temp, slot.PrimaryPath);
+                }
+                else
+                {
+                    File.Move(temp, slot.PrimaryPath, overwrite: true);
+                }
+
                 throw;
             }
 
-            File.Move(temp, holderAlternative, overwrite: true);
+            if (_recoveryJournal is not null)
+            {
+                if (!_recoveryJournal.Move(temp, holderAlternative))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                File.Move(temp, holderAlternative, overwrite: true);
+            }
         }
         catch (IOException)
         {
@@ -466,24 +520,33 @@ internal sealed class MovieRoleLedger
         return slot;
     }
 
-    private static void TryDelete(string path)
+    private void TryDelete(string path)
     {
+        if (_recoveryJournal is not null)
+        {
+            _recoveryJournal.Delete(path);
+            return;
+        }
+
         try
         {
             File.Delete(path);
         }
         catch (IOException)
         {
-            // Left for orphan cleanup.
         }
         catch (UnauthorizedAccessException)
         {
-            // Left for orphan cleanup.
         }
     }
 
-    private static bool TryMove(string from, string to)
+    private bool TryMove(string from, string to)
     {
+        if (_recoveryJournal is not null)
+        {
+            return _recoveryJournal.Move(from, to);
+        }
+
         try
         {
             File.Move(from, to, overwrite: true);

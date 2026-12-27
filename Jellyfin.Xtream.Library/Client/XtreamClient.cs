@@ -52,9 +52,11 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
     /// Ceiling for the doubled retry delay. Without it, a large configured delay overflows the
     /// int handed to Task.Delay after a few retries.
     /// </summary>
-    private const int MaxRetryDelayMs = 60000;
+    private const int MaxRetryDelayMs = RequestGate.MaxRetryDelayMs;
+    private const int MaxHostCooldownMs = RequestGate.MaxHostCooldownMs;
 
     private static readonly ConcurrentDictionary<Type, PropertyInfo[]> PropertyCache = new();
+    private static readonly ConcurrentDictionary<string, ProviderConcurrencyGate> ProviderLimiters = new(StringComparer.Ordinal);
 
     private readonly JsonSerializerSettings _serializerSettings = new()
     {
@@ -256,15 +258,14 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
     private async Task<T> QueryApi<T>(ConnectionInfo connectionInfo, string urlPath, CancellationToken cancellationToken)
     {
         Uri uri = new Uri(connectionInfo.BaseUrl + urlPath);
-        string jsonContent = await GetStringWithRetryAsync(uri, cancellationToken).ConfigureAwait(false);
+        string jsonContent = await GetStringWithRetryAsync(uri, connectionInfo.RequestPolicy, cancellationToken).ConfigureAwait(false);
 
         try
         {
             string trimmedJson = jsonContent.TrimStart();
             if (trimmedJson.StartsWith('[') && typeof(T) == typeof(SeriesStreamInfo))
             {
-                logger.LogWarning("Xtream API returned array instead of object for SeriesStreamInfo (URL: {Url}). Returning empty object.", StreamUrlRedactor.Redact(uri));
-                return (T)(object)new SeriesStreamInfo();
+                throw new JsonSerializationException("Xtream API returned an array instead of a series detail object.");
             }
 
             return JsonConvert.DeserializeObject<T>(jsonContent, _serializerSettings)
@@ -294,28 +295,61 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
         return span[1..^1].IsWhiteSpace(); // "[]" or "[  ]"
     }
 
-    private async Task<string> GetStringWithRetryAsync(Uri uri, CancellationToken cancellationToken)
+    private async Task<IDisposable?> AcquireProviderSlotAsync(XtreamRequestPolicy policy, CancellationToken cancellationToken)
+    {
+        if (policy.ProviderKey is null || policy.MaxConcurrency <= 0)
+        {
+            return null;
+        }
+
+        using var queueTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        queueTimeout.CancelAfter(policy.Timeout);
+        try
+        {
+            return await ProviderLimiters.GetOrAdd(policy.ProviderKey, static _ => new ProviderConcurrencyGate())
+                .AcquireAsync(Math.Clamp(policy.MaxConcurrency, 1, 20), logger, queueTimeout.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && queueTimeout.IsCancellationRequested)
+        {
+            logger.LogWarning("Timed out waiting for an Xtream provider HTTP request slot");
+            throw new TimeoutException("Timed out waiting for an Xtream provider HTTP request slot.");
+        }
+    }
+
+    private async Task<string> GetStringWithRetryAsync(Uri uri, XtreamRequestPolicy? requestPolicy, CancellationToken cancellationToken)
     {
         EnsureUserAgent();
         EnsureHttpTimeoutDisabled();
+        var policy = requestPolicy ?? new XtreamRequestPolicy(RequestDelayMs, MaxRetries, RetryDelayMs, Timeout);
         int retryCount = 0;
-        int currentDelay = RetryDelayMs;
+        int currentDelay = policy.RetryDelayMs;
 
         while (true)
         {
-            // Before the timeout starts: time spent waiting for this host's turn is not time the
-            // provider took to answer (GitHub #122).
-            await RequestGate.WaitTurnAsync(uri, RequestDelayMs, cancellationToken).ConfigureAwait(false);
+            using var lease = await AcquireProviderSlotAsync(policy, cancellationToken).ConfigureAwait(false);
 
-            // Bounds this attempt without touching HttpClient.Timeout, which is immutable
-            // once a request has been sent and would therefore not be reconfigurable per
-            // provider on the long-lived client.
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(Timeout);
 
+            TimeSpan? retryAfterDelay = null;
             try
             {
-                using var response = await client.GetAsync(uri, timeoutCts.Token).ConfigureAwait(false);
+                logger.LogDebug("Waiting to send Xtream provider HTTP attempt {Attempt}", retryCount + 1);
+                using var response = await RequestGate.SendAsync(
+                    uri,
+                    policy.RequestDelayMs,
+                    () =>
+                    {
+                        // Time waiting for the host's turn is not provider response time.
+                        timeoutCts.CancelAfter(policy.Timeout);
+                        return client.GetAsync(uri, timeoutCts.Token);
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    retryAfterDelay = RequestGate.GetRetryAfterDelay(response);
+                }
+
                 response.EnsureSuccessStatusCode();
 
                 string body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
@@ -332,23 +366,34 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
             catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests ||
                 (ex.StatusCode.HasValue && (int)ex.StatusCode.Value >= 500))
             {
-                if (retryCount >= MaxRetries)
+                var delay = RequestGate.GetRetryDelayMilliseconds(retryAfterDelay, currentDelay);
+                if (ex.StatusCode == HttpStatusCode.TooManyRequests)
                 {
-                    logger.LogError("HTTP {StatusCode} after {Retries} retries for URL: {Url}", (int?)ex.StatusCode, retryCount, StreamUrlRedactor.Redact(uri));
+                    // Bound provider-controlled cooldowns independently from the per-request retry ceiling.
+                    RequestGate.Pause(uri, Math.Min(delay, MaxHostCooldownMs));
+                }
+
+                if (retryCount >= policy.MaxRetries || retryAfterDelay > TimeSpan.FromMilliseconds(MaxRetryDelayMs))
+                {
+                    logger.LogError("HTTP {StatusCode} after {Retries} retries or an excessive Retry-After for URL: {Url}", (int?)ex.StatusCode, retryCount, StreamUrlRedactor.Redact(uri));
                     throw;
                 }
 
-                logger.LogWarning("HTTP {StatusCode} for URL: {Url}. Retry {Retry}/{MaxRetries} after {Delay}ms", (int?)ex.StatusCode, StreamUrlRedactor.Redact(uri), retryCount + 1, MaxRetries, currentDelay);
+                logger.LogWarning("HTTP {StatusCode} for URL: {Url}. Retry {Retry}/{MaxRetries} after {Delay}ms", (int?)ex.StatusCode, StreamUrlRedactor.Redact(uri), retryCount + 1, policy.MaxRetries, delay);
 
                 // Every request to this host waits out the backoff, not only this one; the retry
                 // below takes its turn after it like everything else.
-                RequestGate.Pause(uri, currentDelay);
+                if (ex.StatusCode != HttpStatusCode.TooManyRequests)
+                {
+                    RequestGate.Pause(uri, delay);
+                }
+
                 retryCount++;
                 currentDelay = Math.Min(currentDelay * 2, MaxRetryDelayMs); // Exponential backoff, capped
             }
             catch (EmptyResponseException)
             {
-                if (retryCount >= MaxRetries)
+                if (retryCount >= policy.MaxRetries)
                 {
                     // An empty list can be a legitimate answer (empty category, account without
                     // series), so after the last attempt hand it back instead of failing the fetch.
@@ -363,7 +408,7 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
                     "Empty response for URL: {Url}. Retry {Retry}/{MaxRetries} after {Delay}ms",
                     StreamUrlRedactor.Redact(uri),
                     retryCount + 1,
-                    MaxRetries,
+                    policy.MaxRetries,
                     currentDelay);
 
                 RequestGate.Pause(uri, currentDelay);
@@ -379,11 +424,11 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
                 // a provider timeout, pointing diagnosis at the wrong thing. Previously this
                 // escaped as a bare TaskCanceledException and was never retried, so a single
                 // slow catalog response failed the whole channel fetch.
-                if (retryCount >= MaxRetries)
+                if (retryCount >= policy.MaxRetries)
                 {
                     logger.LogError(
                         "Timed out after {Timeout} and {Retries} retries for URL: {Url}",
-                        Timeout,
+                        policy.Timeout,
                         retryCount,
                         StreamUrlRedactor.Redact(uri));
 
@@ -392,16 +437,17 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
                     throw new TimeoutException(
                         string.Create(
                             CultureInfo.InvariantCulture,
-                            $"Xtream request to {uri.Host} timed out after {Timeout.TotalSeconds:F0}s ({retryCount} retries). Raise the provider timeout if the catalog is very large."));
+                            $"Xtream request to {uri.Host} timed out after {policy.Timeout.TotalSeconds:F0}s ({retryCount} retries). Raise the provider timeout if the catalog is very large."));
                 }
 
                 logger.LogWarning(
                     "Timed out after {Timeout} for URL: {Url}. Retry {Retry}/{MaxRetries} after {Delay}ms",
-                    Timeout,
+                    policy.Timeout,
                     StreamUrlRedactor.Redact(uri),
                     retryCount + 1,
-                    MaxRetries,
+                    policy.MaxRetries,
                     currentDelay);
+                lease?.Dispose();
                 await Task.Delay(currentDelay, cancellationToken).ConfigureAwait(false);
                 retryCount++;
                 currentDelay = Math.Min(currentDelay * 2, MaxRetryDelayMs); // Exponential backoff, capped
@@ -506,7 +552,7 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
             var creds = EncodeCredentials(connectionInfo);
             var path = string.IsNullOrEmpty(creds) ? "/xmltv.php" : $"/xmltv.php?{creds}";
             var uri = new Uri(connectionInfo.BaseUrl + path);
-            return await GetStringWithRetryAsync(uri, cancellationToken).ConfigureAwait(false);
+            return await GetStringWithRetryAsync(uri, connectionInfo.RequestPolicy, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -516,6 +562,113 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IXt
         {
             logger.LogWarning(ex, "Failed to fetch upstream XMLTV from {BaseUrl}", connectionInfo.BaseUrl);
             return null;
+        }
+    }
+
+    private sealed class ProviderConcurrencyGate
+    {
+        private readonly object _lock = new();
+        private readonly int[] _limits = new int[21];
+        private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _active;
+        private int _waiting;
+
+        public async Task<IDisposable> AcquireAsync(int limit, ILogger logger, CancellationToken cancellationToken)
+        {
+            var registered = false;
+            var waiting = false;
+            var acquired = false;
+            try
+            {
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Task wait;
+                    lock (_lock)
+                    {
+                        if (!registered)
+                        {
+                            _limits[limit]++;
+                            registered = true;
+                        }
+
+                        var effectiveLimit = 1;
+                        while (_limits[effectiveLimit] == 0)
+                        {
+                            effectiveLimit++;
+                        }
+
+                        if (_active < effectiveLimit)
+                        {
+                            _active++;
+                            if (waiting)
+                            {
+                                _waiting--;
+                            }
+
+                            acquired = true;
+                            return new Lease(this, limit);
+                        }
+
+                        if (!waiting)
+                        {
+                            if (_waiting >= 400)
+                            {
+                                logger.LogWarning("Xtream provider HTTP request queue is full");
+                                throw new HttpRequestException("Xtream provider HTTP request queue is full.");
+                            }
+
+                            _waiting++;
+                            waiting = true;
+                        }
+
+                        wait = _changed.Task;
+                    }
+
+                    await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                if (registered && !acquired)
+                {
+                    lock (_lock)
+                    {
+                        _limits[limit]--;
+                        if (waiting)
+                        {
+                            _waiting--;
+                        }
+
+                        Pulse();
+                    }
+                }
+            }
+        }
+
+        private void Release(int limit)
+        {
+            lock (_lock)
+            {
+                _active--;
+                _limits[limit]--;
+                Pulse();
+            }
+        }
+
+        private void Pulse()
+        {
+            var previous = _changed;
+            _changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            previous.TrySetResult();
+        }
+
+        private sealed class Lease(ProviderConcurrencyGate owner, int limit) : IDisposable
+        {
+            private ProviderConcurrencyGate? _owner = owner;
+
+            public void Dispose()
+                => Interlocked.Exchange(ref _owner, null)?.Release(limit);
         }
     }
 }

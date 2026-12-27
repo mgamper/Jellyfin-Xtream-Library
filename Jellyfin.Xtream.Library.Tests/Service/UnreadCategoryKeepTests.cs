@@ -29,8 +29,8 @@ namespace Jellyfin.Xtream.Library.Tests.Service;
 /// <summary>
 /// A category whose listing fails, or comes back empty although it had items before, used to make
 /// orphan cleanup delete every file of that category; the next good sync wrote them again, without
-/// their watched state and artwork (GitHub #171). Its items are now kept until the category
-/// answers again or has been unread longer than the full sync interval.
+/// their watched state and artwork (GitHub #171). Its items are kept until the category
+/// answers again.
 /// <para>
 /// Every run forces a full sync by changing the exclusion list, so these tests go through the
 /// snapshot that exists on full syncs too, not the incremental one. The safety threshold is 100%:
@@ -43,9 +43,11 @@ namespace Jellyfin.Xtream.Library.Tests.Service;
 public class UnreadCategoryKeepTests : IDisposable
 {
     private readonly string _libraryPath;
+    private readonly string _providerId = Guid.NewGuid().ToString("N");
     private readonly Mock<IXtreamClient> _client = new();
     private int _run;
     private bool _listFlakyVodCategory = true;
+    private bool _padMovies;
 
     public UnreadCategoryKeepTests()
     {
@@ -111,7 +113,7 @@ public class UnreadCategoryKeepTests : IDisposable
     [Theory]
     [InlineData(Answer.Empty)]
     [InlineData(Answer.Throws)]
-    public async Task UnreadMovieCategory_KeepsItsFilesAndSnapshotEntries_WhileOtherOrphansGo(Answer answer)
+    public async Task UnreadMovieCategory_KeepsItsFilesAndBlocksOtherOrphanCleanup(Answer answer)
     {
         await RunMoviesAsync(Answer.Items, steadyKeepsDelta: true).ConfigureAwait(true);
         MovieFile("Alpha").Should().NotBeNull("the first run writes everything");
@@ -121,7 +123,9 @@ public class UnreadCategoryKeepTests : IDisposable
         MovieFile("Alpha").Should().NotBeNull("its category was not read, so it is not gone");
         MovieFile("Beta").Should().NotBeNull();
         MovieFile("Gamma").Should().NotBeNull();
-        MovieFile("Delta").Should().BeNull("a category that answered dropped it, so cleanup still runs");
+        MovieFile("Delta").Should().NotBeNull("an incomplete provider run cannot authorize cleanup");
+        result.Success.Should().BeFalse();
+        result.OrphanCleanupBlockedByIncompleteCatalog.Should().BeTrue();
 
         var snapshot = LatestSnapshot();
         ((JObject)snapshot["Movies"]!).Properties().Select(p => p.Name).Should().Contain(["101", "102"], "the next run has to see that the category had items");
@@ -139,7 +143,7 @@ public class UnreadCategoryKeepTests : IDisposable
 
         MovieFile("Alpha").Should().NotBeNull();
         MovieFile("Beta").Should().NotBeNull();
-        MovieFile("Delta").Should().BeNull();
+        MovieFile("Delta").Should().NotBeNull();
     }
 
     [Fact]
@@ -152,7 +156,7 @@ public class UnreadCategoryKeepTests : IDisposable
 
         MovieFile("Alpha").Should().NotBeNull("the category is still selected, the provider just did not list it this time");
         MovieFile("Beta").Should().NotBeNull();
-        MovieFile("Delta").Should().BeNull();
+        MovieFile("Delta").Should().NotBeNull();
     }
 
     [Fact]
@@ -160,6 +164,8 @@ public class UnreadCategoryKeepTests : IDisposable
     {
         await RunMoviesAsync(Answer.Items, steadyKeepsDelta: true).ConfigureAwait(true);
 
+        await RunMoviesAsync(Answer.Items, steadyKeepsDelta: true, selectedVod: [2]).ConfigureAwait(true);
+        MovieFile("Alpha").Should().NotBeNull("a changed selection first establishes a non-destructive baseline");
         await RunMoviesAsync(Answer.Items, steadyKeepsDelta: true, selectedVod: [2]).ConfigureAwait(true);
 
         MovieFile("Alpha").Should().BeNull("a deselected category is out of scope, not unread");
@@ -260,7 +266,7 @@ public class UnreadCategoryKeepTests : IDisposable
         MovieFile("Alpha").Should().NotBeNull();
         MovieFile("Beta").Should().NotBeNull();
         MovieFile("Gamma").Should().NotBeNull();
-        MovieFile("Delta").Should().BeNull();
+        MovieFile("Delta").Should().NotBeNull();
     }
 
     /// <summary>
@@ -296,12 +302,13 @@ public class UnreadCategoryKeepTests : IDisposable
         MovieFile("Beta").Should().NotBeNull();
         firstSince.Should().NotBeNull();
         (LatestSnapshot()["UnreadMovieCategoriesSince"]?["1"]?.Value<DateTime>())
-            .Should().Be(firstSince, "restarting the clock on every unread run would mean it never runs out");
+            .Should().Be(firstSince, "the first unread time is diagnostic evidence");
     }
 
     [Fact]
     public async Task CategoryAnswersAgain_ClearsTheEntry_AndCleansNormally()
     {
+        _padMovies = true;
         await RunMoviesAsync(Answer.Items, steadyKeepsDelta: true).ConfigureAwait(true);
         await RunMoviesAsync(Answer.Empty, steadyKeepsDelta: true).ConfigureAwait(true);
 
@@ -316,7 +323,7 @@ public class UnreadCategoryKeepTests : IDisposable
     [Theory]
     [InlineData(Answer.Empty)]
     [InlineData(Answer.Throws)]
-    public async Task UnreadLongerThanTheFullSyncInterval_IsCleanedUp(Answer answer)
+    public async Task UnreadLongerThanTheFullSyncInterval_RemainsProtected(Answer answer)
     {
         await RunMoviesAsync(Answer.Items, steadyKeepsDelta: true).ConfigureAwait(true);
         await RunMoviesAsync(answer, steadyKeepsDelta: true).ConfigureAwait(true);
@@ -327,18 +334,63 @@ public class UnreadCategoryKeepTests : IDisposable
 
         await RunMoviesAsync(answer, steadyKeepsDelta: true).ConfigureAwait(true);
 
-        MovieFile("Alpha").Should().BeNull("a category empty this long was really emptied");
-        MovieFile("Beta").Should().BeNull();
+        MovieFile("Alpha").Should().NotBeNull("an unavailable category does not become trustworthy with age");
+        MovieFile("Beta").Should().NotBeNull();
         MovieFile("Gamma").Should().NotBeNull();
         var snapshot = LatestSnapshot();
-        ((JObject)snapshot["Movies"]!).Properties().Select(p => p.Name).Should().NotContain(["101", "102"]);
-        (snapshot["UnreadMovieCategoriesSince"]?["1"]).Should().BeNull();
+        ((JObject)snapshot["Movies"]!).Properties().Select(p => p.Name).Should().Contain(["101", "102"]);
+        (snapshot["UnreadMovieCategoriesSince"]?["1"]).Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EmptyOrInvalidSeriesDetails_KeepExistingEpisodeAndReportFailure(bool invalid)
+    {
+        await RunSeriesAsync(Answer.Items, steadyKeepsShowC: true).ConfigureAwait(true);
+        var episode = EpisodeFile("Show A");
+        episode.Should().NotBeNull();
+        var original = File.ReadAllText(episode!);
+        var details = _client.Setup(c => c.GetSeriesStreamsBySeriesAsync(
+            It.IsAny<ConnectionInfo>(), 7, It.IsAny<CancellationToken>()));
+        if (invalid)
+        {
+            details.ThrowsAsync(new Newtonsoft.Json.JsonException("invalid series response"));
+        }
+        else
+        {
+            details.ReturnsAsync(new SeriesStreamInfo());
+        }
+
+        var result = await RunSeriesAsync(Answer.Items, steadyKeepsShowC: true).ConfigureAwait(true);
+
+        File.Exists(episode).Should().BeTrue();
+        File.ReadAllText(episode!).Should().Be(original);
+        result.Errors.Should().BeGreaterThan(0);
+        result.FailedItems.Should().Contain(item => item.ItemType == "Series" && item.ItemId == 7);
     }
 
     [Theory]
     [InlineData(Answer.Empty)]
     [InlineData(Answer.Throws)]
-    public async Task UnreadSeriesCategory_KeepsItsEpisodes_WhileOtherOrphansGo(Answer answer)
+    public async Task UnreadSeriesLongerThanTheFullSyncInterval_RemainsProtected(Answer answer)
+    {
+        await RunSeriesAsync(Answer.Items, steadyKeepsShowC: true).ConfigureAwait(true);
+        await RunSeriesAsync(answer, steadyKeepsShowC: true).ConfigureAwait(true);
+        BackdateUnread("UnreadSeriesCategoriesSince", DateTime.UtcNow.AddDays(-8));
+
+        await RunSeriesAsync(answer, steadyKeepsShowC: true).ConfigureAwait(true);
+
+        EpisodeFile("Show A").Should().NotBeNull();
+        var snapshot = LatestSnapshot();
+        ((JObject)snapshot["Series"]!).Properties().Select(p => p.Name).Should().Contain("7");
+        (snapshot["UnreadSeriesCategoriesSince"]?["1"]).Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData(Answer.Empty)]
+    [InlineData(Answer.Throws)]
+    public async Task UnreadSeriesCategory_KeepsItsEpisodesAndBlocksOtherOrphanCleanup(Answer answer)
     {
         await RunSeriesAsync(Answer.Items, steadyKeepsShowC: true).ConfigureAwait(true);
         EpisodeFile("Show A").Should().NotBeNull("the first run writes everything");
@@ -347,7 +399,9 @@ public class UnreadCategoryKeepTests : IDisposable
 
         EpisodeFile("Show A").Should().NotBeNull("its category was not read, so it is not gone");
         EpisodeFile("Show B").Should().NotBeNull();
-        EpisodeFile("Show C").Should().BeNull("a category that answered dropped it, so cleanup still runs");
+        EpisodeFile("Show C").Should().NotBeNull("an incomplete provider run cannot authorize cleanup");
+        result.Success.Should().BeFalse();
+        result.OrphanCleanupBlockedByIncompleteCatalog.Should().BeTrue();
 
         var snapshot = LatestSnapshot();
         ((JObject)snapshot["Series"]!).Properties().Select(p => p.Name).Should().Contain("7");
@@ -370,8 +424,33 @@ public class UnreadCategoryKeepTests : IDisposable
         EpisodeFile("Show A").Should().NotBeNull();
     }
 
+    [Theory]
+    [InlineData(System.Net.HttpStatusCode.Forbidden)]
+    [InlineData(System.Net.HttpStatusCode.TooManyRequests)]
+    [InlineData(System.Net.HttpStatusCode.BadGateway)]
+    public async Task HttpFailureBlocksCleanupAndPreservesPreviousSnapshot(System.Net.HttpStatusCode status)
+    {
+        _padMovies = true;
+        await RunMoviesAsync(Answer.Items, steadyKeepsDelta: true).ConfigureAwait(true);
+        _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), 1, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("provider error", null, status));
+        _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), 2, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new List<StreamInfo> { Movie(201, "Gamma (2019)", 2) });
+
+        var result = await RunSyncAsync(syncMovies: true, syncSeries: false, forceFullSync: true).ConfigureAwait(true);
+
+        result.Success.Should().BeFalse();
+        result.OrphanCleanupBlockedByIncompleteCatalog.Should().BeTrue();
+        MovieFile("Alpha").Should().NotBeNull();
+        MovieFile("Delta").Should().NotBeNull();
+        ((JObject)LatestSnapshot()["Movies"]!).Properties().Select(p => p.Name).Should().Contain(["101", "102", "202"]);
+
+        await RunMoviesAsync(Answer.Items, steadyKeepsDelta: false).ConfigureAwait(true);
+        MovieFile("Delta").Should().BeNull("a later complete run may reconcile the library");
+    }
+
     [Fact]
-    public async Task DeselectedFailedSeriesCategory_IsKeptInCatalogButNotProtectedAsUnread()
+    public async Task DeselectedFailedSeriesCategory_BlocksCleanupUntilProviderRecovers()
     {
         _client.Setup(c => c.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<Category>
@@ -400,17 +479,33 @@ public class UnreadCategoryKeepTests : IDisposable
             flakyCategoryId: 10,
             steadyCategoryId: 20).ConfigureAwait(true);
 
-        EpisodeFile("Show A").Should().BeNull("category 10 was deliberately deselected, so orphan cleanup applies");
+        EpisodeFile("Show A").Should().NotBeNull("a failed provider request blocks cleanup even for a deselected category");
         EpisodeFile("Show B").Should().NotBeNull("the selected category 20 was read and imported");
         (JObject.FromObject(result)["SeriesKeptForUnreadCategories"]?.Value<int>()).Should().Be(0);
+        result.OrphanCleanupBlockedByIncompleteCatalog.Should().BeTrue();
 
         var catalog = JObject.Parse(File.ReadAllText(catalogPath));
         ((JObject)catalog["Series"]!).Properties().Select(property => property.Name).Should().Contain("7");
         ((JArray)catalog["Series"]!["7"]!["CategoryIds"]!).Values<int>().Should().Contain(10);
 
         var snapshot = LatestSnapshot();
-        ((JObject)snapshot["Series"]!).Properties().Select(property => property.Name).Should().NotContain("7");
+        ((JObject)snapshot["Series"]!).Properties().Select(property => property.Name).Should().Contain("7");
         ((JObject)snapshot["UnreadSeriesCategoriesSince"]!).Properties().Select(property => property.Name).Should().NotContain("10");
+
+        await RunSeriesAsync(
+            Answer.Items,
+            steadyKeepsShowC: false,
+            selectedSeries: [20],
+            flakyCategoryId: 10,
+            steadyCategoryId: 20).ConfigureAwait(true);
+        EpisodeFile("Show A").Should().NotBeNull("the changed selection first establishes a non-destructive baseline");
+        await RunSeriesAsync(
+            Answer.Items,
+            steadyKeepsShowC: false,
+            selectedSeries: [20],
+            flakyCategoryId: 10,
+            steadyCategoryId: 20).ConfigureAwait(true);
+        EpisodeFile("Show A").Should().BeNull("normal cleanup resumes after the provider recovers");
     }
 
     [Fact]
@@ -480,6 +575,11 @@ public class UnreadCategoryKeepTests : IDisposable
             steady.Add(Movie(202, "Delta (2018)", 2));
         }
 
+        if (_padMovies)
+        {
+            steady.AddRange(Enumerable.Range(1, 8).Select(id => Movie(9000 + id, $"Baseline {id} (2020)", 2)));
+        }
+
         _client.Setup(c => c.GetVodStreamsByCategoryAsync(It.IsAny<ConnectionInfo>(), 2, It.IsAny<CancellationToken>()))
             .ReturnsAsync(steady);
 
@@ -546,6 +646,7 @@ public class UnreadCategoryKeepTests : IDisposable
         {
             new()
             {
+                ProviderId = _providerId,
                 Name = "test",
                 BaseUrl = "http://provider.test",
                 Username = "u",
@@ -556,16 +657,15 @@ public class UnreadCategoryKeepTests : IDisposable
                 CleanupOrphans = true,
                 OrphanSafetyThreshold = 1.0,
 
-                // Incremental sync on, so the snapshot is loaded and saved; a changed exclusion
-                // list each run changes the config fingerprint and makes every run a full sync.
+                // Change only the unused content type's layout to force a full snapshot sync
+                // without changing the catalog selection under test.
                 EnableIncrementalSync = incremental,
                 SelectedVodCategoryIds = selectedVod ?? Array.Empty<int>(),
                 SelectedSeriesCategoryIds = selectedSeries ?? Array.Empty<int>(),
-                MovieFolderMode = movieFolders is null ? "Single" : "Multiple",
+                MovieFolderMode = syncSeries && _run % 2 == 1 ? "Multiple" : movieFolders is null ? "Single" : "Multiple",
                 MovieFolderMappings = movieFolders ?? string.Empty,
+                SeriesFolderMode = syncMovies && _run % 2 == 1 ? "Multiple" : "Single",
                 FullSyncIntervalDays = 7,
-                ExcludedVodStreamIds = new[] { 1000 + _run },
-                ExcludedSeriesIds = new[] { 1000 + _run },
                 SmartSkipExisting = false,
                 DownloadArtworkForUnmatched = false,
                 SyncParallelism = 1,

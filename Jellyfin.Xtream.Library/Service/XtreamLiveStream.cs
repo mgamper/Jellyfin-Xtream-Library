@@ -15,9 +15,11 @@
 
 using System;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Xtream.Library.Client;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using Microsoft.Extensions.Logging;
@@ -105,11 +107,55 @@ internal sealed class XtreamLiveStream : ILiveStream, IDisposable
         HttpResponseMessage? response = null;
         try
         {
-            response = await _httpClient.GetAsync(
-                MediaSource.Path,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
+            var uri = new Uri(MediaSource.Path, UriKind.Absolute);
+            int attempt = 0;
+            while (true)
+            {
+                response = await RequestGate.SendAsync(
+                    uri,
+                    0,
+                    () => _httpClient.GetAsync(
+                        uri,
+                        HttpCompletionOption.ResponseHeadersRead,
+                        cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    var retryAfter = RequestGate.GetRetryAfterDelay(response);
+                    var delay = RequestGate.GetRetryDelayMilliseconds(retryAfter, 1000);
+                    RequestGate.Pause(uri, Math.Min(delay, RequestGate.MaxHostCooldownMs));
+                    response.EnsureSuccessStatusCode();
+                }
+
+                if (response.StatusCode == HttpStatusCode.Forbidden)
+                {
+                    response.EnsureSuccessStatusCode();
+                }
+
+                if (response.StatusCode is HttpStatusCode.BadGateway
+                    or HttpStatusCode.ServiceUnavailable
+                    or HttpStatusCode.GatewayTimeout)
+                {
+                    if (attempt >= 1)
+                    {
+                        response.EnsureSuccessStatusCode();
+                    }
+
+                    var retryAfter = RequestGate.GetRetryAfterDelay(response);
+                    var delay = RequestGate.GetRetryDelayMilliseconds(retryAfter, 250);
+                    RequestGate.Pause(uri, delay);
+                    response.Dispose();
+                    response = null;
+                    attempt++;
+                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                response.EnsureSuccessStatusCode();
+                break;
+            }
+
             _stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             _response = response;
             _logger.LogInformation("Stream opened successfully (HTTP {StatusCode})", (int)response.StatusCode);

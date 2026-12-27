@@ -13,6 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Net;
 using System.Text;
@@ -73,6 +74,33 @@ public class DispatcharrClientTests : IDisposable
         var result = await client.TestConnectionAsync("http://test.example.com", CancellationToken.None);
 
         result.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task TestConnection_UsesFreshLoginWithoutInvalidatingCachedSession()
+    {
+        var logins = 0;
+        var handler = new FuncHttpMessageHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                logins++;
+                return Task.FromResult(logins == 1
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"access\":\"token\"}") }
+                    : new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+
+            var body = JsonConvert.SerializeObject(new[] { new { name = request.Headers.Authorization?.Parameter } });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+        });
+        using var httpClient = new HttpClient(handler);
+        var baseUrl = $"http://test-connection-{Guid.NewGuid():N}.invalid";
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object).ForConnection(baseUrl, "user", "password");
+
+        (await client.GetChannelsAsync(baseUrl, CancellationToken.None)).Should().ContainSingle().Which.Name.Should().Be("token");
+        (await client.TestConnectionAsync(baseUrl, CancellationToken.None)).Should().BeFalse();
+        (await client.GetChannelsAsync(baseUrl, CancellationToken.None)).Should().ContainSingle().Which.Name.Should().Be("token");
+        logins.Should().Be(2);
     }
 
     #endregion
@@ -430,6 +458,490 @@ public class DispatcharrClientTests : IDisposable
 
         results.Should().OnlyContain(r => r != null);
         logins.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task DifferentHosts_WithSameCredentials_UseHostSpecificTokens()
+    {
+        var observedTokens = new Dictionary<string, string?>();
+        var logins = 0;
+        var handler = new FuncHttpMessageHandler((request, _) =>
+        {
+            var host = request.RequestUri!.Host;
+            if (request.RequestUri.AbsolutePath == "/api/accounts/token/")
+            {
+                logins++;
+                var token = JsonConvert.SerializeObject(new { access = host, refresh = host + "-refresh" });
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(token) });
+            }
+
+            observedTokens[host] = request.Headers.Authorization?.Parameter;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") });
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object);
+        client.Configure("synthetic-user", "synthetic-password");
+        var firstHost = $"first-{Guid.NewGuid():N}.invalid";
+        var secondHost = $"second-{Guid.NewGuid():N}.invalid";
+
+        await client.GetChannelsAsync($"http://{firstHost}", CancellationToken.None);
+        await client.GetChannelsAsync($"http://{secondHost}", CancellationToken.None);
+
+        observedTokens[firstHost].Should().Be(firstHost);
+        observedTokens[secondHost].Should().Be(secondHost);
+        logins.Should().Be(2);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConfigureDuringRequest_KeepsOriginalCredentials(bool pauseLogin)
+    {
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logins = 0;
+        var handler = new FuncHttpMessageHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                Interlocked.Increment(ref logins);
+                var payload = JsonConvert.DeserializeObject<Dictionary<string, string>>(
+                    await request.Content!.ReadAsStringAsync(ct))!;
+                var token = payload["password"] == "password-a" ? "token-a" : "token-b";
+                if (pauseLogin && token == "token-a")
+                {
+                    paused.TrySetResult();
+                    await release.Task.WaitAsync(ct);
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonConvert.SerializeObject(new { access = token })),
+                };
+            }
+
+            var authorization = request.Headers.Authorization?.Parameter;
+            if (!pauseLogin && authorization == "token-a")
+            {
+                paused.TrySetResult();
+                await release.Task.WaitAsync(ct);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonConvert.SerializeObject(new[] { new { name = authorization } })),
+            };
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object);
+        var baseUrl = $"http://config-race-{Guid.NewGuid():N}.invalid";
+        client.Configure("user", "password-a");
+        var first = client.GetChannelsAsync(baseUrl, CancellationToken.None);
+        try
+        {
+            await paused.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            client.Configure("user", "password-b");
+            var second = await client.GetChannelsAsync(baseUrl, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            second.Should().ContainSingle().Which.Name.Should().Be("token-b");
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        (await first.WaitAsync(TimeSpan.FromSeconds(10))).Should().ContainSingle().Which.Name.Should().Be("token-a");
+        (await client.GetChannelsAsync(baseUrl, CancellationToken.None)).Should().ContainSingle().Which.Name.Should().Be("token-b");
+        logins.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task DifferentIdentities_AuthenticateConcurrentlyAndRemainIsolated()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logins = 0;
+        var sentTokens = new ConcurrentDictionary<string, string?>();
+        var handler = new FuncHttpMessageHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                if (Interlocked.Increment(ref logins) == 2)
+                {
+                    entered.TrySetResult();
+                }
+
+                await release.Task.WaitAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonConvert.SerializeObject(new { access = request.RequestUri.Host })),
+                };
+            }
+
+            sentTokens[request.RequestUri!.Host] = request.Headers.Authorization?.Parameter;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") };
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object);
+        var firstHost = $"http://first-{Guid.NewGuid():N}.invalid";
+        var secondHost = $"http://second-{Guid.NewGuid():N}.invalid";
+        var first = client.ForConnection(firstHost, "user", "password");
+        var second = client.ForConnection(secondHost, "user", "password");
+        var calls = Task.WhenAll(first.GetChannelsAsync(firstHost, CancellationToken.None), second.GetChannelsAsync(secondHost, CancellationToken.None));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        await calls.WaitAsync(TimeSpan.FromSeconds(10));
+        (await first.GetChannelsAsync(secondHost, CancellationToken.None)).Should().BeEmpty();
+        logins.Should().Be(2);
+        sentTokens.Should().HaveCount(2);
+        sentTokens.Should().OnlyContain(entry => entry.Key == entry.Value);
+        FluentActions.Invoking(() => first.Configure("other", "other"))
+            .Should().Throw<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task CancelledWaiter_DoesNotCancelSharedAuthentication()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logins = 0;
+        var handler = new FuncHttpMessageHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                Interlocked.Increment(ref logins);
+                entered.TrySetResult();
+                await release.Task.WaitAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"access\":\"token\"}") };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") };
+        });
+        using var httpClient = new HttpClient(handler);
+        var baseUrl = $"http://cancel-auth-{Guid.NewGuid():N}.invalid";
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object).ForConnection(baseUrl, "user", "password");
+        using var cancellation = new CancellationTokenSource();
+        var cancelled = client.GetChannelsAsync(baseUrl, cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var survivor = client.GetChannelsAsync(baseUrl, CancellationToken.None);
+        try
+        {
+            cancellation.Cancel();
+            await FluentActions.Awaiting(() => cancelled).Should().ThrowAsync<OperationCanceledException>();
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        (await survivor.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeEmpty();
+        logins.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task LastCancelledWaiter_DoesNotDispatchAuthenticationAfterHostPause()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logins = 0;
+        var handler = new FuncHttpMessageHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                Interlocked.Increment(ref logins);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"access\":\"token\"}"),
+            });
+        });
+        using var httpClient = new HttpClient(handler);
+        var baseUrl = $"http://last-auth-waiter-{Guid.NewGuid():N}.invalid";
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object).ForConnection(baseUrl, "user", "password");
+        RequestGate.Pause(new Uri(baseUrl), 300);
+        RequestGate.SleepOverride.Value = async (wait, ct) =>
+        {
+            entered.TrySetResult();
+            await Task.Delay(wait, ct);
+        };
+        try
+        {
+            using var cancellation = new CancellationTokenSource();
+            var request = client.GetChannelsAsync(baseUrl, cancellation.Token);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            await FluentActions.Awaiting(() => request).Should().ThrowAsync<OperationCanceledException>();
+            await Task.Delay(500);
+            logins.Should().Be(0);
+        }
+        finally
+        {
+            RequestGate.SleepOverride.Value = null;
+        }
+    }
+
+    [Fact]
+    public async Task CancelledWaiter_DoesNotCancelAnotherWaiterAtHostGate()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logins = 0;
+        var handler = new FuncHttpMessageHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                Interlocked.Increment(ref logins);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"access\":\"token\"}") });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") });
+        });
+        using var httpClient = new HttpClient(handler);
+        var baseUrl = $"http://shared-auth-gate-{Guid.NewGuid():N}.invalid";
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object).ForConnection(baseUrl, "user", "password");
+        RequestGate.Pause(new Uri(baseUrl), 300);
+        RequestGate.SleepOverride.Value = async (wait, ct) =>
+        {
+            entered.TrySetResult();
+            await Task.Delay(wait, ct);
+        };
+        try
+        {
+            using var cancellation = new CancellationTokenSource();
+            var first = client.GetChannelsAsync(baseUrl, cancellation.Token);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var survivor = client.GetChannelsAsync(baseUrl, CancellationToken.None);
+            cancellation.Cancel();
+            await FluentActions.Awaiting(() => first).Should().ThrowAsync<OperationCanceledException>();
+            (await survivor.WaitAsync(TimeSpan.FromSeconds(5))).Should().BeEmpty();
+            logins.Should().Be(1);
+        }
+        finally
+        {
+            RequestGate.SleepOverride.Value = null;
+        }
+    }
+
+    [Fact]
+    public async Task AbandonedAuthenticationCompletionCannotOverwriteNewFlight()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logins = 0;
+        var handler = new FuncHttpMessageHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                var login = Interlocked.Increment(ref logins);
+                if (login == 1)
+                {
+                    entered.TrySetResult();
+                    await release.Task;
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(login == 1 ? "{\"access\":\"old\"}" : "{\"access\":\"new\"}"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonConvert.SerializeObject(new[] { new { name = request.Headers.Authorization?.Parameter } })),
+            };
+        });
+        using var httpClient = new HttpClient(handler);
+        var baseUrl = $"http://abandoned-auth-{Guid.NewGuid():N}.invalid";
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object).ForConnection(baseUrl, "user", "password");
+        using var cancellation = new CancellationTokenSource();
+        var first = client.GetChannelsAsync(baseUrl, cancellation.Token);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            await FluentActions.Awaiting(() => first).Should().ThrowAsync<OperationCanceledException>();
+            (await client.GetChannelsAsync(baseUrl, CancellationToken.None)).Should().ContainSingle().Which.Name.Should().Be("new");
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        (await client.GetChannelsAsync(baseUrl, CancellationToken.None)).Should().ContainSingle().Which.Name.Should().Be("new");
+        logins.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task FailedAuthentication_DoesNotPoisonOtherCredentials()
+    {
+        var logins = 0;
+        var handler = new FuncHttpMessageHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                Interlocked.Increment(ref logins);
+                var payload = JsonConvert.DeserializeObject<Dictionary<string, string>>(
+                    await request.Content!.ReadAsStringAsync(ct))!;
+                return payload["password"] == "bad-synthetic-password"
+                    ? new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                    : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"access\":\"good-token\"}") };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonConvert.SerializeObject(new[] { new { name = request.Headers.Authorization?.Parameter } })),
+            };
+        });
+        using var httpClient = new HttpClient(handler);
+        var root = new DispatcharrClient(httpClient, _mockLogger.Object);
+        var baseUrl = $"http://auth-failure-{Guid.NewGuid():N}.invalid";
+        var rejected = root.ForConnection(baseUrl, "user", "bad-synthetic-password");
+        var accepted = root.ForConnection(baseUrl, "user", "good-synthetic-password");
+
+        (await rejected.GetChannelsAsync(baseUrl, CancellationToken.None)).Should().BeEmpty();
+        (await accepted.GetChannelsAsync(baseUrl, CancellationToken.None)).Should().ContainSingle()
+            .Which.Name.Should().Be("good-token");
+        logins.Should().Be(2);
+        _mockLogger.Invocations.SelectMany(call => call.Arguments)
+            .Select(argument => argument?.ToString() ?? string.Empty)
+            .Should().NotContain(text => text.Contains("synthetic-password", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ExpiredToken_RefreshesWithinItsIdentity()
+    {
+        var now = DateTime.UtcNow;
+        var logins = 0;
+        var refreshes = 0;
+        var handler = new FuncHttpMessageHandler((request, _) =>
+        {
+            string body;
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                logins++;
+                body = "{\"access\":\"first-token\",\"refresh\":\"refresh-token\"}";
+            }
+            else if (request.RequestUri.AbsolutePath == "/api/accounts/token/refresh/")
+            {
+                refreshes++;
+                body = "{\"access\":\"refreshed-token\"}";
+            }
+            else
+            {
+                body = JsonConvert.SerializeObject(new[] { new { name = request.Headers.Authorization?.Parameter } });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+        });
+        using var httpClient = new HttpClient(handler);
+        var root = new DispatcharrClient(httpClient, _mockLogger.Object) { UtcNow = () => now };
+        var baseUrl = $"http://token-expiry-{Guid.NewGuid():N}.invalid";
+        var client = root.ForConnection(baseUrl, "user", "password");
+
+        (await client.GetChannelsAsync(baseUrl, CancellationToken.None)).Should().ContainSingle().Which.Name.Should().Be("first-token");
+        now = now.AddMinutes(26);
+        (await client.GetChannelsAsync(baseUrl, CancellationToken.None)).Should().ContainSingle().Which.Name.Should().Be("refreshed-token");
+        logins.Should().Be(1);
+        refreshes.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task RetryAfter120_TerminatesRequestAndPausesHost(bool throttleAuthentication, bool httpDate)
+    {
+        var attempts = 0;
+        var handler = new FuncHttpMessageHandler((request, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            if (!throttleAuthentication && request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                var token = JsonConvert.SerializeObject(new { access = "synthetic-token" });
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(token) });
+            }
+
+            var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            response.Headers.RetryAfter = httpDate
+                ? new System.Net.Http.Headers.RetryConditionHeaderValue(DateTimeOffset.UtcNow.AddSeconds(120))
+                : new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(120));
+            return Task.FromResult(response);
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object);
+        client.Configure("synthetic-user", "synthetic-password");
+        var baseUrl = $"http://retry-after-{Guid.NewGuid():N}.invalid";
+        var waiting = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        RequestGate.SleepOverride.Value = (delay, token) =>
+        {
+            waiting.TrySetResult(delay);
+            return Task.Delay(Timeout.InfiniteTimeSpan, token);
+        };
+        try
+        {
+            var request = client.GetChannelsAsync(baseUrl, cancellation.Token);
+            var completed = await Task.WhenAny(request, waiting.Task).WaitAsync(TimeSpan.FromSeconds(10));
+            completed.Should().BeSameAs(request, "an excessive Retry-After must not be retried");
+            await request;
+            attempts.Should().Be(throttleAuthentication ? 1 : 2);
+
+            var sameHost = RequestGate.SendAsync(
+                new Uri(baseUrl), 0, () => Task.FromResult(true), cancellation.Token);
+            var delay = await waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            delay.Should().BeGreaterThan(TimeSpan.FromSeconds(118));
+            var otherHost = new Uri($"http://unrelated-{Guid.NewGuid():N}.invalid");
+            (await RequestGate.SendAsync(otherHost, 0, () => Task.FromResult(true), cancellation.Token)).Should().BeTrue();
+            cancellation.Cancel();
+            await FluentActions.Awaiting(() => sameHost).Should().ThrowAsync<OperationCanceledException>();
+        }
+        finally
+        {
+            cancellation.Cancel();
+            RequestGate.SleepOverride.Value = null;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvalidRetryAfter_UsesBoundedRetries(bool exhaustRetries)
+    {
+        var attempts = 0;
+        var handler = new FuncHttpMessageHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/accounts/token/")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"access\":\"synthetic-token\"}"),
+                });
+            }
+
+            var attempt = Interlocked.Increment(ref attempts);
+            if (!exhaustRetries && attempt == 2)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") });
+            }
+
+            var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            response.Headers.TryAddWithoutValidation("Retry-After", "invalid");
+            return Task.FromResult(response);
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new DispatcharrClient(httpClient, _mockLogger.Object);
+        client.Configure("synthetic-user", "synthetic-password");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        await client.GetChannelsAsync($"http://invalid-retry-{Guid.NewGuid():N}.invalid", cancellation.Token);
+
+        attempts.Should().Be(exhaustRetries ? 4 : 2);
     }
 
     [Fact]

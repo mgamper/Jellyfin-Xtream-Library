@@ -25,8 +25,7 @@ namespace Jellyfin.Xtream.Library.Service;
 internal sealed class UnreadCategories
 {
     /// <summary>
-    /// Gets every VOD category that was unread this run, including ones no longer protected
-    /// because they have been unread too long.
+    /// Gets every VOD category that was unread this run.
     /// </summary>
     public ConcurrentDictionary<int, byte> MovieCategoryIds { get; } = new();
 
@@ -104,15 +103,4 @@ internal sealed class UnreadCategories
 
         return unread;
     }
-
-    /// <summary>
-    /// Whether a category has been unread long enough to believe the provider really emptied it.
-    /// The full sync interval is the provider's own measure of how stale the library may get.
-    /// </summary>
-    /// <param name="since">When the category was first unread.</param>
-    /// <param name="now">The current time.</param>
-    /// <param name="fullSyncIntervalDays">The provider's full sync interval.</param>
-    /// <returns>True when its items should be cleaned up normally.</returns>
-    public static bool UnreadTooLong(DateTime since, DateTime now, int fullSyncIntervalDays)
-        => (now - since).TotalDays > fullSyncIntervalDays;
 }

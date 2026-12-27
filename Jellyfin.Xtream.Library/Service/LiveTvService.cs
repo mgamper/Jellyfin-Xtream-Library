@@ -22,6 +22,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -51,16 +54,26 @@ public class LiveTvService : IDisposable
     private readonly ILogger<LiveTvService> _logger;
     private readonly ILiveChannelCatalogStore _liveChannelCatalogStore;
     private readonly ExternalXmltvAggregator _externalXmltvAggregator;
+    private readonly ProviderEpgCache _providerEpgCache;
     private readonly ExternalChannelLogoCache _externalChannelLogoCache;
     private readonly bool _ownsExternalChannelLogoCache;
     private readonly bool _ownsExternalXmltvAggregator;
     private readonly ExternalXmltvCacheStore? _ownedExternalXmltvCacheStore;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _catalogRefreshLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, LiveChannelCatalogSnapshot> _catalogCache = new(StringComparer.Ordinal);
+    private readonly object _catalogPublicationLock = new();
+    private readonly object _catalogFlightsLock = new();
+    private readonly Dictionary<string, CatalogFlight> _catalogFlights = new(StringComparer.Ordinal);
+    private readonly object _dispatcharrFlightsLock = new();
+    private readonly Dictionary<DispatcharrFlightKey, DispatcharrFlight> _dispatcharrFlights = new();
+    private readonly ConcurrentDictionary<string, DateTime> _catalogForbiddenUntil = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTime> _automaticCatalogRetryAfter = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _m3uLock = new(1, 1);
     private readonly SemaphoreSlim _epgLock = new(1, 1);
     private readonly SemaphoreSlim _snapshotLock = new(1, 1);
+    private readonly SemaphoreSlim _dueCatalogLock = new(1, 1);
 
+    private CatalogRefreshBatch? _activeDueCatalogBatch;
     private string? _cachedM3U;
     private string? _cachedCatchupM3U;
     private string? _cachedEpgXml;
@@ -69,8 +82,12 @@ public class LiveTvService : IDisposable
     private DateTime _m3uCacheTime = DateTime.MinValue;
     private DateTime _catchupCacheTime = DateTime.MinValue;
     private DateTime _epgCacheTime = DateTime.MinValue;
+    private long _catalogGeneration;
+    private long _m3uCatalogGeneration;
+    private long _catchupCatalogGeneration;
+    private long _epgCatalogGeneration;
+    private int _providerEpgRefreshRequested;
     private DateTimeOffset _nextExternalLogoRefreshUtc = DateTimeOffset.MaxValue;
-    private int _refreshInFlight;
     private bool _disposed;
     private CatchupHistoryStore? _catchupHistory;
     private PortraitProgramImageResolver? _portraitImages;
@@ -102,6 +119,13 @@ public class LiveTvService : IDisposable
         _appPaths = appPaths;
         _appHost = appHost;
         _logger = logger;
+        _providerEpgCache = new ProviderEpgCache(
+            client,
+            Path.Combine(appPaths.DataPath, "xtream-library", "provider-epg-cache"),
+            logger)
+        {
+            UtcNow = () => EpgCacheUtcNow(),
+        };
         _ownsExternalChannelLogoCache = externalChannelLogoCache == null;
         _externalChannelLogoCache = externalChannelLogoCache
             ?? new ExternalChannelLogoCache(
@@ -145,9 +169,22 @@ public class LiveTvService : IDisposable
         BySelectedCategories,
     }
 
+    internal long CatalogGeneration
+    {
+        get
+        {
+            lock (_catalogPublicationLock)
+            {
+                return _catalogGeneration;
+            }
+        }
+    }
+
     internal Func<DateTimeOffset> EpgUtcNow { get; set; } = () => DateTimeOffset.UtcNow;
 
     internal Func<DateTime> EpgCacheUtcNow { get; set; } = () => DateTime.UtcNow;
+
+    internal Func<DateTime> CatalogUtcNow { get; set; } = () => DateTime.UtcNow;
 
     /// <summary>
     /// Gets the recorded guide of catch-up channels (GitHub #108). Created on first use, next to
@@ -163,6 +200,68 @@ public class LiveTvService : IDisposable
     internal PortraitProgramImageResolver PortraitImages => LazyInitializer.EnsureInitialized(
         ref _portraitImages,
         () => new PortraitProgramImageResolver(Path.Combine(_appPaths.DataPath, "xtream-library", "portrait-program-images.json"), _logger));
+
+    internal async Task CleanupCatchupHistoryAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var config = CloneProjectionConfiguration(Plugin.Instance.Configuration);
+            var generation = CatalogGeneration;
+            var identities = BuildCatchupProviderIdentities(config);
+            var now = DateTimeOffset.UtcNow;
+            var active = new Dictionary<string, IReadOnlyDictionary<int, int>?>(StringComparer.Ordinal);
+            foreach (var (index, provider) in ResolveLiveTvProviders(config))
+            {
+                var key = BuildLiveChannelCatalogStorageKey(provider);
+                var catalog = await TryGetLocalCatalogAsync(key, cancellationToken).ConfigureAwait(false);
+                IReadOnlyDictionary<int, int>? days = null;
+                if (config.CatchupDays is >= 1 and <= 30
+                    && catalog != null
+                    && catalog.Version == LiveChannelCatalogSnapshot.CurrentVersion
+                    && string.Equals(catalog.ProviderKey, key, StringComparison.Ordinal)
+                    && catalog.CreatedAt <= now.UtcDateTime
+                    && catalog.CreatedAt > now.UtcDateTime.AddHours(-24)
+                    && catalog.Categories is { Count: > 0 }
+                    && catalog.Channels is { Count: > 0 }
+                    && catalog.Channels.All(pair => pair.Value is not null && pair.Key == pair.Value.StreamId))
+                {
+                    days = catalog.Channels.Values
+                        .Where(channel => channel.TvArchive && channel.TvArchiveDuration > 0)
+                        .ToDictionary(
+                            channel => channel.StreamId,
+                            channel => CatchupPlanner.DayCount(config.CatchupDays, channel.TvArchiveDuration));
+                }
+
+                active.Add(identities[index], days);
+            }
+
+            void PublishChange(Action change)
+                => PublishTunerProjection(
+                    config,
+                    generation,
+                    () =>
+                    {
+                        var current = Plugin.Instance.Configuration;
+                        var currentIdentities = BuildCatchupProviderIdentities(current);
+                        if (current.CatchupDays != config.CatchupDays
+                            || identities.Count != currentIdentities.Count
+                            || identities.Any(pair => !currentIdentities.TryGetValue(pair.Key, out var value)
+                                || !string.Equals(pair.Value, value, StringComparison.Ordinal)))
+                        {
+                            throw new InvalidOperationException("Catch-up history cleanup configuration changed.");
+                        }
+
+                        change();
+                    },
+                    cancellationToken);
+
+            await CatchupHistory.CleanupAsync(active, now, TimeZoneInfo.Local, PublishChange, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogWarning(ex, "Catch-up history cleanup skipped because provider identity or configuration changed");
+        }
+    }
 
     /// <summary>
     /// Resolves a channel logo value for output: local filesystem paths are rewritten to the
@@ -181,43 +280,49 @@ public class LiveTvService : IDisposable
     /// <returns>The M3U playlist content.</returns>
     public async Task<string> GetM3UPlaylistAsync(CancellationToken cancellationToken)
     {
+        _logger.LogDebug("Live TV M3U playlist requested");
         var config = Plugin.Instance.Configuration;
 
         await _m3uLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             EnsurePlaylistScope(config);
+            var catalogGeneration = CatalogGeneration;
 
             // Check cache
-            if (_cachedM3U != null && DateTime.UtcNow - _m3uCacheTime < TimeSpan.FromMinutes(config.M3UCacheMinutes))
+            if (_cachedM3U != null
+                && _m3uCatalogGeneration == catalogGeneration
+                && DateTime.UtcNow - _m3uCacheTime < TimeSpan.FromMinutes(config.M3UCacheMinutes))
             {
                 _logger.LogDebug("Returning cached M3U playlist");
                 return _cachedM3U;
             }
 
-            // Jellyfin gives its own fetch of this endpoint 100 seconds, a ceiling the plugin
-            // cannot raise. A full upstream catalog fetch can exceed that on a large provider,
-            // so answer from the stored snapshot and bring it up to date behind the request.
-            var fromSnapshot = await TryRenderM3UFromSnapshotAsync(config, catchupOnly: false, cancellationToken)
-                .ConfigureAwait(false);
-            if (fromSnapshot != null)
+            _logger.LogInformation("Generating M3U playlist");
+            var projectionConfig = CloneProjectionConfiguration(config);
+            var snapshotIdentity = CaptureSnapshotIdentity(projectionConfig);
+            var (channels, projectionGeneration) = await GetFilteredChannelsWithGenerationAsync(cancellationToken, projectionConfig).ConfigureAwait(false);
+            var categoryNames = await GetCategoryNameMapAsync(cancellationToken, projectionConfig).ConfigureAwait(false);
+            var baseUrl = GetServerBaseUrl();
+            if (!IsCurrentSnapshotIdentity(snapshotIdentity, projectionGeneration))
             {
-                _cachedM3U = fromSnapshot;
-                _m3uCacheTime = DateTime.UtcNow;
-                return fromSnapshot;
+                throw new InvalidOperationException("Live TV catalog or configuration changed during playlist generation.");
             }
 
-            _logger.LogInformation("Generating M3U playlist");
-            var channels = await GetFilteredChannelsAsync(cancellationToken).ConfigureAwait(false);
-            var categoryNames = await GetCategoryNameMapAsync(cancellationToken).ConfigureAwait(false);
-            var m3u = GenerateM3U(channels, config, catchupOnly: false, GetServerBaseUrl(), categoryNames);
-            ReportCredentialExposure(channels, config, catchupOnly: false);
+            var m3u = GenerateM3U(channels, projectionConfig, catchupOnly: false, baseUrl, categoryNames);
+            if (!IsCurrentSnapshotIdentity(snapshotIdentity, projectionGeneration))
+            {
+                throw new InvalidOperationException("Live TV catalog or configuration changed during playlist generation.");
+            }
+
+            ReportCredentialExposure(channels, projectionConfig, catchupOnly: false);
 
             _cachedM3U = m3u;
+            _m3uCatalogGeneration = projectionGeneration;
             _m3uCacheTime = DateTime.UtcNow;
 
             // Seed the snapshot so the next cold start does not repeat this fetch.
-            await PersistSnapshotAsync(channels, categoryNames, cancellationToken).ConfigureAwait(false);
+            await PersistSnapshotAsync(channels, categoryNames, snapshotIdentity, projectionGeneration, cancellationToken).ConfigureAwait(false);
 
             return m3u;
         }
@@ -240,32 +345,40 @@ public class LiveTvService : IDisposable
         try
         {
             EnsurePlaylistScope(config);
+            var catalogGeneration = CatalogGeneration;
 
-            if (_cachedCatchupM3U != null && DateTime.UtcNow - _catchupCacheTime < TimeSpan.FromMinutes(config.M3UCacheMinutes))
+            if (_cachedCatchupM3U != null
+                && _catchupCatalogGeneration == catalogGeneration
+                && DateTime.UtcNow - _catchupCacheTime < TimeSpan.FromMinutes(config.M3UCacheMinutes))
             {
                 _logger.LogDebug("Returning cached Catchup M3U playlist");
                 return _cachedCatchupM3U;
             }
 
-            var fromSnapshot = await TryRenderM3UFromSnapshotAsync(config, catchupOnly: true, cancellationToken)
-                .ConfigureAwait(false);
-            if (fromSnapshot != null)
+            _logger.LogInformation("Generating Catchup M3U playlist");
+            var projectionConfig = CloneProjectionConfiguration(config);
+            var snapshotIdentity = CaptureSnapshotIdentity(projectionConfig);
+            var (channels, projectionGeneration) = await GetFilteredChannelsWithGenerationAsync(cancellationToken, projectionConfig).ConfigureAwait(false);
+            var categoryNames = await GetCategoryNameMapAsync(cancellationToken, projectionConfig).ConfigureAwait(false);
+            var baseUrl = GetServerBaseUrl();
+            if (!IsCurrentSnapshotIdentity(snapshotIdentity, projectionGeneration))
             {
-                _cachedCatchupM3U = fromSnapshot;
-                _catchupCacheTime = DateTime.UtcNow;
-                return fromSnapshot;
+                throw new InvalidOperationException("Live TV catalog or configuration changed during playlist generation.");
             }
 
-            _logger.LogInformation("Generating Catchup M3U playlist");
-            var channels = await GetFilteredChannelsAsync(cancellationToken).ConfigureAwait(false);
-            var categoryNames = await GetCategoryNameMapAsync(cancellationToken).ConfigureAwait(false);
-            var m3u = GenerateM3U(channels, config, catchupOnly: true, GetServerBaseUrl(), categoryNames);
-            ReportCredentialExposure(channels, config, catchupOnly: true);
+            var m3u = GenerateM3U(channels, projectionConfig, catchupOnly: true, baseUrl, categoryNames);
+            if (!IsCurrentSnapshotIdentity(snapshotIdentity, projectionGeneration))
+            {
+                throw new InvalidOperationException("Live TV catalog or configuration changed during playlist generation.");
+            }
+
+            ReportCredentialExposure(channels, projectionConfig, catchupOnly: true);
 
             _cachedCatchupM3U = m3u;
+            _catchupCatalogGeneration = projectionGeneration;
             _catchupCacheTime = DateTime.UtcNow;
 
-            await PersistSnapshotAsync(channels, categoryNames, cancellationToken).ConfigureAwait(false);
+            await PersistSnapshotAsync(channels, categoryNames, snapshotIdentity, projectionGeneration, cancellationToken).ConfigureAwait(false);
 
             return m3u;
         }
@@ -282,19 +395,13 @@ public class LiveTvService : IDisposable
     /// <returns>The XMLTV EPG content.</returns>
     public async Task<string> GetXmltvEpgAsync(CancellationToken cancellationToken)
     {
-        var config = Plugin.Instance.Configuration;
-        ApplyClientTimeout(config);
-
+        _logger.LogDebug("Live TV XMLTV guide requested");
         await _epgLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var config = CloneProjectionConfiguration(Plugin.Instance.Configuration);
+            var catalogGeneration = CatalogGeneration;
             var scopeSignature = LiveChannelScopeSignature.CreateEpgCacheSignature(config);
-            if (!string.Equals(_cachedEpgScopeSignature, scopeSignature, StringComparison.Ordinal))
-            {
-                _cachedEpgXml = null;
-                _epgCacheTime = DateTime.MinValue;
-                _cachedEpgScopeSignature = scopeSignature;
-            }
 
             var epgCacheDuration = TimeSpan.FromMinutes(config.EpgCacheMinutes);
             if (config.EnableEpg && config.EnableExternalXmltvSources)
@@ -314,108 +421,81 @@ public class LiveTvService : IDisposable
                 }
             }
 
-            if (_cachedEpgXml != null
+            var cachedEpg = _cachedEpgXml;
+            if (cachedEpg != null
+                && string.Equals(_cachedEpgScopeSignature, scopeSignature, StringComparison.Ordinal)
+                && Volatile.Read(ref _providerEpgRefreshRequested) == 0
+                && _epgCatalogGeneration == catalogGeneration
                 && EpgCacheUtcNow() - _epgCacheTime < epgCacheDuration
                 && EpgCacheUtcNow() < _nextExternalLogoRefreshUtc.UtcDateTime)
             {
+                Plugin.WithExternalXmltvConfigurationLock(() =>
+                {
+                    lock (_catalogPublicationLock)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (catalogGeneration != _catalogGeneration
+                            || !string.Equals(scopeSignature, LiveChannelScopeSignature.CreateEpgCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException("Live TV catalog or configuration changed during cached guide lookup.");
+                        }
+                    }
+                });
                 _logger.LogDebug("Returning cached XMLTV EPG");
-                return _cachedEpgXml;
+                return cachedEpg;
             }
 
             _logger.LogInformation("Generating XMLTV EPG");
-            _cachedEpgXml = null;
-            var channels = await GetFilteredChannelsAsync(cancellationToken).ConfigureAwait(false);
-            var now = EpgUtcNow();
-            var window = (Start: now.AddHours(-1).ToUnixTimeSeconds(), End: now.AddDays(config.EpgDaysToFetch).ToUnixTimeSeconds());
-            var epgXml = await GenerateXmltvAsync(channels, config, GetServerBaseUrl(), window, cancellationToken).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
+            bool forceProviderRefresh = Interlocked.Exchange(ref _providerEpgRefreshRequested, 0) != 0;
+            var previousLogoRefreshUtc = _nextExternalLogoRefreshUtc;
+            bool completed = false;
+            try
+            {
+                var (channels, projectionGeneration) = await GetFilteredChannelsWithGenerationAsync(cancellationToken, config).ConfigureAwait(false);
+                var now = EpgUtcNow();
+                var window = (Start: now.AddHours(-1).ToUnixTimeSeconds(), End: now.AddDays(config.EpgDaysToFetch).ToUnixTimeSeconds());
+                var epgXml = await GenerateXmltvAsync(channels, config, projectionGeneration, GetServerBaseUrl(), window, forceProviderRefresh, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
 
-            _cachedEpgXml = epgXml;
-            _epgCacheTime = EpgCacheUtcNow();
+                var finalScope = LiveChannelScopeSignature.CreateEpgCacheSignature(config);
+                Plugin.WithExternalXmltvConfigurationLock(() =>
+                {
+                    lock (_catalogPublicationLock)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (projectionGeneration != CatalogGeneration
+                            || !string.Equals(finalScope, LiveChannelScopeSignature.CreateEpgCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException("Live TV catalog or configuration changed during guide generation.");
+                        }
 
-            return epgXml;
+                        _cachedEpgXml = epgXml;
+                        _cachedEpgScopeSignature = finalScope;
+                        _epgCatalogGeneration = projectionGeneration;
+                        _epgCacheTime = EpgCacheUtcNow();
+                    }
+                });
+                completed = true;
+
+                return epgXml;
+            }
+            finally
+            {
+                if (!completed)
+                {
+                    _nextExternalLogoRefreshUtc = previousLogoRefreshUtc;
+                }
+
+                if (forceProviderRefresh && !completed)
+                {
+                    Interlocked.Exchange(ref _providerEpgRefreshRequested, 1);
+                }
+            }
         }
         finally
         {
             _epgLock.Release();
         }
-    }
-
-    /// <summary>
-    /// Renders the M3U from the stored channel snapshot, or returns null when there is nothing
-    /// usable to render from (no snapshot yet, an empty one, or a pre-v3 file that predates the
-    /// fields rendering needs or does not match the current scope). Callers fall back to fetching
-    /// from the provider.
-    /// </summary>
-    /// <param name="config">The plugin configuration.</param>
-    /// <param name="catchupOnly">Whether to emit only catch-up capable channels.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>The rendered playlist, or null when the snapshot cannot serve this request.</returns>
-    private async Task<string?> TryRenderM3UFromSnapshotAsync(
-        PluginConfiguration config,
-        bool catchupOnly,
-        CancellationToken cancellationToken)
-    {
-        LiveChannelSnapshot? snapshot;
-        try
-        {
-            snapshot = await LoadChannelSnapshotAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Could not read the Live TV channel snapshot; falling back to a provider fetch");
-            return null;
-        }
-
-        if (snapshot == null || !snapshot.MatchesScope(LiveChannelScopeSignature.CreateSnapshotSignature(config)))
-        {
-            _logger.LogInformation("Stored Live TV snapshot does not match the current scope; fetching from the provider instead");
-            return null;
-        }
-
-        var channels = snapshot.ToChannels();
-        if (channels == null || channels.Count == 0)
-        {
-            return null;
-        }
-
-        // ProviderIndex is positional, so a reordered or replaced provider list would make the
-        // stored indices resolve to the wrong credentials. Refuse and fetch fresh instead.
-        if (!snapshot.MatchesProviders(BuildProviderFingerprints(config)))
-        {
-            _logger.LogInformation(
-                "Stored Live TV snapshot references providers that have changed; fetching from the provider instead");
-            return null;
-        }
-
-        channels = ApplyRenderTimeFilters(channels, config);
-        if (channels.Count == 0)
-        {
-            return null;
-        }
-
-        var refreshDue = ShouldRefreshSnapshot(snapshot.CreatedAt, DateTime.UtcNow, config.M3UCacheMinutes);
-        var catalogMissing = !await HasFreshProviderCatalogsAsync(config, cancellationToken).ConfigureAwait(false);
-        var age = DateTime.UtcNow - snapshot.CreatedAt;
-        _logger.LogInformation(
-            "Serving M3U from the stored channel snapshot ({Count} channels, {AgeMinutes:F0} minutes old, refresh due: {RefreshDue})",
-            channels.Count,
-            age.TotalMinutes,
-            refreshDue);
-
-        // Only when the snapshot has actually aged out. Refreshing on every cold poll would
-        // loop forever, because a successful refresh invalidates the cache that made the poll
-        // cold in the first place.
-        if (refreshDue || catalogMissing)
-        {
-            StartBackgroundChannelRefresh();
-        }
-
-        // Reported here too, and not only on the fetch path, because the snapshot is what normally
-        // answers these requests: a count that fires on the rare path describes the rare file.
-        ReportCredentialExposure(channels, config, catchupOnly);
-
-        return GenerateM3U(channels, config, catchupOnly, GetServerBaseUrl(), snapshot.Categories);
     }
 
     /// <summary>
@@ -450,6 +530,51 @@ public class LiveTvService : IDisposable
         var material = string.Create(CultureInfo.InvariantCulture, $"{provider.BaseUrl}|{provider.Username}");
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(material));
         return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    internal static string BuildLiveChannelCatalogStorageKey(ProviderConfig provider)
+        => LiveChannelCatalogSnapshot.CreateCredentialFingerprint(BuildLiveChannelCatalogProviderKey(provider), provider.Password);
+
+    internal static Dictionary<int, string> BuildCatchupProviderIdentities(PluginConfiguration config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var identities = new Dictionary<int, string>();
+        var providerIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (index, provider) in ResolveLiveTvProviders(config))
+        {
+            if (string.IsNullOrWhiteSpace(provider.ProviderId) || !providerIds.Add(provider.ProviderId))
+            {
+                throw new InvalidOperationException("Catch-up providers must have unique, nonempty provider IDs.");
+            }
+
+            var credentials = BuildLiveChannelCatalogStorageKey(provider);
+            var material = string.Create(CultureInfo.InvariantCulture, $"catchup-v2:{provider.ProviderId.Length}:{provider.ProviderId}:{credentials}");
+            var digest = SHA256.HashData(Encoding.UTF8.GetBytes(material));
+            identities[index] = "h2-" + Convert.ToHexString(digest).ToLowerInvariant();
+        }
+
+        return identities;
+    }
+
+    internal static Dictionary<int, string> BuildNativeTunerProviderIdentities(PluginConfiguration config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var identities = new Dictionary<int, string>();
+        var providerIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (index, provider) in ResolveLiveTvProviders(config))
+        {
+            if (string.IsNullOrWhiteSpace(provider.ProviderId) || !providerIds.Add(provider.ProviderId))
+            {
+                throw new InvalidOperationException("Native tuner providers must have unique, nonempty provider IDs.");
+            }
+
+            var credentials = BuildLiveChannelCatalogStorageKey(provider);
+            var material = string.Create(CultureInfo.InvariantCulture, $"native-tuner-v2:{provider.ProviderId.Length}:{provider.ProviderId}:{credentials}");
+            var digest = SHA256.HashData(Encoding.UTF8.GetBytes(material));
+            identities[index] = Convert.ToHexString(digest).ToLowerInvariant();
+        }
+
+        return identities;
     }
 
     /// <summary>
@@ -493,9 +618,8 @@ public class LiveTvService : IDisposable
             && !string.IsNullOrEmpty(provider.DispatcharrApiUser);
 
     /// <summary>
-    /// Decides whether a completed fetch may write its snapshot. The fetch happens outside the
-    /// snapshot lock and more than one caller can be fetching (the background refresh and the
-    /// scheduled sync), so a slow fetch finishing last must not move the stored data backwards.
+    /// Decides whether a completed fetch may write its snapshot. A slow fetch finishing last
+    /// must not move the stored data backwards.
     /// </summary>
     /// <param name="fetchStartedAtUtc">When this caller started fetching.</param>
     /// <param name="existingCreatedAtUtc">The stored snapshot's timestamp, null when there is none.</param>
@@ -503,78 +627,90 @@ public class LiveTvService : IDisposable
     internal static bool ShouldWriteSnapshot(DateTime fetchStartedAtUtc, DateTime? existingCreatedAtUtc)
         => existingCreatedAtUtc is null || existingCreatedAtUtc <= fetchStartedAtUtc;
 
-    /// <summary>
-    /// Decides whether a snapshot is due for a refresh. A successful refresh calls
-    /// <see cref="InvalidateCache"/>, so the next tuner poll finds a cold cache again. Without
-    /// this check the cold path would start a refresh on every poll and re-download the whole
-    /// catalogue continuously, which is worse than the stall it was meant to fix.
-    /// </summary>
-    /// <param name="createdAtUtc">When the snapshot was written (default when unknown).</param>
-    /// <param name="nowUtc">The current time.</param>
-    /// <param name="cacheMinutes">The configured cache window in minutes.</param>
-    /// <returns>True when a background refresh should be started.</returns>
-    internal static bool ShouldRefreshSnapshot(DateTime createdAtUtc, DateTime nowUtc, int cacheMinutes)
+    private static SnapshotIdentity CaptureSnapshotIdentity(PluginConfiguration config)
+        => new(
+            DateTime.UtcNow,
+            LiveChannelScopeSignature.CreateTunerCacheSignature(config),
+            LiveChannelScopeSignature.CreateSnapshotSignature(config),
+            BuildProviderFingerprints(config));
+
+    internal static PluginConfiguration CloneProjectionConfiguration(PluginConfiguration config)
+        => Plugin.WithExternalXmltvConfigurationLock(
+            () => JsonConvert.DeserializeObject<PluginConfiguration>(JsonConvert.SerializeObject(config))
+                ?? throw new InvalidOperationException("Could not capture Live TV projection configuration."));
+
+    internal static (PluginConfiguration Configuration, long ConfigurationGeneration) CaptureProjectionConfiguration()
+        => Plugin.WithExternalXmltvConfigurationLock(
+            () => (
+                CloneProjectionConfiguration(Plugin.Instance.Configuration),
+                Plugin.Instance.ConfigurationGeneration));
+
+    private bool IsCurrentSnapshotIdentity(SnapshotIdentity identity, long generation)
     {
-        if (createdAtUtc == default)
-        {
-            // No usable timestamp: refresh rather than pin the plugin to stale data forever.
-            return true;
-        }
-
-        var age = nowUtc - createdAtUtc;
-        if (age < TimeSpan.Zero)
-        {
-            // Stamped in the future (clock skew). Treat as fresh; reading it as infinitely
-            // stale would reintroduce the refresh-per-poll loop.
-            return false;
-        }
-
-        return age >= TimeSpan.FromMinutes(Math.Max(cacheMinutes, 1));
+        var config = Plugin.Instance.Configuration;
+        return generation == CatalogGeneration
+            && string.Equals(identity.TunerScope, LiveChannelScopeSignature.CreateTunerCacheSignature(config), StringComparison.Ordinal)
+            && string.Equals(identity.SnapshotScope, LiveChannelScopeSignature.CreateSnapshotSignature(config), StringComparison.Ordinal);
     }
 
-    /// <summary>
-    /// Claims the right to run a channel refresh. Returns false when one is already running, so
-    /// every request arriving during a slow refresh does not kick off another one.
-    /// </summary>
-    /// <returns>True when the caller now owns the refresh and must call <see cref="EndChannelRefresh"/>.</returns>
-    internal bool TryBeginChannelRefresh()
-        => Interlocked.CompareExchange(ref _refreshInFlight, 1, 0) == 0;
+    internal void PublishTunerProjection(PluginConfiguration config, long generation, Action publish, CancellationToken cancellationToken)
+        => PublishTunerProjectionCore(config, generation, null, publish, cancellationToken);
 
-    /// <summary>
-    /// Releases the claim taken by <see cref="TryBeginChannelRefresh"/>. Must run even when the
-    /// refresh failed, otherwise no refresh is ever attempted again.
-    /// </summary>
-    internal void EndChannelRefresh()
-        => Interlocked.Exchange(ref _refreshInFlight, 0);
+    internal void PublishTunerProjection(
+        PluginConfiguration config,
+        long generation,
+        long expectedConfigurationGeneration,
+        Action publish,
+        CancellationToken cancellationToken)
+        => PublishTunerProjectionCore(config, generation, expectedConfigurationGeneration, publish, cancellationToken);
 
-    /// <summary>
-    /// Refreshes the channel set behind the current request. Used when output was served from a
-    /// stale snapshot: the caller gets an answer immediately and the fresh data lands in the
-    /// snapshot for the next request.
-    /// </summary>
-    private void StartBackgroundChannelRefresh()
+    private void PublishTunerProjectionCore(
+        PluginConfiguration config,
+        long generation,
+        long? expectedConfigurationGeneration,
+        Action publish,
+        CancellationToken cancellationToken)
     {
-        if (!TryBeginChannelRefresh())
+        var scope = LiveChannelScopeSignature.CreateTunerCacheSignature(config);
+        Plugin.WithExternalXmltvConfigurationLock(() =>
         {
-            _logger.LogDebug("Live TV channel refresh already running; not starting another");
-            return;
-        }
+            lock (_catalogPublicationLock)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if ((expectedConfigurationGeneration.HasValue
+                        && expectedConfigurationGeneration.Value != Plugin.Instance.ConfigurationGeneration)
+                    || generation != CatalogGeneration
+                    || !string.Equals(scope, LiveChannelScopeSignature.CreateTunerCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Live TV catalog or configuration changed during tuner projection.");
+                }
 
-        _ = Task.Run(async () =>
+                publish();
+            }
+        });
+    }
+
+    internal bool TryWithCurrentTunerProjection(
+        PluginConfiguration config,
+        long expectedConfigurationGeneration,
+        long expectedCatalogGeneration,
+        Func<bool> action,
+        CancellationToken cancellationToken)
+    {
+        var scope = LiveChannelScopeSignature.CreateTunerCacheSignature(config);
+        return Plugin.WithExternalXmltvConfigurationLock(() =>
         {
-            try
+            lock (_catalogPublicationLock)
             {
-                await RefreshChannelsAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                // Nothing awaits this task, so an escaping exception would be unobserved.
-                // Serving the previous snapshot is the correct fallback here.
-                _logger.LogError(ex, "Background Live TV channel refresh failed; continuing to serve the stored snapshot");
-            }
-            finally
-            {
-                EndChannelRefresh();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (expectedConfigurationGeneration != Plugin.Instance.ConfigurationGeneration
+                    || expectedCatalogGeneration != _catalogGeneration
+                    || !string.Equals(scope, LiveChannelScopeSignature.CreateTunerCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                return action();
             }
         });
     }
@@ -586,23 +722,41 @@ public class LiveTvService : IDisposable
     /// </summary>
     /// <param name="channels">The channels just fetched.</param>
     /// <param name="categoryNames">The category names just fetched.</param>
+    /// <param name="identity">The configuration identity captured before the projection.</param>
+    /// <param name="generation">The catalog generation used for the projection.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A task that completes when the snapshot has been written.</returns>
     private async Task PersistSnapshotAsync(
         List<LiveStreamInfo> channels,
         IReadOnlyDictionary<int, string> categoryNames,
+        SnapshotIdentity identity,
+        long generation,
         CancellationToken cancellationToken)
     {
         await _snapshotLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var previous = await LoadChannelSnapshotAsync(cancellationToken).ConfigureAwait(false);
+            if (!IsCurrentSnapshotIdentity(identity, generation)
+                || !ShouldWriteSnapshot(identity.StartedAt, previous?.CreatedAt))
+            {
+                _logger.LogInformation("Skipping stale Live TV snapshot projection");
+                return;
+            }
+
             await SaveChannelSnapshotAsync(
                 LiveChannelSnapshot.FromChannels(
                     channels,
                     categoryNames,
-                    BuildProviderFingerprints(Plugin.Instance.Configuration),
-                    LiveChannelScopeSignature.CreateSnapshotSignature(Plugin.Instance.Configuration)),
+                    identity.ProviderFingerprints,
+                    identity.SnapshotScope),
+                identity,
+                generation,
                 cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -639,8 +793,14 @@ public class LiveTvService : IDisposable
     /// <summary>
     /// Invalidates the M3U and EPG caches.
     /// </summary>
-    public void InvalidateCache()
+    /// <param name="refreshProviderEpg">Whether the next guide build explicitly refreshes provider programmes.</param>
+    public void InvalidateCache(bool refreshProviderEpg = false)
     {
+        if (refreshProviderEpg)
+        {
+            Interlocked.Exchange(ref _providerEpgRefreshRequested, 1);
+        }
+
         _cachedM3U = null;
         _cachedCatchupM3U = null;
         _cachedEpgXml = null;
@@ -661,27 +821,229 @@ public class LiveTvService : IDisposable
     /// <returns>The delta between the previous and current channel set.</returns>
     public async Task<LiveChannelDelta> RefreshChannelsAsync(CancellationToken cancellationToken)
     {
-        var fetchStartedAt = DateTime.UtcNow;
-        var channels = await GetFilteredChannelsAsync(forceCatalogRefresh: true, cancellationToken).ConfigureAwait(false);
+        CatalogRefreshBatch? batch;
+        lock (_catalogFlightsLock)
+        {
+            batch = _activeDueCatalogBatch;
+        }
+
+        if (batch != null)
+        {
+            _logger.LogDebug("Waiting for active scheduled Live TV catalog refresh");
+            await batch.Completed.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return await RefreshChannelsAsync(forceCatalogRefresh: true, cancellationToken, batch).ConfigureAwait(false);
+    }
+
+    internal async Task<LiveChannelDelta?> RefreshDueChannelsAsync(CancellationToken cancellationToken)
+    {
+        await _dueCatalogLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var batch = new CatalogRefreshBatch();
+        lock (_catalogFlightsLock)
+        {
+            _activeDueCatalogBatch = batch;
+        }
+
+        try
+        {
+            return await RefreshDueChannelsCoreAsync(batch, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_catalogFlightsLock)
+            {
+                _activeDueCatalogBatch = null;
+                batch.Completed.TrySetResult();
+            }
+
+            _dueCatalogLock.Release();
+        }
+    }
+
+    private async Task<LiveChannelDelta?> RefreshDueChannelsCoreAsync(CatalogRefreshBatch batch, CancellationToken cancellationToken)
+    {
+        var config = Plugin.Instance.Configuration;
+        var scope = LiveChannelScopeSignature.CreateTunerCacheSignature(config);
+        bool refreshed = false;
+        bool failed = false;
+        foreach (var (index, provider) in ResolveLiveTvProviders(config).ToList())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var key = BuildLiveChannelCatalogStorageKey(provider);
+            var current = await TryGetLocalCatalogAsync(key, cancellationToken).ConfigureAwait(false);
+            var now = CatalogUtcNow();
+            if (current != null && current.CreatedAt <= now && current.CreatedAt > now.Subtract(TimeSpan.FromHours(24)))
+            {
+                continue;
+            }
+
+            if (_automaticCatalogRetryAfter.TryGetValue(key, out var retryAfter) && now < retryAfter)
+            {
+                _logger.LogWarning("Live TV catalog refresh for provider {ProviderIndex} is temporarily deferred after a failure", index);
+                failed = true;
+                continue;
+            }
+
+            try
+            {
+                await GetProviderCatalogAsync(config, index, provider, forceRefresh: true, cancellationToken, onlyIfDue: true).ConfigureAwait(false);
+                batch.Outcomes[key] = null;
+                _automaticCatalogRetryAfter.TryRemove(key, out _);
+                refreshed = true;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or TimeoutException)
+            {
+                _logger.LogWarning("Live TV catalog refresh failed for provider {ProviderIndex}; keeping any compatible cached data", index);
+                batch.Outcomes[key] = ExceptionDispatchInfo.Capture(ex);
+                _automaticCatalogRetryAfter[key] = CatalogUtcNow().AddMinutes(5);
+                failed = true;
+            }
+
+            if (!string.Equals(scope, LiveChannelScopeSignature.CreateTunerCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Live TV configuration changed during catalog refresh.");
+            }
+        }
+
+        if (failed)
+        {
+            throw new InvalidOperationException("One or more Live TV provider catalogs could not be refreshed.");
+        }
+
+        return refreshed
+            ? await RefreshChannelsAsync(forceCatalogRefresh: false, cancellationToken).ConfigureAwait(false)
+            : null;
+    }
+
+    internal async Task RefreshDueEpgAsync(CancellationToken cancellationToken)
+    {
+        await _epgLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var config = CloneProjectionConfiguration(Plugin.Instance.Configuration);
+            if (!config.EnableEpg)
+            {
+                return;
+            }
+
+            var scope = LiveChannelScopeSignature.CreateTunerCacheSignature(config);
+            var projectionGeneration = CatalogGeneration;
+            var channels = await ProjectChannelsAsync(config, cancellationToken, skipUnavailableCatalogs: true).ConfigureAwait(false);
+            if (projectionGeneration != CatalogGeneration
+                || !string.Equals(scope, LiveChannelScopeSignature.CreateTunerCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Live TV catalog or configuration changed during EPG refresh projection.");
+            }
+
+            var interval = TimeSpan.FromHours(Math.Clamp(config.ProviderEpgRefreshHours, 1, 8760));
+            bool failed = false;
+            foreach (var providerIndex in channels.Where(channel => !string.IsNullOrEmpty(channel.EpgChannelId))
+                         .Select(channel => channel.ProviderIndex).Distinct())
+            {
+                var connection = Plugin.CreateProviderConnection(config.Providers[providerIndex]);
+                if (!await _providerEpgCache.RefreshXmltvIfDueAsync(connection, interval, cancellationToken).ConfigureAwait(false))
+                {
+                    failed = true;
+                }
+
+                if (!string.Equals(scope, LiveChannelScopeSignature.CreateTunerCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Provider configuration or channel scope changed during EPG refresh.");
+                }
+            }
+
+            if (channels.Count > 0)
+            {
+                var now = EpgUtcNow();
+                var window = (Start: now.AddHours(-1).ToUnixTimeSeconds(), End: now.AddDays(config.EpgDaysToFetch).ToUnixTimeSeconds());
+                try
+                {
+                    await GenerateXmltvAsync(channels, config, projectionGeneration, string.Empty, window, false, cancellationToken, refreshFallbackDue: true).ConfigureAwait(false);
+                }
+                catch (HttpRequestException)
+                {
+                    failed = true;
+                }
+            }
+
+            if (config.EnableExternalXmltvSources && config.ExternalXmltvSources.Count > 0 && channels.Count > 0)
+            {
+                var externalScope = LiveChannelScopeSignature.CreateEpgCacheSignature(config);
+                var sources = await _externalXmltvAggregator.ProcessExternalSourcesAsync(
+                    config.ExternalXmltvSources, channels, config.Providers, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    PublishExternalXmltvState(config, externalScope, projectionGeneration, cancellationToken);
+                    foreach (var source in config.ExternalXmltvSources.Where(source => source.Enabled))
+                    {
+                        var document = sources.FirstOrDefault(item => ReferenceEquals(item.Source, source));
+                        if (document == null || document.CacheEntry.IsTemporary
+                            || DateTime.UtcNow - document.CacheEntry.ValidatedUtc >= source.GetRefreshInterval(_logger))
+                        {
+                            failed = true;
+                        }
+                    }
+                }
+                finally
+                {
+                    _externalXmltvAggregator.CleanupTemporaryDocuments(sources);
+                }
+            }
+
+            _cachedEpgXml = null;
+            if (failed)
+            {
+                throw new InvalidOperationException("One or more EPG sources failed to refresh or are temporarily deferred.");
+            }
+        }
+        finally
+        {
+            _epgLock.Release();
+        }
+    }
+
+    private async Task<LiveChannelDelta> RefreshChannelsAsync(bool forceCatalogRefresh, CancellationToken cancellationToken, CatalogRefreshBatch? batch = null)
+    {
+        var projectionConfig = CloneProjectionConfiguration(Plugin.Instance.Configuration);
+        var identity = CaptureSnapshotIdentity(projectionConfig);
+        if (forceCatalogRefresh)
+        {
+            await RefreshProviderCatalogsAsync(projectionConfig, batch, cancellationToken).ConfigureAwait(false);
+        }
+
+        var (channels, projectionGeneration) = await GetFilteredChannelsWithGenerationAsync(cancellationToken, projectionConfig).ConfigureAwait(false);
+        if (!IsCurrentSnapshotIdentity(identity, projectionGeneration))
+        {
+            throw new InvalidOperationException("Live TV catalog or configuration changed during catalog refresh.");
+        }
 
         // Persisted alongside the channels so group titles survive a restart without a second
         // round trip to the provider.
-        var categoryNames = await GetCategoryNameMapAsync(cancellationToken).ConfigureAwait(false);
+        var categoryNames = await GetCategoryNameMapAsync(cancellationToken, projectionConfig).ConfigureAwait(false);
 
         await _snapshotLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var previous = await LoadChannelSnapshotAsync(cancellationToken).ConfigureAwait(false);
+            if (!IsCurrentSnapshotIdentity(identity, projectionGeneration))
+            {
+                throw new InvalidOperationException("Live TV catalog or configuration changed during catalog refresh.");
+            }
+
             var delta = LiveChannelSnapshot.ComputeDelta(previous, channels);
 
-            if (ShouldWriteSnapshot(fetchStartedAt, previous?.CreatedAt))
+            if (ShouldWriteSnapshot(identity.StartedAt, previous?.CreatedAt))
             {
                 var next = LiveChannelSnapshot.FromChannels(
                     channels,
                     categoryNames,
-                    BuildProviderFingerprints(Plugin.Instance.Configuration),
-                    LiveChannelScopeSignature.CreateSnapshotSignature(Plugin.Instance.Configuration));
-                await SaveChannelSnapshotAsync(next, cancellationToken).ConfigureAwait(false);
+                    identity.ProviderFingerprints,
+                    identity.SnapshotScope);
+                if (!await SaveChannelSnapshotAsync(next, identity, projectionGeneration, cancellationToken).ConfigureAwait(false))
+                {
+                    throw new InvalidOperationException("Live TV catalog or configuration changed during snapshot publication.");
+                }
             }
             else
             {
@@ -707,6 +1069,25 @@ public class LiveTvService : IDisposable
         finally
         {
             _snapshotLock.Release();
+        }
+    }
+
+    private async Task RefreshProviderCatalogsAsync(PluginConfiguration config, CatalogRefreshBatch? batch, CancellationToken cancellationToken)
+    {
+        foreach (var provider in ResolveLiveTvProviders(config).ToList())
+        {
+            var providerKey = BuildLiveChannelCatalogStorageKey(provider.Provider);
+            if (batch != null && batch.Outcomes.TryGetValue(providerKey, out var failure))
+            {
+                failure?.Throw();
+                if (await TryGetLocalCatalogAsync(providerKey, cancellationToken).ConfigureAwait(false) != null)
+                {
+                    continue;
+                }
+            }
+
+            await GetProviderCatalogAsync(
+                config, provider.Index, provider.Provider, forceRefresh: true, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -751,7 +1132,11 @@ public class LiveTvService : IDisposable
         }
     }
 
-    private async Task SaveChannelSnapshotAsync(LiveChannelSnapshot snapshot, CancellationToken cancellationToken)
+    private async Task<bool> SaveChannelSnapshotAsync(
+        LiveChannelSnapshot snapshot,
+        SnapshotIdentity identity,
+        long generation,
+        CancellationToken cancellationToken)
     {
         var path = GetChannelSnapshotPath();
         var directory = Path.GetDirectoryName(path);
@@ -763,7 +1148,30 @@ public class LiveTvService : IDisposable
         var json = JsonConvert.SerializeObject(snapshot, Newtonsoft.Json.Formatting.Indented);
         var tempPath = path + ".tmp";
         await File.WriteAllTextAsync(tempPath, json, cancellationToken).ConfigureAwait(false);
-        File.Move(tempPath, path, overwrite: true);
+        _logger.LogDebug("Prepared Live TV channel snapshot for publication");
+        cancellationToken.ThrowIfCancellationRequested();
+        var published = Plugin.WithExternalXmltvConfigurationLock(() =>
+        {
+            lock (_catalogPublicationLock)
+            {
+                if (IsCurrentSnapshotIdentity(identity, generation))
+                {
+                    File.Move(tempPath, path, overwrite: true);
+                    return true;
+                }
+            }
+
+            return false;
+        });
+
+        if (published)
+        {
+            return true;
+        }
+
+        File.Delete(tempPath);
+        _logger.LogInformation("Skipping stale Live TV snapshot publication");
+        return false;
     }
 
     /// <summary>
@@ -772,11 +1180,13 @@ public class LiveTvService : IDisposable
     /// failure returns an empty map so channel output is never blocked.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="projectionConfig">An already captured projection configuration, when available.</param>
     /// <returns>A dictionary mapping category id to category name (empty on failure).</returns>
-    internal async Task<Dictionary<int, string>> GetCategoryNameMapAsync(CancellationToken cancellationToken)
+    internal async Task<Dictionary<int, string>> GetCategoryNameMapAsync(
+        CancellationToken cancellationToken,
+        PluginConfiguration? projectionConfig = null)
     {
-        var config = Plugin.Instance.Configuration;
-        ApplyClientTimeout(config);
+        var config = projectionConfig ?? CloneProjectionConfiguration(Plugin.Instance.Configuration);
         var liveTvProviders = ResolveLiveTvProviders(config).ToList();
         if (liveTvProviders.Count != 1)
         {
@@ -786,6 +1196,17 @@ public class LiveTvService : IDisposable
         try
         {
             var provider = liveTvProviders[0];
+            var providerKey = BuildLiveChannelCatalogStorageKey(provider.Provider);
+            if (await TryGetLocalCatalogAsync(providerKey, cancellationToken).ConfigureAwait(false) == null)
+            {
+                var projection = await TryGetCompatibleProjectionAsync(config, cancellationToken).ConfigureAwait(false);
+                if (projection != null)
+                {
+                    _logger.LogWarning("Using stored Live TV category projection because no compatible raw catalog is available");
+                    return projection.Categories;
+                }
+            }
+
             var catalog = await GetProviderCatalogAsync(config, provider.Index, provider.Provider, forceRefresh: false, cancellationToken)
                 .ConfigureAwait(false);
             var map = new Dictionary<int, string>(catalog.Categories.Count);
@@ -808,68 +1229,96 @@ public class LiveTvService : IDisposable
     }
 
     /// <summary>
-    /// The catch-up capable channels, preferring the stored snapshot over asking the provider
-    /// (GitHub #108).
-    /// <para>
-    /// Browsing hits this on every screen, and a provider fetch per screen is not something a
-    /// browse can afford. The snapshot is the same one the M3U path already trusts, including its
-    /// provider fingerprint check: <c>ProviderIndex</c> is positional, so a reordered provider list
-    /// would otherwise build catch-up URLs with another provider's credentials.
-    /// </para>
+    /// Gets catch-up capable channels from the shared Live TV projection.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Channels the provider keeps an archive for.</returns>
     internal async Task<IReadOnlyList<LiveStreamInfo>> GetCatchupCapableChannelsAsync(CancellationToken cancellationToken)
     {
-        var config = Plugin.Instance.Configuration;
-
-        List<LiveStreamInfo>? channels = null;
-        try
-        {
-            var snapshot = await LoadChannelSnapshotAsync(cancellationToken).ConfigureAwait(false);
-            var stored = snapshot?.ToChannels();
-            if (stored is { Count: > 0 }
-                && snapshot!.MatchesScope(LiveChannelScopeSignature.CreateSnapshotSignature(config))
-                && snapshot.MatchesProviders(BuildProviderFingerprints(config)))
-            {
-                channels = ApplyRenderTimeFilters(stored, config);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Could not read the Live TV channel snapshot for catch-up; asking the provider");
-        }
-
-        channels ??= await GetFilteredChannelsAsync(cancellationToken).ConfigureAwait(false);
+        var channels = await GetFilteredChannelsAsync(cancellationToken).ConfigureAwait(false);
         return CatchupPlanner.CatchupChannels(channels);
     }
 
-    internal Task<List<LiveStreamInfo>> GetFilteredChannelsAsync(CancellationToken cancellationToken)
-        => GetFilteredChannelsAsync(forceCatalogRefresh: false, cancellationToken);
+    internal async Task<List<LiveStreamInfo>> GetFilteredChannelsAsync(CancellationToken cancellationToken)
+        => (await GetFilteredChannelsWithGenerationAsync(cancellationToken).ConfigureAwait(false)).Channels;
 
-    private async Task<List<LiveStreamInfo>> GetFilteredChannelsAsync(
-        bool forceCatalogRefresh,
-        CancellationToken cancellationToken)
+    internal async Task<(List<LiveStreamInfo> Channels, long Generation)> GetFilteredChannelsWithGenerationAsync(
+        CancellationToken cancellationToken,
+        PluginConfiguration? projectionConfig = null,
+        int? providerIndex = null)
     {
-        var config = Plugin.Instance.Configuration;
-        ApplyClientTimeout(config);
-        var liveTvProviders = ResolveLiveTvProviders(config).ToList();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var generation = CatalogGeneration;
+            var captured = projectionConfig ?? CloneProjectionConfiguration(Plugin.Instance.Configuration);
+            var scope = LiveChannelScopeSignature.CreateTunerCacheSignature(captured);
+            var channels = await ProjectChannelsAsync(captured, cancellationToken, providerIndex: providerIndex).ConfigureAwait(false);
+            if (generation == CatalogGeneration
+                && string.Equals(scope, LiveChannelScopeSignature.CreateTunerCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+            {
+                return (channels, generation);
+            }
+
+            if (projectionConfig != null
+                && !string.Equals(scope, LiveChannelScopeSignature.CreateTunerCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Live TV configuration changed during channel projection.");
+            }
+        }
+    }
+
+    private async Task<List<LiveStreamInfo>> ProjectChannelsAsync(
+        PluginConfiguration config,
+        CancellationToken cancellationToken,
+        bool skipUnavailableCatalogs = false,
+        int? providerIndex = null)
+    {
+        var liveTvProviders = ResolveLiveTvProviders(config)
+            .Where(provider => !providerIndex.HasValue || provider.Index == providerIndex.Value)
+            .ToList();
         var ruleConfiguration = config.EnableLiveChannelRules
             ? LiveChannelRuleConfigurationMapper.Map(config)
             : null;
         var allChannels = new List<LiveStreamInfo>();
 
+        LiveChannelSnapshot? projection = null;
+        var projectionLoaded = false;
         foreach (var provider in liveTvProviders)
         {
-            var catalog = await GetProviderCatalogAsync(
+            var providerKey = BuildLiveChannelCatalogStorageKey(provider.Provider);
+            var catalog = await TryGetLocalCatalogAsync(providerKey, cancellationToken).ConfigureAwait(false);
+            if (catalog == null)
+            {
+                if (!projectionLoaded)
+                {
+                    projection = await TryGetCompatibleProjectionAsync(config, cancellationToken).ConfigureAwait(false);
+                    projectionLoaded = true;
+                }
+
+                if (projection != null)
+                {
+                    _logger.LogWarning("Using stored Live TV channel projection for provider {ProviderIndex} because no compatible raw catalog is available", provider.Index);
+                    var storedChannels = ApplyRenderTimeFilters(projection.ToChannels()!, config)
+                        .Where(channel => channel.ProviderIndex == provider.Index)
+                        .ToList();
+                    await StampDispatcharrUuidsAsync(provider.Provider, storedChannels, cancellationToken).ConfigureAwait(false);
+                    allChannels.AddRange(storedChannels);
+                    continue;
+                }
+
+                if (skipUnavailableCatalogs)
+                {
+                    _logger.LogWarning("Skipping EPG refresh for provider {ProviderIndex}: no compatible local channel data", provider.Index);
+                    continue;
+                }
+            }
+
+            catalog ??= await GetProviderCatalogAsync(
                 config,
                 provider.Index,
                 provider.Provider,
-                forceCatalogRefresh,
+                forceRefresh: false,
                 cancellationToken).ConfigureAwait(false);
             var providerChannels = catalog.Channels.Values
                 .Select(channel => channel.ToLiveStreamInfo())
@@ -889,7 +1338,7 @@ public class LiveTvService : IDisposable
             allChannels.AddRange(providerChannels);
         }
 
-        _logger.LogInformation("Fetched {Count} Live TV channels from {ProviderCount} provider(s)", allChannels.Count, liveTvProviders.Count);
+        _logger.LogInformation("Projected {Count} Live TV channels from {ProviderCount} provider(s)", allChannels.Count, liveTvProviders.Count);
         return allChannels;
     }
 
@@ -898,52 +1347,215 @@ public class LiveTvService : IDisposable
         int providerIndex,
         ProviderConfig provider,
         bool forceRefresh,
+        CancellationToken cancellationToken,
+        bool onlyIfDue = false)
+    {
+        var providerKey = BuildLiveChannelCatalogStorageKey(provider);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!forceRefresh)
+        {
+            var stored = await TryGetLocalCatalogAsync(providerKey, cancellationToken).ConfigureAwait(false);
+            if (stored != null)
+            {
+                return stored;
+            }
+        }
+
+        CatalogFlight flight;
+        lock (_catalogFlightsLock)
+        {
+            if (_catalogFlights.TryGetValue(providerKey, out var existing))
+            {
+                flight = existing;
+                _logger.LogDebug("Coalesced Live TV catalog request for provider {ProviderKey}", providerKey);
+            }
+            else
+            {
+                var operationCancellation = new CancellationTokenSource();
+                flight = new CatalogFlight(
+                    operationCancellation,
+                    FetchProviderCatalogAsync(config, providerIndex, provider, providerKey, forceRefresh, onlyIfDue, operationCancellation.Token));
+                _catalogFlights.Add(providerKey, flight);
+            }
+
+            flight.Waiters++;
+        }
+
+        CatalogResult result;
+        try
+        {
+            result = await flight.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            var lastWaiter = false;
+            lock (_catalogFlightsLock)
+            {
+                flight.Waiters--;
+                if (flight.Waiters == 0)
+                {
+                    if (_catalogFlights.TryGetValue(providerKey, out var current) && ReferenceEquals(current, flight))
+                    {
+                        _catalogFlights.Remove(providerKey);
+                    }
+
+                    lastWaiter = true;
+                }
+            }
+
+            if (lastWaiter)
+            {
+                if (!flight.Task.IsCompleted)
+                {
+                    await flight.Cancellation.CancelAsync().ConfigureAwait(false);
+                    _ = flight.Task.ContinueWith(
+                        task =>
+                        {
+                            _ = task.Exception;
+                            flight.Cancellation.Dispose();
+                        },
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+                else
+                {
+                    flight.Cancellation.Dispose();
+                }
+            }
+        }
+
+        var now = CatalogUtcNow();
+        if (forceRefresh && !result.Refreshed
+            && !(onlyIfDue && result.Snapshot.CreatedAt <= now && result.Snapshot.CreatedAt > now.Subtract(TimeSpan.FromHours(24))))
+        {
+            lock (_catalogFlightsLock)
+            {
+                if (_catalogFlights.TryGetValue(providerKey, out var current) && ReferenceEquals(current, flight))
+                {
+                    _catalogFlights.Remove(providerKey);
+                }
+            }
+
+            return await GetProviderCatalogAsync(config, providerIndex, provider, forceRefresh: true, cancellationToken, onlyIfDue).ConfigureAwait(false);
+        }
+
+        return result.Snapshot;
+    }
+
+    private async Task<CatalogResult> FetchProviderCatalogAsync(
+        PluginConfiguration config,
+        int providerIndex,
+        ProviderConfig provider,
+        string providerKey,
+        bool forceRefresh,
+        bool onlyIfDue,
         CancellationToken cancellationToken)
     {
-        var providerKey = BuildLiveChannelCatalogProviderKey(provider);
-        var requestedAt = DateTime.UtcNow;
         var refreshLock = _catalogRefreshLocks.GetOrAdd(providerKey, static _ => new SemaphoreSlim(1, 1));
         await refreshLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (_catalogCache.TryGetValue(providerKey, out var cached)
-                && IsCatalogFresh(cached, config.M3UCacheMinutes)
-                && (!forceRefresh || cached.CreatedAt >= requestedAt))
+                && !forceRefresh)
             {
-                return cached;
+                _logger.LogDebug("Using cached Live TV catalog for provider {ProviderKey}", providerKey);
+                return new CatalogResult(cached, Refreshed: false);
             }
 
-            if (!forceRefresh)
+            var stored = await _liveChannelCatalogStore.LoadAsync(providerKey, cancellationToken).ConfigureAwait(false);
+            var current = cached ?? stored;
+            var now = CatalogUtcNow();
+            if (onlyIfDue && current != null && current.CreatedAt <= now
+                && current.CreatedAt > now.Subtract(TimeSpan.FromHours(24)))
             {
-                var stored = await _liveChannelCatalogStore.LoadAsync(providerKey, cancellationToken).ConfigureAwait(false);
-                if (stored != null && IsCatalogFresh(stored, config.M3UCacheMinutes))
+                _catalogCache[providerKey] = current;
+                return new CatalogResult(current, Refreshed: false);
+            }
+
+            if (!forceRefresh && stored != null)
+            {
+                _logger.LogDebug("Using persistent Live TV catalog for provider {ProviderKey}", providerKey);
+                _catalogCache[providerKey] = stored;
+                return new CatalogResult(stored, Refreshed: false);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_catalogForbiddenUntil.TryGetValue(providerKey, out var forbiddenUntil) && DateTime.UtcNow < forbiddenUntil)
+            {
+                _logger.LogWarning("Live TV catalog refresh is paused after provider HTTP 403 until {RetryAt}", forbiddenUntil);
+                throw new HttpRequestException("Live TV catalog refresh is temporarily paused after HTTP 403.", null, HttpStatusCode.Forbidden);
+            }
+
+            var connectionInfo = Plugin.Instance.GetCreds(providerIndex);
+            if (!string.Equals(connectionInfo.BaseUrl, provider.BaseUrl.Trim(), StringComparison.Ordinal)
+                || !string.Equals(connectionInfo.UserName, provider.Username.Trim(), StringComparison.Ordinal)
+                || !string.Equals(connectionInfo.Password, provider.Password.Trim(), StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Provider order changed during Live TV catalog refresh.");
+            }
+
+            List<Category> categories;
+            List<LiveStreamInfo> channels;
+            try
+            {
+                _logger.LogInformation("Refreshing provider Live TV catalog");
+                categories = await _client.GetLiveCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
+                channels = await _client.GetAllLiveStreamsAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Forbidden)
+            {
+                var retryAt = DateTime.UtcNow.AddMinutes(Math.Clamp(config.M3UCacheMinutes, 1, 60));
+                _catalogForbiddenUntil[providerKey] = retryAt;
+                _logger.LogWarning("Provider denied Live TV catalog refresh; further attempts are paused until {RetryAt}", retryAt);
+                throw;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var currentConnection = Plugin.Instance.GetCreds(providerIndex);
+            if (!string.Equals(providerKey, BuildLiveChannelCatalogStorageKey(provider), StringComparison.Ordinal)
+                || !string.Equals(connectionInfo.BaseUrl, currentConnection.BaseUrl, StringComparison.Ordinal)
+                || !string.Equals(connectionInfo.UserName, currentConnection.UserName, StringComparison.Ordinal)
+                || !string.Equals(connectionInfo.Password, currentConnection.Password, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Provider credentials or order changed during Live TV catalog refresh.");
+            }
+
+            var previous = cached ?? stored;
+            if (channels.Count == 0 || categories.Count == 0)
+            {
+                var legacy = previous == null
+                    ? await _liveChannelCatalogStore.LoadAsync(BuildLiveChannelCatalogProviderKey(provider), cancellationToken).ConfigureAwait(false)
+                    : null;
+                var projection = previous == null && legacy == null
+                    ? await TryGetCompatibleProjectionAsync(config, cancellationToken).ConfigureAwait(false)
+                    : null;
+                if (previous != null || legacy != null || projection != null)
                 {
-                    _catalogCache[providerKey] = stored;
-                    return stored;
+                    _logger.LogWarning("Provider returned an ambiguous empty Live TV listing; preserving existing Live TV data");
+                    throw new InvalidDataException("Provider returned an ambiguous empty Live TV listing.");
                 }
             }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            var connectionInfo = Plugin.Instance.GetCreds(providerIndex);
-            var categories = await _client.GetLiveCategoryAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
-            var channels = await _client.GetAllLiveStreamsAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
 
             var snapshot = LiveChannelCatalogSnapshot.FromListings(
                 providerKey,
                 categories,
                 channels,
-                provider.Username,
-                provider.Password);
+                connectionInfo.UserName,
+                connectionInfo.Password);
             await _liveChannelCatalogStore.SaveAsync(snapshot, cancellationToken).ConfigureAwait(false);
-            _catalogCache[providerKey] = snapshot;
+            lock (_catalogPublicationLock)
+            {
+                _catalogCache[providerKey] = snapshot;
+                _catalogGeneration++;
+            }
 
             _logger.LogInformation(
                 "Refreshed raw Live TV catalog for provider {ProviderKey}: {CategoryCount} categories and {ChannelCount} channels",
                 providerKey,
                 snapshot.Categories.Count,
                 snapshot.Channels.Count);
-            return snapshot;
+            return new CatalogResult(snapshot, Refreshed: true);
         }
         finally
         {
@@ -951,39 +1563,36 @@ public class LiveTvService : IDisposable
         }
     }
 
-    private static bool IsCatalogFresh(LiveChannelCatalogSnapshot snapshot, int cacheMinutes)
+    private async Task<LiveChannelCatalogSnapshot?> TryGetLocalCatalogAsync(string providerKey, CancellationToken cancellationToken)
     {
-        var now = DateTime.UtcNow;
-        var cacheDuration = TimeSpan.FromMinutes(Math.Max(0, cacheMinutes));
-        return snapshot.CreatedAt <= now
-            && now - snapshot.CreatedAt < cacheDuration;
-    }
-
-    internal async Task<bool> HasFreshProviderCatalogsAsync(
-        PluginConfiguration config,
-        CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(config);
-
-        foreach (var provider in ResolveLiveTvProviders(config))
+        if (_catalogCache.TryGetValue(providerKey, out var cached))
         {
-            var providerKey = BuildLiveChannelCatalogProviderKey(provider.Provider);
-            if (_catalogCache.TryGetValue(providerKey, out var cached)
-                && IsCatalogFresh(cached, config.M3UCacheMinutes))
-            {
-                continue;
-            }
-
-            var stored = await _liveChannelCatalogStore.LoadAsync(providerKey, cancellationToken).ConfigureAwait(false);
-            if (stored is null || !IsCatalogFresh(stored, config.M3UCacheMinutes))
-            {
-                return false;
-            }
-
-            _catalogCache[providerKey] = stored;
+            _logger.LogDebug("Using cached Live TV catalog for provider {ProviderKey}", providerKey);
+            return cached;
         }
 
-        return true;
+        var stored = await _liveChannelCatalogStore.LoadAsync(providerKey, cancellationToken).ConfigureAwait(false);
+        if (stored != null)
+        {
+            stored = _catalogCache.GetOrAdd(providerKey, stored);
+            _logger.LogDebug("Using persistent Live TV catalog for provider {ProviderKey}", providerKey);
+        }
+
+        return stored;
+    }
+
+    private async Task<LiveChannelSnapshot?> TryGetCompatibleProjectionAsync(PluginConfiguration config, CancellationToken cancellationToken)
+    {
+        var snapshot = await LoadChannelSnapshotAsync(cancellationToken).ConfigureAwait(false);
+        if (snapshot == null
+            || !snapshot.MatchesScope(LiveChannelScopeSignature.CreateSnapshotSignature(config))
+            || !snapshot.MatchesProviders(BuildProviderFingerprints(config))
+            || snapshot.Version < LiveChannelSnapshot.RenderableVersion)
+        {
+            return null;
+        }
+
+        return snapshot;
     }
 
     private static void ApplyChannelOverridesAndProviderIndex(
@@ -1015,7 +1624,8 @@ public class LiveTvService : IDisposable
     /// <param name="provider">The provider whose channels these are.</param>
     /// <param name="channels">Channels to stamp, modified in place.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    private async Task StampDispatcharrUuidsAsync(
+    /// <returns>A task representing the operation.</returns>
+    internal async Task StampDispatcharrUuidsAsync(
         ProviderConfig provider,
         List<LiveStreamInfo> channels,
         CancellationToken cancellationToken)
@@ -1034,21 +1644,21 @@ public class LiveTvService : IDisposable
             return;
         }
 
-        _dispatcharrClient.Configure(provider.DispatcharrApiUser, provider.DispatcharrApiPass);
-        var listing = await _dispatcharrClient
-            .GetChannelsAsync(provider.EffectiveDispatcharrBaseUrl, cancellationToken)
-            .ConfigureAwait(false);
+        var listing = await GetDispatcharrListingAsync(provider, cancellationToken).ConfigureAwait(false);
+        if (listing == null)
+        {
+            _logger.LogInformation("Dispatcharr channel listing unavailable; retaining existing channel mappings");
+            return;
+        }
 
         var map = DispatcharrChannelMap.Build(listing);
-        if (map.Count == 0)
+        if (listing.Count > 0 && map.Count == 0)
         {
-            _logger.LogInformation(
-                "Dispatcharr returned no channel uuids, so Live TV URLs will carry credentials as before");
+            _logger.LogWarning("Dispatcharr returned no usable channel UUIDs; retaining existing channel mappings");
             return;
         }
 
         // Only this answer's uuids count: a channel Dispatcharr no longer lists loses its old one.
-        // An empty answer above changes nothing, so a passing Dispatcharr hiccup keeps the URLs.
         int matched = 0;
         foreach (var channel in channels)
         {
@@ -1069,6 +1679,90 @@ public class LiveTvService : IDisposable
             channels.Count);
 
         StampDispatcharrStats(listing, channels);
+    }
+
+    private async Task<IReadOnlyList<DispatcharrChannel>?> GetDispatcharrListingAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var key = new DispatcharrFlightKey(
+            provider.ProviderId,
+            BuildLiveChannelCatalogStorageKey(provider),
+            provider.EffectiveDispatcharrBaseUrl,
+            provider.DispatcharrApiUser,
+            provider.DispatcharrApiPass,
+            provider.RequestDelayMs,
+            Plugin.Instance.ConfigurationGeneration);
+        DispatcharrFlight flight;
+        lock (_dispatcharrFlightsLock)
+        {
+            if (!_dispatcharrFlights.TryGetValue(key, out flight!))
+            {
+                var operationCancellation = new CancellationTokenSource();
+                flight = new DispatcharrFlight(operationCancellation, FetchDispatcharrListingAsync(key, operationCancellation.Token));
+                _dispatcharrFlights.Add(key, flight);
+            }
+
+            flight.Waiters++;
+        }
+
+        try
+        {
+            return await flight.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            var lastWaiter = false;
+            lock (_dispatcharrFlightsLock)
+            {
+                if (--flight.Waiters == 0)
+                {
+                    if (_dispatcharrFlights.TryGetValue(key, out var current) && ReferenceEquals(current, flight))
+                    {
+                        _dispatcharrFlights.Remove(key);
+                    }
+
+                    lastWaiter = true;
+                }
+            }
+
+            if (lastWaiter)
+            {
+                if (!flight.Task.IsCompleted)
+                {
+                    await flight.Cancellation.CancelAsync().ConfigureAwait(false);
+                    _ = flight.Task.ContinueWith(
+                        task =>
+                        {
+                            _ = task.Exception;
+                            flight.Cancellation.Dispose();
+                        },
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+                else
+                {
+                    flight.Cancellation.Dispose();
+                }
+            }
+        }
+    }
+
+    private async Task<IReadOnlyList<DispatcharrChannel>?> FetchDispatcharrListingAsync(
+        DispatcharrFlightKey key,
+        CancellationToken cancellationToken)
+    {
+        var dispatcharr = _dispatcharrClient.ForConnection(key.BaseUrl, key.Username, key.Password);
+        dispatcharr.RequestDelayMs = key.RequestDelayMs;
+        if (dispatcharr is DispatcharrClient client)
+        {
+            return await client.GetChannelListingResultAsync(key.BaseUrl, cancellationToken).ConfigureAwait(false);
+        }
+
+        var listing = await dispatcharr.GetChannelsAsync(key.BaseUrl, cancellationToken).ConfigureAwait(false);
+        return listing is { Count: > 0 } ? listing : null;
     }
 
     /// <summary>
@@ -1215,7 +1909,7 @@ public class LiveTvService : IDisposable
                 config.ChannelRemoveTerms,
                 config.EnableChannelNameCleaning);
 
-            var epgId = !string.IsNullOrEmpty(channel.EpgChannelId) ? channel.EpgChannelId : channel.StreamId.ToString(CultureInfo.InvariantCulture);
+            var epgId = XtreamTunerHost.BuildChannelId(channel.ProviderIndex, channel.StreamId);
 
             var extinf = new StringBuilder();
             extinf.Append("#EXTINF:-1");
@@ -1447,34 +2141,6 @@ public class LiveTvService : IDisposable
         return (config.BaseUrl, config.Username, config.Password);
     }
 
-    /// <summary>
-    /// Resolves the per-request timeout to apply to the Xtream client for Live TV work.
-    /// A single client serves every configured provider within one operation, so the largest
-    /// configured value wins: a smaller one would cut off the slowest provider mid-fetch.
-    /// </summary>
-    /// <param name="config">The plugin configuration.</param>
-    /// <returns>The timeout to apply, five minutes when no provider is usable.</returns>
-    internal static TimeSpan ResolveClientTimeout(PluginConfiguration config)
-    {
-        var seconds = ResolveLiveTvProviders(config)
-            .Select(p => p.Provider.TimeoutSeconds)
-            .DefaultIfEmpty(300)
-            .Max();
-
-        return TimeSpan.FromSeconds(seconds);
-    }
-
-    /// <summary>
-    /// Applies the configured timeout to the shared client. Live TV previously ran every call
-    /// on the client defaults, so a provider timeout set in the UI had no effect on the channel
-    /// fetch, which is exactly where large catalogs time out.
-    /// </summary>
-    /// <param name="config">The plugin configuration.</param>
-    private void ApplyClientTimeout(PluginConfiguration config)
-    {
-        _client.Timeout = ResolveClientTimeout(config);
-    }
-
     internal static IEnumerable<(int Index, ProviderConfig Provider)> ResolveLiveTvProviders(PluginConfiguration config)
     {
         for (var i = 0; i < config.Providers.Count; i++)
@@ -1489,9 +2155,14 @@ public class LiveTvService : IDisposable
         }
     }
 
-    private async Task<string> GenerateXmltvAsync(List<LiveStreamInfo> channels, PluginConfiguration config, string baseUrl, (long Start, long End) window, CancellationToken cancellationToken)
+    private async Task<string> GenerateXmltvAsync(List<LiveStreamInfo> channels, PluginConfiguration config, long projectionGeneration, string baseUrl, (long Start, long End) window, bool forceProviderRefresh, CancellationToken cancellationToken, bool refreshFallbackDue = false)
     {
-        _nextExternalLogoRefreshUtc = DateTimeOffset.MaxValue;
+        var channelScope = LiveChannelScopeSignature.CreateTunerCacheSignature(config);
+        if (!refreshFallbackDue)
+        {
+            _nextExternalLogoRefreshUtc = DateTimeOffset.MaxValue;
+        }
+
         var sb = new StringBuilder();
         sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
         sb.AppendLine("<tv generator-info-name=\"Jellyfin Xtream Library\">");
@@ -1534,8 +2205,8 @@ public class LiveTvService : IDisposable
             var resetProviders = new HashSet<int>();
             if (idMap.Count > 0)
             {
-                var fragments = await GetProviderXmltvFragmentsAsync(channels, cancellationToken).ConfigureAwait(false);
-                if (config.IncludeProgramImages && config.PreferPortraitProgramImages)
+                var fragments = await GetProviderXmltvFragmentsAsync(channels, config, forceProviderRefresh, cancellationToken).ConfigureAwait(false);
+                if (!refreshFallbackDue && config.IncludeProgramImages && config.PreferPortraitProgramImages)
                 {
                     await PortraitImages.ResolveAsync(fragments.Select(f => f.Xml), cancellationToken).ConfigureAwait(false);
                 }
@@ -1592,7 +2263,7 @@ public class LiveTvService : IDisposable
                 // untouched, and so is a provider whose file was read in full.
                 history.ResetProviders(resetProviders);
                 var fallbackChannels = channels.Where(c => fallbackProviders.Contains(c.ProviderIndex)).ToList();
-                var epgData = await FetchEpgDataAsync(fallbackChannels, history, config, window, cancellationToken).ConfigureAwait(false);
+                var epgData = await FetchEpgDataAsync(fallbackChannels, history, config, window, forceProviderRefresh, refreshFallbackDue, cancellationToken).ConfigureAwait(false);
 
                 foreach (var program in epgData.OrderBy(p => p.StartTimestamp))
                 {
@@ -1613,14 +2284,26 @@ public class LiveTvService : IDisposable
                 }
             }
 
+            if (!string.Equals(channelScope, LiveChannelScopeSignature.CreateTunerCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Provider configuration or channel scope changed during EPG generation.");
+            }
+
+            if (refreshFallbackDue)
+            {
+                return string.Empty;
+            }
+
             await RecordCatchupHistoryAsync(history, cancellationToken).ConfigureAwait(false);
 
             if (config.EnableExternalXmltvSources && config.ExternalXmltvSources.Count > 0 && channels.Count > 0)
             {
+                var externalScope = LiveChannelScopeSignature.CreateEpgCacheSignature(config);
                 var externalSources = await GetExternalXmltvSourcesAsync(channels, config, cancellationToken).ConfigureAwait(false);
-                if (externalSources.Count > 0)
+                try
                 {
-                    try
+                    PublishExternalXmltvState(config, externalScope, projectionGeneration, cancellationToken);
+                    if (externalSources.Count > 0)
                     {
                         var mappingLookup = BuildExternalMappingChannelLookup(channels, config.Providers);
                         var iconCandidates = Plugin.WithExternalXmltvConfigurationLock(
@@ -1637,10 +2320,10 @@ public class LiveTvService : IDisposable
                             mappingLookup,
                             cancellationToken);
                     }
-                    finally
-                    {
-                        _externalXmltvAggregator.CleanupTemporaryDocuments(externalSources);
-                    }
+                }
+                finally
+                {
+                    _externalXmltvAggregator.CleanupTemporaryDocuments(externalSources);
                 }
             }
         }
@@ -1710,6 +2393,36 @@ public class LiveTvService : IDisposable
             _logger.LogError("Error processing external XMLTV sources");
             return new List<ExternalXmltvSourceDocument>();
         }
+    }
+
+    private void PublishExternalXmltvState(PluginConfiguration captured, string originalScope, long generation, CancellationToken cancellationToken)
+    {
+        Plugin.WithExternalXmltvConfigurationLock(() =>
+        {
+            lock (_catalogPublicationLock)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var current = Plugin.Instance.Configuration;
+                if (generation != _catalogGeneration
+                    || !string.Equals(originalScope, LiveChannelScopeSignature.CreateEpgCacheSignature(current), StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Live TV catalog or external XMLTV configuration changed during guide generation.");
+                }
+
+                for (var index = 0; index < captured.ExternalXmltvSources.Count; index++)
+                {
+                    var source = captured.ExternalXmltvSources[index];
+                    var target = current.ExternalXmltvSources[index];
+                    target.LastFetchUtc = source.LastFetchUtc;
+                    target.LastParseUtc = source.LastParseUtc;
+                    target.LastFetchError = source.LastFetchError;
+                    target.LastParseError = source.LastParseError;
+                    target.ChannelMappings = source.ChannelMappings;
+                    target.AmbiguousMappings = source.AmbiguousMappings;
+                    target.UnmappedChannelIds = source.UnmappedChannelIds;
+                }
+            }
+        });
     }
 
     private void AppendExternalXmltvProgrammes(
@@ -2016,7 +2729,8 @@ public class LiveTvService : IDisposable
 
         try
         {
-            await CatchupHistory.RecordAsync(history.ToPulls(), DateTimeOffset.UtcNow, sweepStaleFiles: true, cancellationToken).ConfigureAwait(false);
+            await CatchupHistory.RecordAsync(history.ToPulls(), DateTimeOffset.UtcNow, sweepStaleFiles: false, cancellationToken).ConfigureAwait(false);
+            await CleanupCatchupHistoryAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -2137,6 +2851,11 @@ public class LiveTvService : IDisposable
                 }
 
                 if (outsideWindow)
+                {
+                    continue;
+                }
+
+                if (!element.Elements("title").Any(title => !string.IsNullOrWhiteSpace(title.Value)))
                 {
                     continue;
                 }
@@ -2297,13 +3016,27 @@ public class LiveTvService : IDisposable
     /// the same EPG channel id do not get matched against each other's channels, or share
     /// catch-up history).
     /// </summary>
-    private async Task<List<(int ProviderIndex, string Xml)>> GetProviderXmltvFragmentsAsync(List<LiveStreamInfo> channels, CancellationToken cancellationToken)
+    private async Task<List<(int ProviderIndex, string Xml)>> GetProviderXmltvFragmentsAsync(List<LiveStreamInfo> channels, PluginConfiguration config, bool forceRefresh, CancellationToken cancellationToken)
     {
         var fragments = new List<(int ProviderIndex, string Xml)>();
-        foreach (var providerIndex in channels.Select(c => c.ProviderIndex).Distinct())
+        var scope = LiveChannelScopeSignature.CreateTunerCacheSignature(config);
+        var providers = channels.Where(c => !string.IsNullOrEmpty(c.EpgChannelId)).Select(c => c.ProviderIndex).Distinct()
+            .Select(providerIndex => (Index: providerIndex, Connection: Plugin.CreateProviderConnection(config.Providers[providerIndex])))
+            .ToList();
+        foreach (var (providerIndex, connectionInfo) in providers)
         {
-            var connectionInfo = Plugin.Instance.GetCreds(providerIndex);
-            var xml = await _client.GetXmltvAsync(connectionInfo, cancellationToken).ConfigureAwait(false);
+            var xml = await _providerEpgCache.ReadXmltvAsync(
+                connectionInfo,
+                TimeSpan.FromHours(Math.Clamp(config.ProviderEpgRefreshHours, 1, 8760)),
+                forceRefresh,
+                cancellationToken).ConfigureAwait(false);
+            var scopeStillCurrent = Plugin.WithExternalXmltvConfigurationLock(
+                () => string.Equals(scope, LiveChannelScopeSignature.CreateTunerCacheSignature(Plugin.Instance.Configuration), StringComparison.Ordinal));
+            if (!scopeStillCurrent)
+            {
+                throw new InvalidOperationException("Provider configuration changed during EPG generation.");
+            }
+
             if (!string.IsNullOrEmpty(xml))
             {
                 fragments.Add((providerIndex, xml));
@@ -2318,9 +3051,12 @@ public class LiveTvService : IDisposable
         CatchupHistoryCollector history,
         PluginConfiguration config,
         (long Start, long End) window,
+        bool forceRefresh,
+        bool refreshDue,
         CancellationToken cancellationToken)
     {
         var allPrograms = new List<EpgProgram>();
+        int failed = 0;
         using var semaphore = new SemaphoreSlim(config.EpgParallelism);
 
         var tasks = channels.Select(async channel =>
@@ -2328,9 +3064,25 @@ public class LiveTvService : IDisposable
             await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 // Use get_simple_data_table which returns more EPG data
-                var connectionInfo = Plugin.Instance.GetCreds(channel.ProviderIndex);
-                var epgListings = await _client.GetSimpleDataTableAsync(connectionInfo, channel.StreamId, cancellationToken).ConfigureAwait(false);
+                var connectionInfo = Plugin.CreateProviderConnection(config.Providers[channel.ProviderIndex]);
+                var interval = TimeSpan.FromHours(Math.Clamp(config.ProviderEpgRefreshHours, 1, 8760));
+                EpgListings? epgListings;
+                if (refreshDue)
+                {
+                    var result = await _providerEpgCache.RefreshFallbackIfDueAsync(connectionInfo, channel.StreamId, interval, cancellationToken).ConfigureAwait(false);
+                    epgListings = result.Listings;
+                    if (!result.Successful)
+                    {
+                        Interlocked.Exchange(ref failed, 1);
+                    }
+                }
+                else
+                {
+                    epgListings = await _providerEpgCache.ReadFallbackAsync(connectionInfo, channel.StreamId, interval, forceRefresh, cancellationToken).ConfigureAwait(false);
+                }
+
                 cancellationToken.ThrowIfCancellationRequested();
 
                 if (epgListings?.Listings == null)
@@ -2340,8 +3092,9 @@ public class LiveTvService : IDisposable
 
                 // Map channel ID to match the native tuner's xtream_ prefix
                 var channelId = XtreamTunerHost.BuildChannelId(channel.ProviderIndex, channel.StreamId);
+                var usablePrograms = epgListings.Listings.Where(ProviderEpgCache.IsValidProgram).ToList();
 
-                foreach (var program in epgListings.Listings)
+                foreach (var program in usablePrograms)
                 {
                     program.ChannelId = channelId;
                 }
@@ -2349,10 +3102,10 @@ public class LiveTvService : IDisposable
                 // Before the window filter below: what has already aired is what the recorded
                 // catch-up guide is for.
                 cancellationToken.ThrowIfCancellationRequested();
-                history.Add(channel, epgListings.Listings);
+                history.Add(channel, usablePrograms);
 
                 // Filter to our time range
-                var visiblePrograms = epgListings.Listings
+                var visiblePrograms = usablePrograms
                     .Where(p => IsInEpgWindow(p.StartTimestamp, p.StopTimestamp, window))
                     .ToList();
                 cancellationToken.ThrowIfCancellationRequested();
@@ -2365,6 +3118,7 @@ public class LiveTvService : IDisposable
             catch (Exception ex)
             {
                 _logger.LogDebug(ex, "Failed to fetch EPG for channel {ChannelId}", channel.StreamId);
+                Interlocked.Exchange(ref failed, 1);
                 return new List<EpgProgram>();
             }
             finally
@@ -2375,6 +3129,11 @@ public class LiveTvService : IDisposable
 
         var results = await Task.WhenAll(tasks).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
+        if (refreshDue && failed != 0)
+        {
+            throw new HttpRequestException("One or more JSON EPG fallback refreshes failed or are temporarily deferred.");
+        }
+
         foreach (var result in results)
         {
             allPrograms.AddRange(result);
@@ -2463,6 +3222,8 @@ public class LiveTvService : IDisposable
                 _m3uLock.Dispose();
                 _epgLock.Dispose();
                 _snapshotLock.Dispose();
+                _dueCatalogLock.Dispose();
+                _providerEpgCache.Dispose();
                 _catchupHistory?.Dispose();
                 _portraitImages?.Dispose();
                 if (_ownsExternalChannelLogoCache)
@@ -2487,5 +3248,49 @@ public class LiveTvService : IDisposable
     {
         Dispose(disposing: true);
         GC.SuppressFinalize(this);
+    }
+
+    private sealed record SnapshotIdentity(
+        DateTime StartedAt,
+        string TunerScope,
+        string SnapshotScope,
+        IReadOnlyDictionary<int, string> ProviderFingerprints);
+
+    private sealed record CatalogResult(LiveChannelCatalogSnapshot Snapshot, bool Refreshed);
+
+    private sealed record DispatcharrFlightKey(
+        string ProviderId,
+        string CatalogKey,
+        string BaseUrl,
+        string Username,
+        string Password,
+        int RequestDelayMs,
+        long ConfigurationGeneration);
+
+    private sealed class DispatcharrFlight(
+        CancellationTokenSource cancellation,
+        Task<IReadOnlyList<DispatcharrChannel>?> task)
+    {
+        public CancellationTokenSource Cancellation { get; } = cancellation;
+
+        public Task<IReadOnlyList<DispatcharrChannel>?> Task { get; } = task;
+
+        public int Waiters { get; set; }
+    }
+
+    private sealed class CatalogRefreshBatch
+    {
+        public Dictionary<string, ExceptionDispatchInfo?> Outcomes { get; } = new(StringComparer.Ordinal);
+
+        public TaskCompletionSource Completed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class CatalogFlight(CancellationTokenSource cancellation, Task<CatalogResult> task)
+    {
+        public CancellationTokenSource Cancellation { get; } = cancellation;
+
+        public Task<CatalogResult> Task { get; } = task;
+
+        public int Waiters { get; set; }
     }
 }

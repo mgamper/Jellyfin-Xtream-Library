@@ -93,7 +93,7 @@ public class OrphanCleanupSkipTests : IDisposable
         result.FilesDeleted.Should().Be(0);
 
         result.MovieOrphansSkipped.Should().Be(12);
-        result.MovieOrphansExamined.Should().Be(12, "the denominator has to survive the decision too");
+        result.MovieOrphansExamined.Should().Be(13, "the denominator includes the movie written during baseline bootstrap");
         result.OrphansSkipped.Should().Be(12);
         result.OrphanCleanupSkipped.Should().BeTrue();
         result.OrphanSafetyThresholdApplied.Should().Be(0.20);
@@ -145,11 +145,60 @@ public class OrphanCleanupSkipTests : IDisposable
 
         result.EpisodesDeleted.Should().Be(0);
         result.EpisodeOrphansSkipped.Should().Be(12);
-        result.EpisodeOrphansExamined.Should().Be(12);
+        result.EpisodeOrphansExamined.Should().Be(13, "the denominator includes the episode written during baseline bootstrap");
         result.MovieOrphansSkipped.Should().Be(0, "no movie path was involved");
         result.OrphansSkipped.Should().Be(12);
         result.OrphanCleanupSkipped.Should().BeTrue();
         dead.Should().OnlyContain(f => File.Exists(f));
+    }
+
+    [Theory]
+    [InlineData("http://other-provider.test/series/u/p/999.mkv")]
+    [InlineData("http://provider0.test/series/u/999.mkv")]
+    [InlineData("http://provider0.test/series/u/p/not-an-id.mkv")]
+    public async Task UnknownOrMalformedEpisodeOwnershipIsPreserved(string url)
+    {
+        var path = SeedDeadEpisodes(1).Single();
+        File.WriteAllText(path, url);
+
+        var result = await RunSeriesSyncAsync(orphanSafetyThreshold: 1.0).ConfigureAwait(true);
+
+        File.Exists(path).Should().BeTrue();
+        File.ReadAllText(path).Should().Be(url);
+        result.EpisodesDeleted.Should().Be(0);
+        result.EpisodeOrphansSkipped.Should().BeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task DuplicateProviderRouteDoesNotAuthorizeEpisodeCleanup()
+    {
+        var path = SeedDeadEpisodes(1).Single();
+
+        var result = await RunSeriesSyncAsync(orphanSafetyThreshold: 1.0, duplicateRoute: true).ConfigureAwait(true);
+
+        File.Exists(path).Should().BeTrue();
+        result.EpisodesDeleted.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task EpisodeSymlinkIsNotRemovedByCleanup()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var target = Path.Combine(_libraryPath, "outside.strm");
+        File.WriteAllText(target, "http://provider0.test/series/u/p/999.mkv");
+        var folder = Path.Combine(_libraryPath, "Series", "Dead Show (2020)", "Season 01");
+        Directory.CreateDirectory(folder);
+        var link = Path.Combine(folder, "link.strm");
+        File.CreateSymbolicLink(link, target);
+
+        await RunSeriesSyncAsync(orphanSafetyThreshold: 1.0).ConfigureAwait(true);
+
+        File.Exists(link).Should().BeTrue();
+        File.ReadAllText(target).Should().Be("http://provider0.test/series/u/p/999.mkv");
     }
 
     [Fact]
@@ -212,7 +261,7 @@ public class OrphanCleanupSkipTests : IDisposable
         for (int i = 1; i <= count; i++)
         {
             var path = Path.Combine(folder, $"Dead Show (2020) - S01E{i:D2}.strm");
-            File.WriteAllText(path, $"http://decommissioned.test/series/{i}.mkv");
+            File.WriteAllText(path, $"http://provider0.test/series/u/p/{i}.mkv");
             created.Add(path);
         }
 
@@ -232,7 +281,7 @@ public class OrphanCleanupSkipTests : IDisposable
         return RunSyncAsync(syncMovies: true, syncSeries: false, orphanSafetyThreshold, secondProviderThreshold);
     }
 
-    private Task<SyncResult> RunSeriesSyncAsync(double orphanSafetyThreshold)
+    private Task<SyncResult> RunSeriesSyncAsync(double orphanSafetyThreshold, bool duplicateRoute = false)
     {
         _client.Setup(c => c.GetSeriesCategoryAsync(It.IsAny<ConnectionInfo>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<Category> { new() { CategoryId = 1, CategoryName = "Shows" } });
@@ -251,14 +300,15 @@ public class OrphanCleanupSkipTests : IDisposable
                 },
             });
 
-        return RunSyncAsync(syncMovies: false, syncSeries: true, orphanSafetyThreshold, secondProviderThreshold: null);
+        return RunSyncAsync(syncMovies: false, syncSeries: true, orphanSafetyThreshold, secondProviderThreshold: duplicateRoute ? orphanSafetyThreshold : null, duplicateRoute);
     }
 
     private async Task<SyncResult> RunSyncAsync(
         bool syncMovies,
         bool syncSeries,
         double orphanSafetyThreshold,
-        double? secondProviderThreshold)
+        double? secondProviderThreshold,
+        bool duplicateRoute = false)
     {
         var appPaths = new Mock<IServerApplicationPaths>();
         appPaths.Setup(p => p.PluginConfigurationsPath).Returns(_libraryPath);
@@ -278,10 +328,10 @@ public class OrphanCleanupSkipTests : IDisposable
         plugin.Configuration.Providers = thresholds.Select((threshold, i) => new ProviderConfig
         {
             Name = $"test{i}",
-            BaseUrl = $"http://provider{i}.test",
+            BaseUrl = duplicateRoute ? "http://provider0.test" : $"http://provider{i}.test",
             Username = "u",
             Password = "p",
-            LibraryPath = secondProviderThreshold.HasValue
+            LibraryPath = secondProviderThreshold.HasValue && !duplicateRoute
                 ? Path.Combine(_libraryPath, $"provider{i}")
                 : _libraryPath,
             SyncMovies = syncMovies,
@@ -310,6 +360,9 @@ public class OrphanCleanupSkipTests : IDisposable
             appPaths.Object,
             new ListLogger(_log));
 
+        var bootstrap = await service.SyncAsync(CancellationToken.None).ConfigureAwait(true);
+        bootstrap.MoviesDeleted.Should().Be(0);
+        bootstrap.EpisodesDeleted.Should().Be(0);
         return await service.SyncAsync(CancellationToken.None).ConfigureAwait(true);
     }
 
